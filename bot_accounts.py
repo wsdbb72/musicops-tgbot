@@ -225,7 +225,7 @@ class AccountUI:
                 self.handle_sub_command(uid, raw_args)
             elif cmd in ('/status','/bindstatus'): self.render_status(uid,self.client.call(uid,'status'))
             elif cmd=='/cancel':
-                self.clear(uid);self.client.call(uid,'cancel');self.send(uid,'已取消当前输入或邀请授权流程。已经完成的账号绑定会保留。',keyboard=self.buttons())
+                self.clear(uid);self.client.call(uid,'cancel');self.send(uid,'✅ 已取消当前操作。')
             elif cmd=='/services':
                 result=self.client.call(uid,'services')
                 if result.get('ok'):self.send(uid,self.esc(result['guide']))
@@ -277,6 +277,28 @@ class AccountUI:
             else:self.error(uid,result)
         elif step=='sub_playlist':
             self.clear(uid);self.do_sub_add(uid, 'playlist', raw, subscribe=True)
+        elif step == 'once_track':
+            self.clear_flow(uid)
+            res = self.client.call(uid, 'musicops_sub', op='search_track', query=text)
+            if not res.get('ok'):
+                return self.error(uid, res)
+            cands = res.get('tracks') or []
+            if not cands:
+                return self.send(uid, '未找到匹配的单曲版本，请换个关键词重试。')
+            if not hasattr(self, 'pending_tracks'):
+                self.pending_tracks = {}
+            self.pending_tracks[uid] = cands
+            lines = ['🎵 <b>找到以下版本，请点选（支持连续点击多个版本）：</b>']
+            kb = []
+            for i, c in enumerate(cands):
+                yr = f' ({c["year"]})' if c.get('year') else ''
+                alb = c.get('album') or '未知专辑'
+                lines.append(f'{i+1}. <b>{c["artist"]} - {c["title"]}</b> · 《{alb}》{yr}')
+                kb.append([
+                    {'text': f'🎵 #{i+1} 仅入库单曲', 'callback_data': f'acct:sub:pick_track:single:{i}'},
+                    {'text': f'💿 #{i+1} 入库全专辑', 'callback_data': f'acct:sub:pick_track:album:{i}'},
+                ])
+            return self.send(uid, '\n'.join(lines), keyboard=kb)
         elif step=='once_playlist':
             self.clear(uid);self.do_sub_add(uid, 'playlist', raw, subscribe=False)
         elif step=='sub_artist':
@@ -356,6 +378,29 @@ class AccountUI:
                 self.error(uid, res)
         elif action=='sub:list':
             self.render_subscriptions(uid)
+        elif action=='sub:checkall':
+            res = self.client.call(uid, 'musicops_sub', op='check_all')
+            if not res.get('ok'):
+                return self.error(uid, res)
+            cnt = int(res.get('count') or 0)
+            self.send(uid, f'⚡ 已触发后台一键刷新 {cnt} 个订阅，发现的新专辑/曲目会自动入队去重、保留最高音质并完成全量刮削。')
+        elif action=='sub:once_track':
+            self.flow(uid, 'once_track')
+            self.send(uid, '🎵 <b>单曲搜索入库</b>\n请发送歌名（推荐格式：<code>歌手 歌名</code>），搜出后可任选专辑版本仅入库单曲或入库整张专辑。')
+        elif action.startswith('sub:pick_track:'):
+            parts = action.split(':')
+            mode = parts[2] if len(parts) > 2 else 'single'
+            idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else -1
+            cands = (self.pending_tracks.get(uid) if hasattr(self, 'pending_tracks') else None) or []
+            if 0 <= idx < len(cands):
+                c = cands[idx]
+                full_alb = (mode == 'album')
+                res = self.client.call(uid, 'musicops_sub', op='add_track', artist=c['artist'], title=c['title'], album=c['album'], year=c['year'], full_album=full_alb)
+                if not res.get('ok'):
+                    self.error(uid, res)
+                else:
+                    tag = '整张专辑' if full_alb else '此版本单曲'
+                    self.send(uid, f'✅ 已提交入库（{tag}）：<b>{c["artist"]} - {c["title"]}</b>（{c["album"] or "未知专辑"}）\n入库后将自动去重、保留最高音质并刮削全量标签与带时间轴歌词。')
         elif action=='sub:manage':
             self.render_sub_manage(uid)
         elif action in ('sub:add_playlist','sub:once_playlist'):
@@ -394,7 +439,7 @@ class AccountUI:
                 self.render_subscriptions(uid)
             else:
                 self.error(uid,res)
-        elif action=='cancel':self.clear(uid);self.client.call(uid,'cancel');self.send(uid,'已取消，已经完成的绑定保留。')
+        elif action=='cancel':self.clear(uid);self.client.call(uid,'cancel');self.send(uid,'已取消当前操作。')
         return True
     def render_lastfm(self,uid,operation='status',message_id=None):
         def reply(text,keyboard=None):
@@ -860,6 +905,7 @@ class AccountUI:
                 {'text': '📥 单次歌单/链接', 'callback_data': 'acct:sub:once_playlist'},
                 {'text': '📥 单次歌手', 'callback_data': 'acct:sub:once_artist'},
                 {'text': '💿 单次专辑', 'callback_data': 'acct:sub:once_album'},
+                {'text': '🎵 单曲搜索', 'callback_data': 'acct:sub:once_track'},
             ],
             [
                 {'text': '📡 订阅歌单/链接', 'callback_data': 'acct:sub:add_playlist'},
@@ -905,6 +951,7 @@ class AccountUI:
                         {'text': f'🗑 取消 {short}', 'callback_data': f'acct:sub:del:{pid}'},
                     ])
         kb.append([
+            {'text': '⚡ 一键刷新全部订阅', 'callback_data': 'acct:sub:checkall'},
             {'text': '🔄 刷新列表', 'callback_data': 'acct:sub:manage'},
             {'text': '⬅️ 返回主菜单', 'callback_data': 'acct:sub:list'},
         ])

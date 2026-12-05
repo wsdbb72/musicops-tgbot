@@ -1,0 +1,430 @@
+﻿"""Private daily playlists using each user's own local listening history and Last.fm."""
+import base64
+import collections
+from contextlib import closing
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import secrets
+import sqlite3
+import time
+import urllib.parse
+import urllib.request
+import unicodedata
+
+
+def choose(candidates, history, limit=30):
+    """Prefer unheard tracks, avoid duplicate recordings and monopolies by one artist."""
+    songs, seen, artists = [], set(), collections.Counter()
+    ordered = sorted(enumerate(candidates), key=lambda pair: (history.get(pair[1]['id'], 0) > 0, pair[0]))
+    for _, song in ordered:
+        artist = song.get('artist', '')
+        recording = song.get('musicBrainzId') or (song.get('title', '').casefold(), artist.casefold())
+        if not song.get('id') or not song.get('title') or recording in seen or artists[artist] >= 3:
+            continue
+        seen.add(recording)
+        artists[artist] += 1
+        songs.append(song)
+        if len(songs) >= limit:
+            break
+    return songs
+
+
+class Client:
+    def __init__(self, base, username, password):
+        self.base, self.username, self.password = base.rstrip('/'), username, password
+        self.timeout = 45
+
+    def call(self, method, **params):
+        salt = secrets.token_hex(12)
+        query = {'u': self.username, 't': hashlib.md5((self.password + salt).encode()).hexdigest(),
+                 's': salt, 'v': '1.16.1', 'c': 'MusicOps-Daily', 'f': 'json', **params}
+        data = urllib.parse.urlencode(query, doseq=True).encode()
+        # Keep authentication and song selections out of HTTP access-log query strings.
+        req = urllib.request.Request(self.base + '/rest/' + method + '.view', data=data)
+        with urllib.request.urlopen(req, timeout=self.timeout) as response:
+            result = json.load(response)['subsonic-response']
+        if result.get('status') != 'ok':
+            raise RuntimeError('Subsonic operation failed: ' + method)
+        return result
+
+
+class LastFM:
+    def __init__(self, config, username, password):
+        self.config = config
+        self.allowed_ids = None
+        self.key = config.get('lastfm_api_key')
+        plugin_key_present = False
+        with closing(sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='plugin'").fetchone():
+                row = db.execute("SELECT config FROM plugin WHERE id='plexbridge' AND enabled=1").fetchone()
+                if row:
+                    values = json.loads(row[0] or '{}')
+                    if 'lastfm_api_key' in values:
+                        plugin_key_present = True
+                        self.key = values['lastfm_api_key']
+        if plugin_key_present and not str(self.key or '').strip():
+            raise RuntimeError('Last.fm API key is not configured')
+        if not self.key:
+            base = config.get('nav_url', 'http://127.0.0.1:4533')
+            request = urllib.request.Request(base + '/auth/login',
+                data=json.dumps({'username': username, 'password': password}).encode(),
+                headers={'Content-Type': 'application/json'})
+            with urllib.request.urlopen(request, timeout=20) as response:
+                token = json.load(response)['token']
+            request = urllib.request.Request(base + '/api/lastfm/link',
+                headers={'X-ND-Authorization': 'Bearer ' + token})
+            with urllib.request.urlopen(request, timeout=20) as response:
+                self.key = json.load(response).get('apiKey')
+        if not self.key:
+            raise RuntimeError('Last.fm API key is not configured')
+        self.key = str(self.key).strip()
+        self.by_id, self.by_name, self.by_mbid = {}, collections.defaultdict(list), collections.defaultdict(list)
+        self.by_artist = collections.defaultdict(set)
+        with closing(sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True)) as db:
+            columns = {r[1] for r in db.execute('PRAGMA table_info(media_file)')}
+            mbid_col = 'mbz_recording_id' if 'mbz_recording_id' in columns else "''"
+            for row in db.execute('SELECT id,title,artist,' + mbid_col + ',bit_rate FROM media_file WHERE missing=0'):
+                song = {'id': row[0], 'title': row[1], 'artist': row[2], 'musicBrainzId': row[3], 'bitRate': row[4] or 0}
+                self.by_id[row[0]] = song
+                self.by_name[(self.normalize(row[1]), self.normalize(row[2]))].append(song)
+                self.by_artist[self.normalize(row[2])].add(row[0])
+                if row[3]:
+                    self.by_mbid[row[3]].append(song)
+        self.cache = Path(config['state_dir']) / 'lastfm-cache'
+        self.cache.mkdir(mode=0o700, exist_ok=True)
+        stamp = self.cache / '.cleanup'
+        if not stamp.exists() or time.time() - stamp.stat().st_mtime > 86400:
+            files = sorted(self.cache.glob('*.json'), key=lambda file: file.stat().st_mtime)
+            total = sum(file.stat().st_size for file in files)
+            for file in files:
+                if total <= 100 * 1024 * 1024 and time.time() - file.stat().st_mtime <= 30 * 86400:
+                    break
+                total -= file.stat().st_size
+                file.unlink(missing_ok=True)
+            stamp.touch()
+        projection = Path(config['state_dir']) / 'catalog-map.json'
+        if projection.exists():
+            mapped = json.loads(projection.read_text())
+            for nav_id, plex_id in mapped['nav_tracks'].items():
+                song, plex_song = self.by_id.get(nav_id), mapped['items'].get(plex_id, {})
+                title, artist = plex_song.get('title'), plex_song.get('artist')
+                if song and title and artist and '\ufffd' not in title + artist:
+                    if self.generic_artist(artist):
+                        artist = song['artist']  # A compilation's album artist is not the track performer.
+                    self.by_name[(self.normalize(title), self.normalize(artist))].append(song)
+                    self.by_artist[self.normalize(artist)].add(nav_id)
+                    song['seed_title'], song['seed_artist'] = title, artist
+
+    @staticmethod
+    def normalize(value):
+        return ' '.join(unicodedata.normalize('NFKC', value or '').casefold().split())
+
+    @classmethod
+    def generic_artist(cls, name):
+        return cls.normalize(name) in {'various artists', 'various', 'va', 'v.a.', '群星', '众艺人', '眾藝人', 'オムニバス'}
+
+    def fetch(self, method, **parameters):
+        query = {'method': method, **parameters, 'format': 'json'}
+        fingerprint = hashlib.sha256(json.dumps(query, sort_keys=True).encode()).hexdigest()
+        file = self.cache / (fingerprint + '.json')
+        data = None
+        if file.exists():
+            try:
+                cached = json.loads(file.read_text())
+                ttl = 3600 if cached.get('_missing') else (86400 if method == 'chart.getTopTracks' else 7 * 86400)
+                if time.time() - file.stat().st_mtime < ttl:
+                    data = cached
+            except (OSError, ValueError):
+                pass
+        if data is None:
+            request = urllib.request.Request('https://ws.audioscrobbler.com/2.0/?' +
+                urllib.parse.urlencode({**query, 'api_key': self.key}),
+                headers={'User-Agent': 'MusicOps-Navidrome-Daily/0.1'})
+            try:
+                with urllib.request.urlopen(request, timeout=25) as response:
+                    data = json.load(response)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (403, 404, 429):
+                    data = {'_missing': True}
+                else:
+                    raise
+            if data.get('error') in (6, 33):
+                data = {'_missing': True}
+            elif data.get('error'):
+                raise RuntimeError('Last.fm API unavailable')
+            save_state(file, data)
+            time.sleep(0.4)
+        return data
+
+    def resolve(self, tracks):
+        matches = []
+        if isinstance(tracks, dict):
+            tracks = [tracks]
+        for track in tracks or []:
+            artist = track.get('artist', {})
+            name = artist.get('name', '') if isinstance(artist, dict) else artist
+            options = self.by_mbid.get(track.get('mbid')) or self.by_name.get((self.normalize(track.get('name')), self.normalize(name)), [])
+            if self.allowed_ids is not None:
+                options = [song for song in options if song['id'] in self.allowed_ids]
+            # Different editions of one matching recording use the best available local bit rate.
+            if options:
+                matches.append(max(options, key=lambda s: s['bitRate']))
+        return matches
+
+    def similar(self, seed):
+        song = self.by_id[seed]
+        data = self.fetch('track.getSimilar', artist=song.get('seed_artist') or song['artist'],
+                          track=song.get('seed_title') or song['title'], limit=100, autocorrect=1)
+        return self.resolve(data.get('similartracks', {}).get('track', []))
+
+    def artist_recommendations(self, seed):
+        song = self.by_id[seed]
+        name = song.get('seed_artist') or song['artist']
+        if self.generic_artist(name):
+            return []
+        top = self.fetch('artist.getTopTracks', artist=name, limit=100, autocorrect=1)
+        matches = self.resolve(top.get('toptracks', {}).get('track', []))
+        related = self.fetch('artist.getSimilar', artist=name, limit=30, autocorrect=1)
+        count = 0
+        for artist in related.get('similarartists', {}).get('artist', []):
+            name = artist.get('name', '')
+            if self.normalize(name) not in self.by_artist or self.generic_artist(name):
+                continue
+            top = self.fetch('artist.getTopTracks', artist=name, limit=100, autocorrect=1)
+            matches.extend(self.resolve(top.get('toptracks', {}).get('track', [])))
+            count += 1
+            if count == 3:
+                break
+        return matches
+
+    def cold_start(self, user_id, day):
+        # Public charts and catalogue contents are not another account's listening history.
+        data = self.fetch('chart.getTopTracks', limit=500)
+        matches = self.resolve(data.get('tracks', {}).get('track', []))
+        rng = random.Random(hashlib.sha256((user_id + day + ':cold-start').encode()).digest())
+        rng.shuffle(matches)
+        if matches:
+            return matches
+        artists = sorted(self.by_artist, key=lambda name: (-len(self.by_artist[name]), name))[:40]
+        rng.shuffle(artists)
+        for name in artists[:8]:
+            if self.generic_artist(name):
+                continue
+            songs = sorted(self.by_artist[name])
+            matches.extend(self.artist_recommendations(songs[0]))
+            if len(choose(matches, {})) >= 30:
+                break
+        if not matches:
+            pool = [s for s in self.by_id.values() if self.allowed_ids is None or s['id'] in self.allowed_ids]
+            rng.shuffle(pool)
+            matches = pool[:120]
+        return matches
+
+
+def accounts(config):
+    # Navidrome uses reversible encryption for Subsonic authentication. Decrypt only in memory.
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    key = hashlib.sha256(config.get('nav_password_key', 'just for obfuscation').encode()).digest()
+    with closing(sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True)) as db:
+        rows = db.execute('SELECT id,user_name,password FROM user').fetchall()
+    result = []
+    for user_id, username, encrypted in rows:
+        raw = base64.b64decode(encrypted)
+        try:
+            password = AESGCM(key).decrypt(raw[:12], raw[12:], None).decode()
+            result.append((user_id, username, password))
+        except Exception:
+            # Do not retain passwords, include their values in errors, or skip silently.
+            raise RuntimeError('Unable to authenticate a local user') from None
+    return result
+
+
+def seeds_for(config, user_id, day):
+    with closing(sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as db:
+        history = {r[0]: r[1] for r in db.execute(
+            "SELECT item_id,play_count FROM annotation WHERE user_id=? AND item_type='media_file'", (user_id,))}
+        rows = db.execute(
+            'SELECT m.id,m.artist,a.starred,a.play_count,a.play_date FROM annotation a '
+            'JOIN media_file m ON m.id=a.item_id WHERE a.user_id=? AND m.missing=0 '
+            'AND (a.starred=1 OR a.play_count>0) '
+            'ORDER BY a.starred DESC,a.play_date DESC,a.play_count DESC LIMIT 80', (user_id,)).fetchall()
+        signals_path = Path(config['state_dir']) / 'plex-user-signals.json'
+        plex_signals = json.loads(signals_path.read_text()).get(user_id, {}) if signals_path.exists() else {}
+        local_ids = {r[0] for r in rows}
+        for song_id, signal in sorted(plex_signals.items(), key=lambda p: p[1].get('time', 0), reverse=True)[:80]:
+            history[song_id] = max(history.get(song_id, 0), int(signal.get('count') or 0))
+            if song_id not in local_ids:
+                found = db.execute('SELECT id,artist,0,0,NULL FROM media_file WHERE id=? AND missing=0', (song_id,)).fetchone()
+                if found:
+                    rows.append(found)
+        personalized = bool(rows)
+        if not rows:
+            # Cold start uses the shared catalogue only, never another user's history.
+            rows = db.execute('SELECT id,artist,0,0,NULL FROM media_file WHERE missing=0 ORDER BY id').fetchall()
+    rng = random.Random(hashlib.sha256((day + ':' + user_id).encode()).digest())
+    rng.shuffle(rows)
+    seen, seeds = set(), []
+    for row in rows:
+        if row[1] in seen:
+            continue
+        seen.add(row[1]); seeds.append(row[0])
+        if len(seeds) == 6:
+            break
+    return seeds, history, personalized
+
+
+def save_state(path, state):
+    temp = path.with_suffix('.tmp')
+    temp.write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
+    temp.chmod(0o600)
+    for attempt in range(5):
+        try:
+            os.replace(temp, path)
+            break
+        except PermissionError:
+            if os.name != 'nt' or attempt == 4:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
+def recommendation_day(now=None):
+    zone=dt.timezone(dt.timedelta(hours=8))
+    now=now.astimezone(zone) if now is not None else dt.datetime.now(zone)
+    return (now.date()-dt.timedelta(days=1) if now.hour<6 else now.date()).isoformat()
+
+
+def run(config, force=False, user_filter=None):
+    day = recommendation_day()
+    path = Path(config['state_dir']) / 'daily-playlists.json'
+    state = json.loads(path.read_text()) if path.exists() else {}
+    results = []
+    lastfm = None
+    bindings_file = Path(config['state_dir']) / 'plex-bindings.json'
+    bound_users = set(json.loads(bindings_file.read_text())) if bindings_file.exists() else set()
+    projection_file = Path(config['state_dir']) / 'catalog-map.json'
+    plex_songs = set(json.loads(projection_file.read_text())['nav_tracks']) if projection_file.exists() else set()
+    for user_id, username, password in accounts(config):
+        if user_filter and username != user_filter:
+            continue
+        previous = state.get(user_id, {})
+        if previous.get('date') == day and not force and not previous.get('needs_regeneration'):
+            continue
+        client = Client(config.get('nav_url', 'http://127.0.0.1:4533'), username, password)
+        try:
+            seeds, history, personalized = seeds_for(config, user_id, day)
+            if lastfm is None:
+                lastfm = LastFM(config, username, password)
+            lastfm.allowed_ids = plex_songs if user_id in bound_users else None
+            if (Path(config['state_dir'])/'lastfm.sqlite').exists():
+                try:
+                    from lastfm_bridge import Bridge
+                    bridge=Bridge(config);profile=bridge.user(user_id)
+                    if profile:
+                        external=bridge.api('user.getTopTracks',user=profile['name'],period='1month',limit=20)
+                        external_seeds=[song['id'] for song in lastfm.resolve(external.get('toptracks',{}).get('track',[]))]
+                        if external_seeds:
+                            seeds=list(dict.fromkeys(external_seeds[:5]+seeds))[:10]
+                            personalized=True
+                except Exception:
+                    pass  # Keep local recommendations available during a Last.fm outage.
+            candidates = []
+            for seed in seeds:
+                candidates.extend(lastfm.similar(seed))
+            if user_id in bound_users:
+                candidates = [song for song in candidates if song['id'] in plex_songs]
+            songs = choose(candidates, history)
+            if len(songs) < 30:
+                for seed in seeds:
+                    candidates.extend(lastfm.artist_recommendations(seed))
+                    if user_id in bound_users:
+                        candidates = [song for song in candidates if song['id'] in plex_songs]
+                    songs = choose(candidates, history)
+                    if len(songs) >= 30:
+                        break
+            if not songs:
+                candidates = lastfm.cold_start(user_id, day)
+                if user_id in bound_users:
+                    candidates = [song for song in candidates if song['id'] in plex_songs]
+                songs = choose(candidates, history)
+                personalized = False
+            if not songs:
+                # Retain the last good playlist on network failure or insufficient matches.
+                results.append({'user_id': user_id, 'status': 'no_matches_preserved_previous'})
+                continue
+            owned = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
+            existing = next((p for p in owned if p.get('id') == previous.get('nav_id')
+                             and p.get('owner') == username), None)
+            name = '每日推荐 · ' + username
+            if existing is None:
+                # Recover managed playlists after interrupted state writes; do not adopt unrelated lists.
+                existing = next((p for p in owned if p.get('owner') == username and
+                    p.get('name') in (name, '每日推荐 · Last.fm') and (p.get('comment') or '').startswith('[MusicOps Daily]')), None)
+            args = {'songId': [song['id'] for song in songs]}
+            if existing:
+                client.call('updatePlaylist', playlistId=existing['id'], public='false')
+                args['playlistId'] = existing['id']
+            else:
+                args['name'] = name
+            result = client.call('createPlaylist', **args)['playlist']
+            playlist_id = result['id']
+            # Journal the returned ID before follow-up calls so a retry updates this list.
+            pending = {**previous, 'nav_id': playlist_id, 'needs_regeneration': True}
+            state[user_id] = pending
+            save_state(path, state)
+            comment = '[MusicOps Daily] ' + day + '；Last.fm 相似歌曲；' + (
+                '依据本人的播放与收藏记录' if personalized else '使用公开推荐与本地曲库冷启动')
+            client.call('updatePlaylist', playlistId=playlist_id, public='false', comment=comment, name=name)
+            verified = client.call('getPlaylist', id=playlist_id)['playlist']
+            if verified.get('public') or verified.get('owner') != username:
+                raise RuntimeError('Private playlist verification failed')
+            record = {'date': day, 'nav_id': playlist_id, 'song_ids': [s['id'] for s in songs],
+                      'name': name,
+                      'personalized': personalized, 'count': len(songs),
+                      'plex': 'pending_user_binding'}
+            if previous.get('plex_id'):
+                record['plex_id'] = previous['plex_id']
+                record['plex_date'] = None
+            if previous.get('plex_pending_delete'):
+                record['plex_pending_delete'] = list(previous['plex_pending_delete'])
+            state[user_id] = record
+            save_state(path, state)
+            results.append({'user_id': user_id, 'status': 'updated', 'count': len(songs),
+                            'personalized': personalized, 'private': True})
+        except Exception as error:
+            results.append({'user_id': user_id, 'status': 'failed', 'error': type(error).__name__})
+    report = {'date': day, 'results': results}
+    save_state(Path(config['state_dir']) / 'daily-last-run.json', report)
+    print(json.dumps(report), flush=True)
+    return report
+
+
+def run_current(config, force=False, user_filter=None):
+    # A maintenance run started before 06:00 must not swallow the calendar trigger
+    # while the oneshot is still active. Catch the date rollover before releasing its lock.
+    report=run(config, force, user_filter)
+    if report['date'] != recommendation_day():
+        report=run(config, False, user_filter)
+    return report
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('config')
+    parser.add_argument('--force', action='store_true')
+    parser.add_argument('--user')
+    parser.add_argument('--lock-wait-seconds', type=float, default=0)
+    args = parser.parse_args()
+    config = json.loads(Path(args.config).read_text())
+    lockfile = open(Path(config['state_dir']) / 'integration.lock', 'a')
+    from job_lock import acquire
+    if not acquire(lockfile, args.lock_wait_seconds):
+        print('Integration job is busy; scheduled daily update will retry.')
+        raise SystemExit(1)
+    report = run_current(config, args.force, args.user)
+    raise SystemExit(1 if any(r['status'] == 'failed' for r in report['results']) else 0)
+

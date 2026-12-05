@@ -966,3 +966,89 @@ def process_media_url(raw_url: str, subscribe: bool = True, tg_id: int = 0):
         'media_kind': 'track',
     }
 
+
+def check_all_subscriptions_for_user(tg_id: int) -> dict:
+    """后台异步一键刷新当前用户有权限的全部订阅（管理员刷新全部）。"""
+    import threading
+    items = list_subscriptions_for_user(tg_id)
+    pids = [str(it.get('playlist_id') or '') for it in items if it.get('playlist_id')]
+    def _worker():
+        for pid in pids:
+            try:
+                check_subscription(pid)
+            except Exception:
+                pass
+    if pids:
+        threading.Thread(target=_worker, daemon=True).start()
+    return {'ok': True, 'count': len(pids)}
+
+
+def search_tracks(query: str, limit: int = 6):
+    """通过 iTunes + Deezer 搜索单曲在不同专辑/版本中的候选。"""
+    q = (query or '').strip()
+    if not q:
+        return []
+    seen = set()
+    out = []
+
+    def _add(artist, title, album, yr):
+        artist = (artist or '').strip()
+        title = (title or '').strip()
+        album = (album or '').strip()
+        yr = str(yr or '')[:4]
+        if not title:
+            return
+        key = (artist.lower(), title.lower(), album.lower(), yr)
+        if key in seen:
+            return
+        seen.add(key)
+        out.append({'artist': artist, 'title': title, 'album': album, 'year': yr})
+
+    try:
+        params = urllib.parse.urlencode({'term': q, 'entity': 'song', 'limit': '10'})
+        req = urllib.request.Request('https://itunes.apple.com/search?' + params, headers={'User-Agent': UA})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode('utf-8', 'replace'))
+        for item in (data.get('results') or []):
+            _add(item.get('artistName'), item.get('trackName'), item.get('collectionName'), item.get('releaseDate'))
+    except Exception:
+        pass
+
+    if len(out) < limit:
+        try:
+            params = urllib.parse.urlencode({'q': q, 'limit': '10'})
+            req = urllib.request.Request('https://api.deezer.com/search/track?' + params, headers={'User-Agent': UA})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode('utf-8', 'replace'))
+            for item in (data.get('data') or []):
+                alb = item.get('album') or {}
+                _add((item.get('artist') or {}).get('name'), item.get('title'), alb.get('title'), '')
+        except Exception:
+            pass
+
+    return out[:limit]
+
+
+def process_track(artist: str, title: str, album: str = '', year: str = '', full_album: bool = False, tg_id: int = 0) -> dict:
+    """单曲或所属全专辑入库。"""
+    if full_album and album:
+        return process_album(artist, album, year=year, subscribe=False)
+    label = f'{artist} - {title}' if artist else title
+    if album:
+        label = f'{label} ({album})'
+    q = f'{artist} {title} {album}'.strip()
+    body = {
+        'query': q,
+        'scene': 'upgrade',
+        'expected_artist': artist,
+        'expected_title': title,
+        'identity': {
+            'artist': artist,
+            'album': album or title,
+            'title': title,
+            'year': year,
+        },
+    }
+    res = _req('/v1/search', method='POST', body=body, timeout=30)
+    return {'ok': True, 'name': label, 'queued': 1, 'job_id': (res or {}).get('job_id', ''), 'full_album': False}
+

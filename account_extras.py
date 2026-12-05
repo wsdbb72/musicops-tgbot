@@ -85,6 +85,21 @@ def dispatch(service,tg,action,data):
                 if not musicops_bridge.can_manage_sub(tg, pid): raise AccountError('forbidden','只能操作你自己的订阅。')
                 res=musicops_bridge.check_subscription(pid)
                 return {'checked':res,'playlist_id':pid}
+            if op=='search_track':
+                q=str(data.get('query','')).strip()
+                if not q: raise AccountError('invalid','请输入歌名（可带歌手名）。')
+                return {'tracks':musicops_bridge.search_tracks(q)}
+            if op=='add_track':
+                return musicops_bridge.process_track(
+                    str(data.get('artist','')).strip(),
+                    str(data.get('title','')).strip(),
+                    str(data.get('album','')).strip(),
+                    str(data.get('year','')).strip(),
+                    bool(data.get('full_album',False)),
+                    tg_id=tg,
+                )
+            if op=='check_all':
+                return musicops_bridge.check_all_subscriptions_for_user(tg)
             if op=='delete':
                 pid=str(data.get('playlist_id','')).strip()
                 if not pid: raise AccountError('invalid','缺少订阅 ID。')

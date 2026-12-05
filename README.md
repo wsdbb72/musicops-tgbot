@@ -1,17 +1,27 @@
 # musicops-tgbot
 
-[MusicOps](https://github.com/wsdbb72/MusicOps) 的官方配套 Telegram Bot 交互与多平台入库桥接组件。
+[MusicOps](https://github.com/wsdbb72/MusicOps) 的官方配套 Telegram Bot 与全栈音乐服务集成组件（涵盖 **MusicOps + Navidrome + Plex + Last.fm + 每日推荐**）。
 
-通过 Telegram 聊天窗口即可完成全平台音乐链接（歌单 / 专辑 / 单曲）解析、MusicBrainz 歌手正规专辑/EP 订阅、三源专辑模糊搜索确认，以及按 Telegram UID 权限隔离的订阅管理。
+通过 Telegram 聊天窗口即可完成全平台音乐入库与订阅管理、Navidrome/Plex 双端账号绑定、Last.fm 播放记录同步、每日推荐歌单生成以及防刷屏的运维告警。
 
 > **核心引擎项目**：本项目需配合 [wsdbb72/MusicOps](https://github.com/wsdbb72/MusicOps) 后端运行，所有入库任务均由 MusicOps 统一执行无损下载、最佳音质去重（`DSD > 24bit Hi-Res > 16bit CD > 有损`）与全量元数据/封面/带时间轴 LRC 歌词刮削。
 
 ## 核心特性
 
-- **嵌套式 `/sub` 菜单 & 权限隔离**：主菜单保持清爽 3 排入口，点击「管理订阅」后才展开列表；管理员（`ADMIN_TG_ID`）可查看和管理全部订阅，普通用户仅查看和管理本人的订阅。
+### 1. 音乐入库与订阅（`/sub`）
+- **嵌套式 `/sub` 菜单 & 权限隔离**：主菜单保持清爽 3 排入口，点击「管理订阅」后才展开列表；管理员（`ADMIN_TG_ID`）可查看、刷新和管理全部订阅，普通用户仅操作自己的订阅。
+- **⚡ 一键刷新全部订阅**：在「管理订阅」中一键后台异步触发全部订阅检查，新发现的专辑/曲目自动入队去重与刮削。
 - **全平台歌单 / 专辑 / 单曲链接直达**：支持网易云音乐、QQ 音乐、汽水音乐（含短链）、酷我、酷狗、Apple Music、YouTube Music、Spotify、Qobuz、Deezer。
 - **歌手权威目录订阅（MusicBrainz）**：按歌手名搜索并展示候选，拉取正规专辑与 EP 目录（自动过滤杂烩合辑/混音），支持单次入库或周期订阅。
-- **三源专辑搜索确认**：融合 iTunes + Deezer + MusicBrainz，原生支持「歌手 专辑」自然空格输入与发行年份补全。
+- **三源专辑搜索 & 跨地区智能去重**：融合 iTunes + Deezer + MusicBrainz，自动补齐发行年份；合并跨地区与罗马音别名的同曲目数重复版本，同时保留普通版/豪华版等实质曲目数差异供选择。
+- **🎵 单曲多版本搜索**：搜出同一首歌在不同专辑/版本中的候选，支持连续点选 **「仅入库此单曲」** 或 **「入库所属全专辑」**。
+
+### 2. Navidrome / Plex / Last.fm 全栈集成（`integrations/`）
+- `integrations/account_service.py`：Navidrome 账号自助注册、登录与统一网关服务。
+- `integrations/bindings.py`：Plex 官方授权绑定、音乐库邀请与状态同步。
+- `integrations/lastfm_bridge.py`：Last.fm 播放记录（Scrobble）自动同步桥接。
+- `integrations/daily.py`：基于 Last.fm 与曲库的每日推荐歌单自动生成。
+- `integrations/activity.py`：活动统计与告警防抖（6 小时同类告警冷却 + 单用户 `TimeoutError` 连续 3 次防抖）。
 
 ## 环境变量配置
 

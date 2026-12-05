@@ -537,29 +537,46 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
     if not full_q:
         return []
 
-    seen = set()
+    import unicodedata
+    seen_map = {}
     out = []
+
+    def _norm(s: str) -> str:
+        s = unicodedata.normalize('NFKC', (s or '')).lower().strip()
+        return re.sub(r'\s+', ' ', s)
 
     def _add(mbid, art_name, title, yr, tcount=0, country=''):
         art_name = (art_name or artist or '').strip()
         title = (title or '').strip()
         yr = str(yr or '')[:4]
+        tcount = int(tcount or 0)
         if not title:
             return
         if year and re.fullmatch(r'\d{4}', year) and yr and yr != year:
             return
-        key = (art_name.lower(), title.lower(), yr)
-        if key in seen:
-            return
-        seen.add(key)
-        out.append({
+        # 按「规范化艺人 + 规范化专辑名 + 曲目数」合并不同地区的同内容版本；
+        # 曲目数不同（如普通版 vs 豪华版）则保留给用户区分选择。
+        # 若用户已指定歌手，按「规范化专辑名 + 年份 + 曲目数」合并罗马音/外文别名与跨地区同内容版本
+        key = (_norm(title), yr, tcount) if artist else (_norm(art_name), _norm(title), tcount)
+        item = {
             'mbid': str(mbid or ''),
             'artist': art_name,
             'album': title,
             'year': yr,
-            'track_count': int(tcount or 0),
+            'track_count': tcount,
             'country': str(country or ''),
-        })
+        }
+        if key in seen_map:
+            idx = seen_map[key]
+            prev = out[idx]
+            # 优先保留：与用户输入歌手原文更一致 > 有准确年份
+            exact_new = artist and _norm(art_name) == _norm(artist)
+            exact_old = artist and _norm(prev.get('artist', '')) == _norm(artist)
+            if (exact_new and not exact_old) or (yr and not prev.get('year') and not exact_old):
+                out[idx] = item
+            return
+        seen_map[key] = len(out)
+        out.append(item)
 
     # 1. iTunes Search API 优先（对新专、西语/中文重音符及“歌手 专辑”自然输入最准）
     try:

@@ -1,0 +1,917 @@
+﻿"""Account wizard added around the original song-request path."""
+import contextlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import threading
+import time
+import requests
+
+class State:
+    def __init__(self, filename=None):
+        self.path = Path(filename or os.environ.get('BOT_STATE_DB', '/data/bot-state.sqlite'))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        with self.db() as db:
+            db.execute('PRAGMA journal_mode=WAL')
+            db.execute('CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT,expires REAL)')
+        self.path.chmod(0o600)
+    @contextlib.contextmanager
+    def db(self):
+        with self.lock:
+            db = sqlite3.connect(self.path, timeout=10)
+            db.execute("PRAGMA synchronous=NORMAL")
+            try:
+                yield db
+                db.commit()
+            finally: db.close()
+    def get(self, key, default=None, allow_expired=False):
+        with self.db() as db:
+            row = db.execute('SELECT value,expires FROM kv WHERE key=?', (key,)).fetchone()
+        if row and (allow_expired or not row[1] or row[1] > time.time()): return json.loads(row[0])
+        return default
+    def put(self, key, value, ttl=0):
+        with self.db() as db:
+            db.execute('INSERT OR REPLACE INTO kv VALUES (?,?,?)', (key, json.dumps(value), time.time()+ttl if ttl else 0))
+    def remove(self, key):
+        with self.db() as db: db.execute('DELETE FROM kv WHERE key=?', (key,))
+    def claim_once(self,key,ttl=86400):
+        with self.db() as db:
+            db.execute('DELETE FROM kv WHERE key=? AND expires>0 AND expires<=?',(key,time.time()))
+            return db.execute('INSERT OR IGNORE INTO kv VALUES(?,?,?)',(key,'true',time.time()+ttl)).rowcount==1
+    def keys(self,prefix):
+        with self.db() as db:
+            return [r[0] for r in db.execute('SELECT key FROM kv WHERE key LIKE ? AND (expires=0 OR expires>?) ORDER BY key',(prefix+'%',time.time()))]
+    def cleanup(self):
+        # Flow tombstones are retained so a late password is never interpreted as a song query.
+        with self.db() as db:
+            db.execute("DELETE FROM kv WHERE expires>0 AND expires<? AND key NOT LIKE 'flow:%'", (time.time()-3600,))
+
+class Client:
+    def __init__(self):
+        self.url = os.environ.get('ACCOUNT_API_URL', 'http://127.0.0.1:4538/account')
+        self.secret = os.environ.get('ACCOUNT_API_KEY', '')
+    def call(self, uid, action, **data):
+        try:
+            tmo = 180 if action in ('musicops_sub', 'playlist_import') else 45
+            r = requests.post(self.url, json={'tg_id': uid, 'action': action, **data},
+                              headers={'Authorization': 'Bearer '+self.secret}, timeout=tmo)
+            return r.json()
+        except Exception:
+            return {'ok': False, 'code': 'temporary', 'message': '账号服务暂时未完成，请稍后重试。电台仍可正常收听。'}
+
+class AccountUI:
+    def __init__(self, send, tg, bot_username, legacy_help, state=None, client=None):
+        self.send, self.tg, self.bot_username = send, tg, bot_username
+        self.legacy_help = legacy_help
+        self.state, self.client = state or State(), client or Client()
+        self.passwords = {}  # RAM only; never saved in State or logs.
+    @staticmethod
+    def esc(value): return html.escape(str(value or ''))
+    def buttons(self,status=None):
+        if status is not None:
+            rows=[];n=status.get('navi',{});p=status.get('plex',{})
+            if not n.get('bound'):
+                if not n.get('username'):rows.append([{'text':'注册 Navidrome','callback_data':'acct:signup'}])
+                rows.append([{'text':'登录 Navidrome','callback_data':'acct:navi'}])
+            if not p.get('bound'):rows.append([{'text':'重新授权 Plex' if p.get('username') else '绑定 Plex / 接收邀请','callback_data':'acct:plex'}])
+            if n.get('bound') and not status.get('ready'):rows.append([{'text':'我的每日推荐','callback_data':'acct:daily'}])
+            if status.get('ready'):rows.append([{'text':'服务地址与歌词设置','callback_data':'acct:services'}])
+            if status.get('ready'):
+                rows.insert(0,[{'text':'🔄 收藏与歌单同步','callback_data':'acct:sync'}])
+                rows.insert(1,[{'text':'🎵 每日推荐','callback_data':'acct:daily'},{'text':'📊 我的收听统计','callback_data':'acct:stats'}])
+            if n.get('bound'):rows.append([{'text':'🎵 Last.fm 授权与音乐档案','callback_data':'acct:lastfm:status'}])
+            if n.get('bound'):rows.append([{'text':'📡 MusicOps 歌单/歌手订阅','callback_data':'acct:sub:list'}])
+            unbind_row=[]
+            if n.get('bound'):unbind_row.append({'text':'🔓 解绑 Navidrome','callback_data':'acct:unbind_ask:navi'})
+            if p.get('bound'):unbind_row.append({'text':'🔓 解绑 Plex','callback_data':'acct:unbind_ask:plex'})
+            if unbind_row:rows.append(unbind_row)
+            rows.append([{'text':'刷新绑定状态','callback_data':'acct:status'}])
+            return rows
+        return [[{'text':'注册 Navidrome','callback_data':'acct:signup'}, {'text':'绑定 Navidrome','callback_data':'acct:navi'}],
+                [{'text':'绑定 Plex / 接收邀请','callback_data':'acct:plex'}],
+                [{'text':'绑定状态','callback_data':'acct:status'}, {'text':'服务指南','callback_data':'acct:services'}]]
+    def private_link(self, chat_id):
+        self.send(chat_id, '请先私聊我完成账号注册或绑定。绑定完成后，仍可回到群里按原来的写法点歌。',
+                  keyboard=[[{'text':'私聊绑定账号','url':'https://t.me/'+self.bot_username+'?start=bind'}]])
+    def error(self, chat_id, result):
+        self.send(chat_id, self.esc(result.get('message') or '操作未完成，请稍后重试。'), keyboard=[[{'text':'查看账号状态','callback_data':'acct:status'}]])
+    def clear(self, uid):
+        self.passwords.pop(uid, None);self.state.remove('flow:'+str(uid))
+    def flow(self, uid, step, **data):
+        self.passwords.pop(uid, None)
+        self.state.put('flow:'+str(uid), {'step':step,'until':time.time()+900,**data}, ttl=900)
+    def start_navi(self, uid, signup):
+        status = self.client.call(uid, 'status')
+        if not status.get('ok'):return self.error(uid,status)
+        if status.get('navi',{}).get('bound'):
+            return self.render_status(uid, status)
+        self.flow(uid, 'signup_username' if signup else 'login_username')
+        prompt = ('注册 Navidrome：\n请输入新用户名（3–32 位字母、数字、_、- 或 .）。\n注册的是普通用户，不影响现有账号。'
+                  if signup else '绑定已有 Navidrome：\n请输入你的 Navidrome 用户名（不是 Plex 邮箱）。')
+        self.send(uid, prompt+'\n\n/cancel 可取消本次操作。')
+    def start_plex(self, uid):
+        status = self.client.call(uid, 'status')
+        if not status.get('ok'):return self.error(uid,status)
+        if status.get('plex',{}).get('bound'): return self.render_status(uid, status)
+        self.flow(uid, 'plex_email')
+        self.send(uid, '绑定 Plex：\n请提前在 https://plex.tv 注册好 Plex 账号。\n\n现在请输入该 Plex 账号绑定的邮箱。随后通过 Plex 官方页面授权并确认邀请，无需发送 Plex 密码。\n\n/cancel 可取消。')
+    def render_status(self, chat_id, result, message_id=None):
+        if not result.get('ok'): return self.error(chat_id, result)
+        n, p = result.get('navi',{}), result.get('plex',{})
+        lines=['<b>账号绑定状态</b>',
+               ('✅ Navidrome：'+self.esc(n.get('username'))) if n.get('bound') else '⬜ Navidrome：未绑定或需要重新登录',
+               ('✅ Plex：'+self.esc(p.get('username'))) if p.get('bound') else '⬜ Plex：未完成授权或加入',
+               '\n每日推荐：北京时间每天早上 <b>06:00</b> 更新。']
+        if result.get('ready') and result.get('pair_pending'):lines.append('推荐与播放记录同步正在后台建立，不影响已验证账号点歌。')
+        if result.get('ready'): lines.append('✅ 已解锁点歌。继续使用「歌手,歌名 # 留言」或 /song。\n/services 可随时查看服务指南。')
+        elif result.get('pair_error'): lines.append('\n'+self.esc(result['pair_error']))
+        elif result.get('pair_pending'): lines.append('\n两端已验证，正在建立推荐与播放记录同步关联；完成后会自动通知。')
+        else: lines.append('\n可分开绑定两端；两端都完成后才开放点歌。')
+        if p.get('bound'):
+            flow=self.state.get('flow:'+str(chat_id))
+            if flow and flow.get('step','').startswith('plex_'):self.clear(chat_id)
+        if message_id:return self.tg('editMessageText',chat_id=chat_id,message_id=message_id,text='\n'.join(lines),parse_mode='HTML',reply_markup={'inline_keyboard':self.buttons(result)})
+        return self.send(chat_id, '\n'.join(lines), keyboard=self.buttons(result))
+    def render_plex(self, uid, result, message_id=None):
+        def reply(text,keyboard=None):
+            if message_id:return self.tg('editMessageText',chat_id=uid,message_id=message_id,text=text,parse_mode='HTML',reply_markup={'inline_keyboard':keyboard or []})
+            return self.send(uid,text,keyboard=keyboard)
+        recovery=[[{'text':'重新检查授权 / 加入状态','callback_data':'acct:plex_check'}],[{'text':'重开官方授权链接','callback_data':'acct:plex_restart'},{'text':'更改邮箱','callback_data':'acct:plex_email'}],[{'text':'取消本次绑定','callback_data':'acct:cancel'}]]
+        if not result.get('ok'):return reply(self.esc(result.get('message') or 'Plex 暂未完成请求，授权进度已保留，请重新检查。'),keyboard=recovery)
+        phase=result.get('state')
+        if phase=='accounts': return self.render_status(uid,result,message_id=message_id)
+        if phase=='authorize_plex':
+            self.flow(uid,'plex_authorize',email=result['email'],oauth_url=result['oauth_url'])
+            return reply('Plex 邮箱：<b>'+self.esc(result['email'])+'</b>\n\n1. 从下面这条链接进入 Plex 官方页面，登录此邮箱对应的账号。\n2. 官网完成后回机器人，点「已授权，核对账号」。后台也会自动检查。\n3. 账号验证通过后，另行确认是否发送音乐库邀请；已有访问权时直接绑定。\n\n官网若直接返回，不一定会再次显示确认框，以机器人核对结果为准。请勿只打开普通 Plex 首页登录。',
+                      keyboard=[[{'text':'登录 Plex 官方页面授权','url':result['oauth_url']}],
+                                [{'text':'已授权，核对账号','callback_data':'acct:plex_check'}],
+                                [{'text':'重开授权链接','callback_data':'acct:plex_restart'},{'text':'更改邮箱','callback_data':'acct:plex_email'}],
+                                [{'text':'取消','callback_data':'acct:cancel'}]])
+        elif phase=='authorization_pending':
+            keyboard=[]
+            if result.get('oauth_url'):keyboard.append([{'text':'重新打开当前 Plex 官方授权页','url':result['oauth_url']}])
+            return reply(self.esc(result['message'])+'\n后台会继续检查，无需反复点击。',keyboard=keyboard+recovery)
+        elif phase=='invitation_check_pending':
+            return reply(self.esc(result['message']),keyboard=[[{'text':'检查加入状态','callback_data':'acct:plex_check'}],[{'text':'稍后重新确认邀请','callback_data':'acct:plex_confirm'}]])
+        elif phase=='confirm_invitation':
+            return reply('已收到 Plex 官方授权，邮箱验证通过：'+self.esc(result['email'])+'\n确认邀请此 Plex 账号访问音乐库？未确认前不会发送邀请。',
+                      keyboard=[[{'text':'确认发送邀请','callback_data':'acct:plex_confirm'},{'text':'取消','callback_data':'acct:cancel'}]])
+        elif phase=='invitation_pending':
+            text=('此 Plex 账号已有音乐库访问授权，正在等待账号状态刷新：' if result.get('access_already_granted') else ('Plex 访问授权已补充或更新，账号：' if result.get('updated_share') else ('邀请邮件已发送至 ' if result.get('email_sent') else '邀请已在 Plex 中待接收，邮箱：')))+self.esc(result['email'])
+            text+='\n\n请点击下面链接加入，或查看邮件（含垃圾邮件）。接受后返回点击「已加入，检查绑定」。'
+            if not result.get('specific_join_url'): text+='\nPlex 本次未返回专属链接，按钮将打开官方邀请页面。'
+            text+='\n\n刚接受邀请可能需要几秒生效；重复检查不会重复发送邮件。'
+            return reply(text,keyboard=[[{'text':'一键加入 Plex 音乐库' if result.get('specific_join_url') else '前往 Plex 接收邀请','url':result['join_url']}],
+                                        [{'text':'已加入，检查绑定','callback_data':'acct:plex_check'}]])
+    def handle_message(self,msg):
+        entered=msg.get('text') or '';raw=entered.strip();uid=(msg.get('from') or {}).get('id');chat=msg.get('chat') or {};chat_id=chat.get('id')
+        if not uid or not raw:return False
+        cmd=raw.split(None,1)[0].split('@')[0].lower() if raw.startswith('/') else ''
+        args=raw.split(None,1)[1].strip().lower() if len(raw.split(None,1))>1 else ''
+        commands={'/signup','/login','/unbind','/解绑','/sub','/subscribe','/订阅','/status','/bindstatus','/cancel','/services','/daily','/start','/help','/menu','/find','/sync','/health','/stats','/lastfm','/import','/歌单'}
+        if chat.get('type','private')!='private':
+            if cmd in commands: self.private_link(chat_id);return True
+            return False
+        if cmd in commands:
+            if cmd in ('/import','/歌单'):
+                self.send(uid,
+                    '🎧 <b>歌单导入</b>\n\n'
+                    '把<b>网易云</b>或<b>QQ 音乐</b>的歌单链接直接发给我，我会：\n'
+                    '① 逐首在曲库里找（每 100 首一批，跑完一批报一次）\n'
+                    '② 在你自己的 Navidrome 里生成同样排序的歌单，Plex 约 5 分钟后自动同步\n'
+                    '③ 把库里没有的歌列出来（歌名 / 歌手 / 专辑）\n\n'
+                    '同一个歌单再发一次时，可以选择<b>覆盖原歌单</b>或<b>生成新歌单</b>。\n\n'
+                    '现在直接把链接发过来就行。单次最多 2000 首。')
+                return True
+            if cmd=='/lastfm':
+                self.render_lastfm(uid,raw.split(None,1)[1] if len(raw.split(None,1))>1 else 'status');return True
+            if cmd in ('/find','/sync','/health','/stats'):
+                if cmd=='/find':
+                    query=raw.split(None,1)[1] if len(raw.split(None,1))>1 else ''
+                    self.render_links(uid,self.client.call(uid,'find',query=query))
+                elif cmd=='/sync':self.render_sync(uid,self.client.call(uid,'sync_status'))
+                elif cmd=='/stats':
+                    result=self.client.call(uid,'my_stats')
+                    if result.get('ok'):self.send(uid,self.esc(result['text']))
+                    else:self.error(uid,result)
+                else:
+                    result=self.client.call(uid,'health')
+                    if result.get('ok'):self.send(uid,'<b>服务健康状态</b>\n'+self.esc(json.dumps(result.get('health',{}),ensure_ascii=False,indent=2)))
+                    else:self.error(uid,result)
+                return True
+            if cmd in ('/start','/help','/menu'):
+                status=self.client.call(uid,'status')
+                if status.get('ok') and status.get('ready'):
+                    text='<b>你的音乐入口</b>\n\n🔎 /find 歌名或歌手：查歌并打开双端入口，不会点歌\n🎙 /song 歌手,歌名：交给 DJ 安排播放\n📻 /queue 当前播放与待播队列\n🎵 /daily 你的每日推荐（北京时间06:00更新）\n🔄 /sync 收藏、个人歌单同步及冲突处理\n🎧 直接发送网易云 / QQ 音乐歌单链接：导入成你自己的歌单，缺歌会列出，可覆盖或新建\n📊 /stats 你的过去24小时收听\n🌐 /services 服务地址、歌词设置\n👤 /status 账号状态\n\n每天22:30收到日报，周日20:00收到周榜，均为北京时间。\n\n⚠️ 电台只能在 Navidrome 端收听（Plexamp 不支持自定义直播流）。想听电台请先切换到 Navi。'
+                else:
+                    text='<b>欢迎来到音乐电台</b>\n\n① 没有 Navidrome 账号：/signup 自助注册；已有账号：/login navi。\n② 先注册 Plex 账号，再 /login plex，用注册邮箱完成官方授权、接收音乐库邀请。两端可任意顺序绑定。\n③ /status 查看进度；两端验证成功后解锁点歌、个人电台和同步。\n\n⚠️ 电台只能在 Navidrome 端收听（Plexamp 不支持自定义直播流）。想听电台请先切换到 Navi。\n\n/cancel 退出当前输入步骤，已绑定账号保留。请只在私聊中输入账号信息，机器人不会索要 Plex 密码。'
+                if cmd=='/help':text+='\n\n'+self.legacy_help
+                text+='\n\n🎵 /lastfm 绑定 Last.fm，同步双端听歌记录、查看个人榜单与喜欢。'
+                text+='\n📡 /sub 订阅歌单或歌手（自动走 MusicOps 无损下载入库）\n🔓 /unbind 解绑 Navidrome 或 Plex 账号'
+                self.send(uid,text,keyboard=self.buttons(status if status.get('ok') else None))
+            elif cmd=='/signup': self.start_navi(uid,True)
+            elif cmd=='/login':
+                if args in ('navi','navidrome'):self.start_navi(uid,False)
+                elif args=='plex':self.start_plex(uid)
+                else:self.send(uid,'选择要绑定的平台。两端可以分开操作，先完成任意一端都可以。',keyboard=self.buttons())
+            elif cmd in ('/unbind','/解绑'):
+                self.start_unbind(uid, args)
+            elif cmd in ('/sub','/subscribe','/订阅'):
+                raw_args = raw.split(None,1)[1].strip() if len(raw.split(None,1))>1 else ''
+                self.handle_sub_command(uid, raw_args)
+            elif cmd in ('/status','/bindstatus'): self.render_status(uid,self.client.call(uid,'status'))
+            elif cmd=='/cancel':
+                self.clear(uid);self.client.call(uid,'cancel');self.send(uid,'已取消当前输入或邀请授权流程。已经完成的账号绑定会保留。',keyboard=self.buttons())
+            elif cmd=='/services':
+                result=self.client.call(uid,'services')
+                if result.get('ok'):self.send(uid,self.esc(result['guide']))
+                else:self.error(uid,result)
+            elif cmd=='/daily':
+                result=self.client.call(uid,'daily')
+                if not result.get('ok'):self.error(uid,result)
+                else:self.send(uid,'<b>你的每日推荐</b>\n名称：'+self.esc(result['name'])+'\n更新时间：北京时间每天 06:00\n'+
+                               ('当前批次：'+self.esc(result['date'])+' · '+str(result['count'])+' 首' if result.get('date') else '首次推荐正在准备，稍后在音乐客户端的歌单中查看。')+
+                               '\nPlex：'+('已同步' if result.get('plex_ready') else '绑定并加入 Plex 音乐库后自动同步'))
+            return True
+        flow=self.state.get('flow:'+str(uid),allow_expired=True)
+        if not flow:
+            url=self.playlist_link(raw)
+            if url:
+                if chat.get('type','private')!='private':
+                    self.send(chat_id,'歌单导入在私聊里进行，已经发到你私聊了。')
+                self.start_import(uid,url);return True
+            return False
+        step=flow['step']
+        if step.endswith('password') or step=='signup_confirm':self.tg('deleteMessage',chat_id=uid,message_id=msg.get('message_id'))
+        if time.time()>flow['until']:
+            self.clear(uid);self.send(uid,'本次输入步骤已超时，请 /signup 或 /login 重新开始。刚才的内容没有作为点歌提交。');return True
+        if raw.startswith('/'):
+            self.send(uid,'你正在输入账号信息。请先 /cancel，再使用其他命令。');return True
+        if step in ('signup_username','login_username'):
+            if step=='signup_username' and not re.fullmatch(r'[A-Za-z0-9_.-]{3,32}',raw):
+                self.send(uid,'用户名格式不符合要求，请输入 3–32 位字母、数字、_、- 或 .。');return True
+            if len(raw)>128:self.send(uid,'用户名太长，请重新输入。');return True
+            self.flow(uid,'signup_password' if step=='signup_username' else 'login_password',username=raw)
+            self.send(uid,'请输入 Navidrome 密码'+('（8–128 位）' if step=='signup_username' else '')+'。\n仅用于这次注册或验证，机器人不会保存密码，并会尝试删除这条密码消息。')
+        elif step=='signup_password':
+            if not 8<=len(entered)<=128:self.send(uid,'密码需为 8–128 位，请重新设置。');return True
+            flow.update(step='signup_confirm',until=time.time()+900);self.state.put('flow:'+str(uid),flow,ttl=900);self.passwords[uid]=entered
+            self.send(uid,'请再输入一次密码以确认。')
+        elif step=='signup_confirm':
+            password=self.passwords.pop(uid,None)
+            if password is None or entered!=password:
+                self.flow(uid,'signup_password',username=flow['username']);self.send(uid,'密码确认不一致或会话已重启，请重新设置密码。');return True
+            self.send(uid,'正在创建普通账号并开通音乐库访问…')
+            result=self.client.call(uid,'signup',username=flow['username'],password=password)
+            if result.get('ok'):self.clear(uid);self.render_status(uid,result)
+            else:
+                self.flow(uid,'signup_password',username=flow['username']);self.error(uid,result)
+        elif step=='login_password':
+            self.send(uid,'正在验证 Navidrome 登录…')
+            result=self.client.call(uid,'login',username=flow['username'],password=entered)
+            if result.get('ok'):self.clear(uid);self.render_status(uid,result)
+            else:self.error(uid,result)
+        elif step=='sub_playlist':
+            self.clear(uid);self.do_sub_add(uid, 'playlist', raw, subscribe=True)
+        elif step=='once_playlist':
+            self.clear(uid);self.do_sub_add(uid, 'playlist', raw, subscribe=False)
+        elif step=='sub_artist':
+            self.clear(uid);self.do_sub_artist_flow(uid, raw, subscribe=True)
+        elif step=='once_artist':
+            self.clear(uid);self.do_sub_artist_flow(uid, raw, subscribe=False)
+        elif step=='sub_album':
+            self.clear(uid);self.do_sub_album_flow(uid, raw, subscribe=True)
+        elif step=='once_album':
+            self.clear(uid);self.do_sub_album_flow(uid, raw, subscribe=False)
+        elif step=='plex_email':
+            result=self.client.call(uid,'plex_start',email=raw)
+            if result.get('ok'):self.render_plex(uid,result)
+            else:self.error(uid,result)
+        elif step=='plex_authorize':
+            if re.fullmatch(r'[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+',raw):self.render_plex(uid,self.client.call(uid,'plex_start',email=raw))
+            else:self.render_plex(uid,self.client.call(uid,'plex_confirm',confirm=False))
+        return True
+    def handle_callback(self,cq):
+        data=cq.get('data','')
+        if not data.startswith('acct:'):return False
+        uid=(cq.get('from') or {}).get('id');chat=(cq.get('message') or {}).get('chat') or {}
+        self.tg('answerCallbackQuery',callback_query_id=cq.get('id'),text='正在处理…')
+        if not uid or chat.get('type','private')!='private':self.private_link(chat.get('id'));return True
+        action=data[5:]
+        if action.startswith('pl|'):
+            try:_,mode,key=action.split('|',2)
+            except ValueError:return True
+            self.apply_import(uid,key,mode);return True
+        if action.startswith('lastfm:'):
+            callback_id=cq.get('id')
+            if callback_id and not self.state.claim_once('lastfm-callback:'+str(uid)+':'+str(callback_id)):return True
+            message_id=(cq.get('message') or {}).get('message_id')
+            if action in ('lastfm:backfill','lastfm:backfill_confirm','lastfm:unlink','lastfm:unlink_confirm','lastfm:check','lastfm:start') and message_id:
+                revision=(cq.get('message') or {}).get('edit_date') or (cq.get('message') or {}).get('date') or 0
+                once='lastfm-button:'+str(uid)+':'+str(chat.get('id'))+':'+str(message_id)+':'+str(revision)+':'+action
+                if not self.state.claim_once(once):return True
+                self.tg('editMessageReplyMarkup',chat_id=chat['id'],message_id=message_id,reply_markup={'inline_keyboard':[]})
+            self.render_lastfm(uid,action.split(':',1)[1],message_id=message_id);return True
+        if action in ('sync','stats'):
+            self.handle_message({'text':'/'+action,'from':{'id':uid},'chat':{'id':uid,'type':'private'}});return True
+        if action.startswith('resolve:'):
+            try:
+                _,index,choice,version=action.split(':')
+                result=self.client.call(uid,'sync_resolve',index=int(index),choice=choice,version=version)
+                if result.get('ok'):self.send(uid,'选择已保存，下一轮同步会执行。原有版本有恢复记录，可 /sync 查看进度。')
+                else:self.error(uid,result)
+            except (ValueError,KeyError):self.send(uid,'此按钮已无效，请重新 /sync。')
+        elif action=='signup':self.start_navi(uid,True)
+        elif action=='navi':self.start_navi(uid,False)
+        elif action=='plex':self.start_plex(uid)
+        elif action in ('plex_confirm','plex_check','plex_restart'):
+            callback_id=cq.get('id')
+            if callback_id and not self.state.claim_once('plex-callback:'+str(uid)+':'+str(callback_id)):return True
+            message_id=(cq.get('message') or {}).get('message_id')
+            result=self.client.call(uid,'plex_restart') if action=='plex_restart' else self.client.call(uid,'plex_confirm',confirm=action=='plex_confirm')
+            self.render_plex(uid,result,message_id=message_id)
+        elif action=='plex_email':
+            self.flow(uid,'plex_email');self.send(uid,'请输入正确的 Plex 注册邮箱，新的授权链接会替换本次旧链接。无需发送 Plex 密码。')
+        elif action=='status':self.render_status(uid,self.client.call(uid,'status'))
+        elif action=='daily':self.handle_message({'text':'/daily','from':{'id':uid},'chat':{'id':uid,'type':'private'}})
+        elif action=='services':
+            r=self.client.call(uid,'services')
+            if r.get('ok'):self.send(uid,self.esc(r['guide']))
+            else:self.error(uid,r)
+        elif action.startswith('unbind_ask:'):
+            target=action.split(':',1)[1]
+            self.confirm_unbind(uid, target)
+        elif action.startswith('unbind_do:'):
+            target=action.split(':',1)[1]
+            res=self.client.call(uid,'unbind',target=target)
+            if res.get('ok'):
+                self.clear(uid)
+                self.send(uid,'✅ '+self.esc(res.get('message') or '已解绑。'))
+                self.render_status(uid, res)
+            else:
+                self.error(uid, res)
+        elif action=='sub:list':
+            self.render_subscriptions(uid)
+        elif action=='sub:manage':
+            self.render_sub_manage(uid)
+        elif action in ('sub:add_playlist','sub:once_playlist'):
+            sub = (action == 'sub:add_playlist')
+            self.flow(uid, 'sub_playlist' if sub else 'once_playlist')
+            title = '📡 <b>订阅歌单（周期自动追新）</b>' if sub else '📥 <b>单次入库歌单（不订阅）</b>'
+            self.send(uid, title + '\n\n请发送任意平台公开歌单链接或分享文案（支持网易云、QQ 音乐、<b>汽水音乐</b>、酷狗、酷我、咪咕、Spotify、Apple Music、YouTube、Qobuz、Deezer）。\n\n/cancel 可取消。')
+        elif action in ('sub:add_artist','sub:once_artist'):
+            sub = (action == 'sub:add_artist')
+            self.flow(uid, 'sub_artist' if sub else 'once_artist')
+            title = '🎤 <b>订阅歌手（周期自动追新）</b>' if sub else '📥 <b>单次入库歌手（不订阅）</b>'
+            self.send(uid, title + '\n\n请发送歌手名称、网易云歌手链接或歌手 ID（不确定的会发候选按钮让你确认）。\n\n/cancel 可取消。')
+        elif action in ('sub:add_album','sub:once_album'):
+            sub = (action == 'sub:add_album')
+            self.flow(uid, 'sub_album' if sub else 'once_album')
+            title = '📀 <b>订阅专辑（追踪并入库）</b>' if sub else '💿 <b>单次入库专辑（不订阅）</b>'
+            self.send(uid, title + '\n\n请发送：<code>歌手名 - 专辑名</code> 或 <code>歌手名 - 专辑名 2024</code>（可选补充年份；不确定的会发候选按钮让你确认）。\n\n/cancel 可取消。')
+        elif action.startswith('sub:pick:'):
+            parts = action.split(':')
+            if len(parts) == 4:
+                self.handle_sub_pick(uid, parts[2], parts[3])
+        elif action.startswith('sub:check:'):
+            pid=action.split(':',2)[2]
+            self.send(uid,'⏳ 正在触发 MusicOps 检查订阅并入库：<code>'+self.esc(pid)+'</code>…')
+            res=self.client.call(uid,'musicops_sub',op='check',playlist_id=pid)
+            if res.get('ok'):
+                checked=res.get('checked') or {}
+                self.send(uid,'✅ 订阅检查已触发：<code>'+self.esc(pid)+'</code>\n新增入队：'+str(checked.get('queued',0))+' 项')
+            else:
+                self.error(uid,res)
+        elif action.startswith('sub:del:'):
+            pid=action.split(':',2)[2]
+            res=self.client.call(uid,'musicops_sub',op='delete',playlist_id=pid)
+            if res.get('ok'):
+                self.send(uid,'🗑 已取消订阅：<code>'+self.esc(pid)+'</code>')
+                self.render_subscriptions(uid)
+            else:
+                self.error(uid,res)
+        elif action=='cancel':self.clear(uid);self.client.call(uid,'cancel');self.send(uid,'已取消，已经完成的绑定保留。')
+        return True
+    def render_lastfm(self,uid,operation='status',message_id=None):
+        def reply(text,keyboard=None):
+            if message_id:
+                # Navigation updates one panel. A slow/uncertain Telegram response
+                # must never cause a fallback send and duplicate visible messages.
+                return self.tg('editMessageText',chat_id=uid,message_id=message_id,text=text,parse_mode='HTML',reply_markup={'inline_keyboard':keyboard or []})
+            return self.send(uid,text,keyboard=keyboard)
+        operation,_,query=operation.partition(' ')
+        operation=operation.lower()
+        if operation=='unlink':
+            reply('解除后停止本系统提交听歌记录与同步喜欢，Last.fm 已有数据保留。确认解除？',keyboard=[[{'text':'确认解除 Last.fm','callback_data':'acct:lastfm:unlink_confirm'},{'text':'返回','callback_data':'acct:lastfm:status'}]])
+            return
+        if operation=='backfill':
+            reply('补传近14天内保存了准确时间戳的真实听歌记录？这些记录会进入你的 Last.fm 个人档案，后台会先核对重复记录。',keyboard=[[{'text':'确认补传近14天记录','callback_data':'acct:lastfm:backfill_confirm'},{'text':'返回','callback_data':'acct:lastfm:status'}]])
+            return
+        if operation=='backfill_confirm':operation='backfill'
+        if operation=='unlink_confirm':operation='unlink'
+        if operation not in ('status','start','check','unlink','recent','tracks','artists','albums','tags','friends','weekly','info','artist','album','similar','search','tag','untag','profile','backfill'):
+            reply('用法：/lastfm，打开授权、听歌记录与个人音乐档案。');return
+        result=self.client.call(uid,'lastfm',operation=operation,query=query)
+        if not result.get('ok'):return reply(self.esc(result.get('message') or '操作未完成，请稍后 /lastfm 重试。'),keyboard=[[{'text':'返回 Last.fm 状态','callback_data':'acct:lastfm:status'}]])
+        keyboard=[]
+        if result.get('url'):
+            keyboard.append([{'text':'打开 Last.fm 官方授权','url':result['url']}])
+            keyboard.append([{'text':'已授权，检查绑定','callback_data':'acct:lastfm:check'}])
+        else:
+            keyboard.append([{'text':'授权绑定 / 重新授权','callback_data':'acct:lastfm:start'},{'text':'刷新状态','callback_data':'acct:lastfm:status'}])
+            keyboard.extend([[{'text':'最近播放','callback_data':'acct:lastfm:recent'},{'text':'歌曲榜','callback_data':'acct:lastfm:tracks'}],
+                             [{'text':'艺人榜','callback_data':'acct:lastfm:artists'},{'text':'专辑榜','callback_data':'acct:lastfm:albums'}],
+                             [{'text':'个人风格','callback_data':'acct:lastfm:tags'},{'text':'好友','callback_data':'acct:lastfm:friends'},{'text':'周榜','callback_data':'acct:lastfm:weekly'}],
+                             [{'text':'个人档案','callback_data':'acct:lastfm:profile'},{'text':'补传近14天记录','callback_data':'acct:lastfm:backfill'}],
+                             [{'text':'解除 Last.fm 绑定','callback_data':'acct:lastfm:unlink'}]])
+        text=result.get('text','Last.fm')
+        if operation=='status':text+='\n\n更多：/lastfm info 歌手 | 歌名；artist 歌手；album 歌手 | 专辑；similar 歌手 | 歌名；search 搜索词；tag 或 untag 歌手 | 歌名 | 标签。\nLast.fm 旧电台/歌单 API 已停止提供；每日推荐仍在 Plex 和 Navi 的私人歌单中更新。'
+        reply(self.esc(text),keyboard=keyboard)
+    PLAYLIST_HOSTS=('music.163.com','163cn.tv','y.qq.com','c.y.qq.com','y.qq.com',
+                    'kugou.com','kuwo.cn','qishui.douyin.com','music.douyin.com','v.douyin.com',
+                    'music.migu.cn','bilibili.com','b23.tv','music.apple.com','open.spotify.com',
+                    'spotify.link','music.youtube.com','youtube.com','youtu.be','tidal.com','qobuz.com','deezer.com','deezer.page.link')
+    def playlist_link(self,text):
+        match=re.search(r'https?://[^\s<>]+',text or '')
+        if not match:return None
+        url=match.group(0)
+        return url if any(host in url for host in self.PLAYLIST_HOSTS) else None
+    def send_photo(self,chat_id,data_url,caption=''):
+        """把 MusicOps 返回的 data:image/png;base64 直接当图片发给用户。"""
+        import base64
+        if not data_url or ',' not in data_url:return False
+        try:
+            raw=base64.b64decode(data_url.split(',',1)[1])
+            token=os.environ.get('TG_TOKEN','')
+            if not token:return False
+            r=requests.post('https://api.telegram.org/bot'+token+'/sendPhoto',
+                            data={'chat_id':chat_id,'caption':caption,'parse_mode':'HTML'},
+                            files={'photo':('login.png',raw,'image/png')},timeout=45)
+            return bool(r.json().get('ok'))
+        except Exception:
+            return False
+    def offer_login(self,uid,url,platform):
+        """在 TG 里完成平台登录（扫码 / 粘贴 Cookie），成功后自动重试解析。"""
+        label={'netease':'网易云音乐','qqmusic':'QQ 音乐','qishui':'汽水音乐','kugou':'酷狗音乐',
+               'kuwo':'酷我音乐','migu':'咪咕音乐','bilibili':'bilibili','applemusic':'Apple Music',
+               'spotify':'Spotify','youtube':'YouTube Music'}.get(platform,platform)
+        result=self.client.call(uid,'playlist_import',stage='qr_create',platform=platform)
+        if not result.get('ok'):
+            self.send(uid,'这个歌单需要登录 <b>'+self.esc(label)+'</b>，但没能生成登录二维码：\n'
+                          +self.esc(result.get('message') or '平台暂不支持扫码')+
+                          '\n\n可以先在 MusicOps 网页端完成登录，再回来发链接。')
+            return
+        caption='请用 <b>'+self.esc(label)+'</b> App 扫码登录'
+        if result.get('url'):caption+='\n或点开：'+self.esc(result.get('url'))
+        if not self.send_photo(uid,result.get('image'),caption):
+            self.send(uid,'登录二维码已生成，但发送图片失败。可以先在 MusicOps 网页端登录。')
+        session=result.get('session_id') or ''
+        def poll():
+            for _ in range(90):
+                time.sleep(2)
+                try:
+                    q=self.client.call(uid,'playlist_import',stage='qr_poll',platform=platform,session=session)
+                except Exception:
+                    continue
+                if not q.get('ok'):continue
+                status=(q.get('status') or '').lower()
+                if q.get('saved') or status in ('ok','success','confirmed'):
+                    self.send(uid,'✅ '+self.esc(label)+' 登录成功，继续解析歌单…')
+                    self.start_import(uid,url);return
+                if status in ('expired','failed','cancelled'):
+                    self.send(uid,'登录已失效，请重新发一次歌单链接。');return
+            self.send(uid,'登录等待超时，请重新发一次歌单链接。')
+        threading.Thread(target=poll,daemon=True).start()
+    def start_import(self,uid,url):
+        self.send(uid,'🎧 正在解析歌单…')
+        result=self.client.call(uid,'playlist_import',stage='parse',url=url)
+        if not result.get('ok'):
+            code=str(result.get('code') or '')
+            if code.startswith('need_login:'):
+                return self.offer_login(uid,url,code.split(':',1)[1])
+            return self.error(uid,result)
+        if result.get('complete'):return self.render_import(uid,result)
+        key=result.get('key') or ''
+        total=result.get('total') or 0
+        batches=result.get('batches') or 1
+        if result.get('truncated'):
+            self.send(uid,'这首歌单超过单次上限，只处理前 %d 首。' % total)
+        # 进度汇报节奏：1000 首以内只发开始+汇总；超过才每 1000 首报一次
+        step=1000 if total>1000 else 0
+        next_report=step
+        self.send(uid,'《%s》共 %d 首，正在匹配曲库%s。' % (
+            self.esc(result.get('name')),total,('（每 %d 首报一次进度）' % step) if step else ''))
+        while True:
+            batch=self.client.call(uid,'playlist_import',stage='match',key=key)
+            if not batch.get('ok'):return self.error(uid,batch)
+            cursor=int(batch.get('cursor') or 0)
+            if step and (cursor>=next_report or cursor>=total):
+                miss=batch.get('missing') or []
+                lines=['已处理 %d/%d 首 · 累计匹配 %d' % (cursor,total,batch.get('cumulative_matched') or 0)]
+                if miss:
+                    lines.append('本批缺 %d 首，例如：' % len(miss))
+                    for track in miss[:3]:
+                        lines.append('  · '+self.esc(track.get('title'))+' — '+self.esc(track.get('artist')))
+                self.send(uid,'\n'.join(lines))
+                next_report=cursor+step
+            if cursor>=total:break
+        final=self.client.call(uid,'playlist_import',stage='finalize',key=key)
+        if not final.get('ok'):return self.error(uid,final)
+        self.render_import(uid,final)
+    def render_import(self,uid,result,message_id=None):
+        key=result.get('key') or ''
+        names={'netease':'网易云','qqmusic':'QQ 音乐','qishui':'汽水音乐','kugou':'酷狗音乐',
+               'kuwo':'酷我音乐','migu':'咪咕音乐','bilibili':'bilibili','applemusic':'Apple Music',
+               'spotify':'Spotify','youtube':'YouTube Music'}
+        platform=names.get(result.get('platform'),result.get('platform') or '歌单')
+        lines=['<b>'+self.esc(result.get('name'))+'</b>',
+               platform+' · 共 '+str(result.get('total',0))+' 首',
+               '库内匹配 <b>'+str(result.get('matched_count',0))+'</b> 首 · 缺失 '+str(result.get('missing_count',0))+' 首']
+        if result.get('incomplete'):
+            lines.append('⚠️ 平台只返回了部分曲目，结果可能不完整：'+self.esc(result.get('reason') or '可见部分'))
+        if result.get('truncated'):lines.append('（单次最多 2000 首，其余未处理）')
+        missing=result.get('missing') or []
+        if missing:
+            lines.append('')
+            lines.append('<b>库里没有：</b>')
+            for track in missing[:20]:
+                album=('《'+self.esc(track.get('album'))+'》') if track.get('album') else ''
+                lines.append('• '+self.esc(track.get('title'))+' — '+self.esc(track.get('artist'))+' '+album)
+            if len(missing)>20:lines.append('…另有 '+str(len(missing)-20)+' 首')
+        keyboard=[]
+        existing=result.get('existing')
+        if result.get('matched_count'):
+            if existing:
+                lines.append('')
+                lines.append('此前导入过：'+self.esc(existing.get('name'))+'（'+str(existing.get('count'))+' 首）')
+                keyboard.append([{'text':'覆盖原歌单','callback_data':'pl|over|'+key},
+                                 {'text':'生成新歌单','callback_data':'pl|new|'+key}])
+            else:
+                keyboard.append([{'text':'创建歌单','callback_data':'pl|new|'+key}])
+        else:
+            lines.append('')
+            lines.append('库里一首都没匹配上，暂时无法创建歌单。')
+        ingestible=result.get('ingestible') or 0
+        if ingestible:
+            keyboard.append([{'text':'把 %d 首缺失提交 MusicOps 入库' % ingestible,'callback_data':'pl|ingest|'+key}])
+        keyboard.append([{'text':'取消','callback_data':'pl|cancel|'+key}])
+        text='\n'.join(lines)
+        if message_id:
+            return self.tg('editMessageText',chat_id=uid,message_id=message_id,text=text,parse_mode='HTML',reply_markup={'inline_keyboard':keyboard})
+        return self.send(uid,text,keyboard=keyboard)
+    def apply_import(self,uid,key,mode):
+        if mode=='cancel':return self.send(uid,'已取消，这次歌单没有改动。')
+        if mode=='ingest':
+            self.send(uid,'正在把缺失曲目提交到 MusicOps 入库…')
+            result=self.client.call(uid,'playlist_import',stage='ingest',key=key)
+            if not result.get('ok'):return self.error(uid,result)
+            self.send(uid,'✅ 已提交 <b>'+str(result.get('submitted',0))+'</b> 首到 MusicOps\n\n'
+                          'MusicOps 会按它自己的流程搜索音源 → 下载 → 整理入库。\n'
+                          '入库完成后重新发一次歌单链接，就能把这几首也放进歌单。',
+                      keyboard=[[{'text':'查看我的歌单同步','callback_data':'acct:sync'}]])
+            return
+        self.send(uid,'正在写入 Navidrome…')
+        result=self.client.call(uid,'playlist_import',stage='apply',mode=mode,key=key)
+        if not result.get('ok'):return self.error(uid,result)
+        verb='覆盖' if result.get('mode')=='overwrite' else '创建'
+        extra=''
+        if result.get('deduped'):
+            extra='\n（已去掉 %d 首重复曲目 —— Plex 不允许同一首歌在歌单里出现两次）' % result['deduped']
+        text=('✅ 已'+verb+'歌单\n<b>'+self.esc(result.get('name'))+'</b>\n'
+              +str(result.get('count',0))+' 首'+extra+'\n\n'
+              'Navidrome 已生效；Plex 会在约 2 分钟内由同步任务自动生成同一歌单。')
+        self.send(uid,text,keyboard=[[{'text':'查看同步状态','callback_data':'acct:sync'}]])
+    def gate(self,uid,chat_id):
+        result=self.client.call(uid,'gate')
+        if result.get('ok'):return True
+        self.send(chat_id,self.esc(result.get('message') or '请先完成两端账号绑定。'),
+                  keyboard=[[{'text':'私聊注册或绑定','url':'https://t.me/'+self.bot_username+'?start=bind'}]])
+        return False
+    def render_links(self,uid,result):
+        if not result.get('ok'):return self.error(uid,result)
+        if not result.get('songs'):return self.send(uid,'没有找到可访问的歌曲。')
+        for song in result['songs'][:5]:
+            buttons=[]
+            for key,label in [('plex','在 Plex 中打开'),('navi','在 Navidrome 中打开')]:
+                if song.get('links',{}).get(key):buttons.append({'text':label,'url':song['links'][key]})
+            self.send(uid,'<b>'+self.esc(song['title'])+'</b> — '+self.esc(song['artist'])+'\n'+self.esc(song.get('album','')),keyboard=[buttons] if buttons else None)
+    def render_sync(self,uid,result):
+        if not result.get('ok'):return self.error(uid,result)
+        self.send(uid,'<b>你的两端同步</b>\n已关联 '+str(result.get('pairs',0))+' 份个人歌单。\n收藏和个人歌单约每 5 分钟同步，播放记录约每 2 分钟同步。\n智能歌单、公开歌单和每日推荐不参与个人歌单双向编辑。\n删除后另一端保留为「已删除 · 原名」；可复制该歌单恢复。')
+        for item in result.get('unsupported',[])[:10]:
+            self.send(uid,'<b>'+self.esc(item['name'])+'</b>\n'+self.esc(item['reason']))
+        for item in result.get('conflicts',[])[:10]:
+            prefix='acct:resolve:'+str(item['index'])+':'
+            suffix=':'+item['version']
+            self.send(uid,'<b>两端都修改了：'+self.esc(item['name'])+'</b>\nNavidrome '+str(item['nav_count'])+' 首 · Plex '+str(item['plex_count'])+' 首。两边当前内容已保留，请选择：',keyboard=[
+                [{'text':'保留两个版本','callback_data':prefix+'both'+suffix}],
+                [{'text':'以 Navi 为准','callback_data':prefix+'nav'+suffix},{'text':'以 Plex 为准','callback_data':prefix+'plex'+suffix}]])
+    def poll_events(self):
+        result=self.client.call(1,'events')
+        if not result.get('ok'):return
+        for event in result.get('events',[]):
+            uid=event['tg_id'];kind=event.get('kind','binding_complete')
+            if kind=='plex_authorized':
+                current=self.client.call(uid,'plex_confirm',confirm=False)
+                if not current.get('ok'):continue
+                sent=self.render_plex(uid,current) if current.get('state')=='confirm_invitation' else {'ok':True}
+                if sent and sent.get('ok'):self.client.call(uid,'ack_event',event_id=event['id'])
+                continue
+            status=self.client.call(uid,'status')
+            if kind=='plex_bound':
+                sent=self.render_status(uid,status) if status.get('ok') else None
+                if sent and sent.get('ok'):self.client.call(uid,'ack_event',event_id=event['id'])
+                continue
+            if not status.get('ready'):continue
+            text='✅ <b>Navidrome 与 Plex 已绑定，点歌已解锁</b>\nNavidrome：'+self.esc(status['navi']['username'])+'\nPlex：'+self.esc(status['plex']['username'])+'\n\n'+self.esc(result.get('guide',''))
+            sent=self.send(uid,text)
+            if sent.get('ok'):self.client.call(uid,'ack_event',event_id=event['id'])
+
+    def start_unbind(self, uid, args=''):
+        status = self.client.call(uid, 'status')
+        if not status.get('ok'):
+            return self.error(uid, status)
+        n, p = status.get('navi', {}), status.get('plex', {})
+        if not n.get('bound') and not p.get('bound'):
+            return self.send(uid, '当前没有已绑定的 Navidrome 或 Plex 账号。', keyboard=self.buttons(status))
+        if args in ('navi', 'navidrome', 'nav'):
+            return self.confirm_unbind(uid, 'navi')
+        if args == 'plex':
+            return self.confirm_unbind(uid, 'plex')
+        if args in ('all', '全部', 'both'):
+            return self.confirm_unbind(uid, 'all')
+        rows = []
+        if n.get('bound'):
+            rows.append([{'text': '🔓 解绑 Navidrome（' + str(n.get('username') or '') + '）', 'callback_data': 'acct:unbind_ask:navi'}])
+        if p.get('bound'):
+            rows.append([{'text': '🔓 解绑 Plex（' + str(p.get('username') or p.get('email') or '') + '）', 'callback_data': 'acct:unbind_ask:plex'}])
+        if n.get('bound') and p.get('bound'):
+            rows.append([{'text': '🔓 全部解绑（Navidrome + Plex）', 'callback_data': 'acct:unbind_ask:all'}])
+        rows.append([{'text': '取消', 'callback_data': 'acct:cancel'}])
+        self.send(uid, '<b>解绑账号</b>\n\n请选择要解绑的平台（解绑仅解除 Telegram 与该平台的绑定及同步关联，不会删除你的 Navidrome/Plex 账号和音乐库）：', keyboard=rows)
+
+    def confirm_unbind(self, uid, target):
+        label = {'navi': 'Navidrome', 'plex': 'Plex', 'all': 'Navidrome + Plex'}.get(target, target)
+        self.send(
+            uid,
+            f'⚠️ 确认要解绑 <b>{self.esc(label)}</b> 吗？\n解绑后可随时使用 /login 重新绑定其他账号。',
+            keyboard=[
+                [{'text': f'✅ 确认解绑 {label}', 'callback_data': f'acct:unbind_do:{target}'}, {'text': '取消', 'callback_data': 'acct:cancel'}]
+            ],
+        )
+
+    def _parse_album_query(self, raw):
+        s = (raw or '').strip()
+        year = ''
+        m_yr = re.search(r'(?:^|[\s\(\[（【])((?:19|20)\d{2})(?:[\)\]）】]?)$', s)
+        if m_yr:
+            year = m_yr.group(1)
+            s = s[:m_yr.start()].strip()
+        for sep in (' - ', ' — ', ' – ', ' | ', ' / ', '|', '—'):
+            if sep in s:
+                a, b = s.split(sep, 1)
+                return a.strip(), b.strip(), year
+        parts = s.split(None, 1)
+        if len(parts) == 2:
+            return parts[0].strip(), parts[1].strip(), year
+        return '', s, year
+
+    def handle_sub_command(self, uid, raw_args=''):
+        if not raw_args:
+            return self.render_subscriptions(uid)
+        raw = raw_args.strip()
+        parts = raw.split(None, 1)
+        head = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ''
+        if head in ('list', 'ls', '列表'):
+            return self.render_subscriptions(uid)
+        if head in ('del', 'delete', 'rm', 'remove', '取消') and rest:
+            res = self.client.call(uid, 'musicops_sub', op='delete', playlist_id=rest)
+            if res.get('ok'):
+                self.send(uid, '🗑 已取消订阅：<code>' + self.esc(rest) + '</code>')
+                return self.render_subscriptions(uid)
+            return self.error(uid, res)
+        if head in ('check', 'run', '检查') and rest:
+            self.send(uid, '⏳ 正在触发 MusicOps 检查订阅…')
+            res = self.client.call(uid, 'musicops_sub', op='check', playlist_id=rest)
+            if res.get('ok'):
+                return self.send(uid, '✅ 已触发检查：<code>' + self.esc(rest) + '</code>')
+            return self.error(uid, res)
+        subscribe = True
+        if head in ('once', 'import', '单次', '入库') and rest:
+            subscribe = False
+            raw = rest
+            parts = raw.split(None, 1)
+            head = parts[0].lower()
+            rest = parts[1].strip() if len(parts) > 1 else ''
+        if head in ('album', '专辑') and rest:
+            return self.do_sub_album_flow(uid, rest, subscribe=subscribe)
+        if head in ('artist', 'singer', '歌手') and rest:
+            return self.do_sub_artist_flow(uid, rest, subscribe=subscribe)
+        if head in ('playlist', '歌单') and rest:
+            return self.do_sub_add(uid, 'playlist', rest, subscribe=subscribe)
+        if '/artist' in raw.lower():
+            return self.do_sub_artist_flow(uid, raw, subscribe=subscribe)
+        if 'http://' in raw.lower() or 'https://' in raw.lower() or re.fullmatch(r'\d{4,15}', raw):
+            return self.do_sub_add(uid, 'playlist', raw, subscribe=subscribe)
+        return self.do_sub_artist_flow(uid, raw, subscribe=subscribe)
+
+    def do_sub_artist_flow(self, uid, target, subscribe=True):
+        raw = (target or '').strip()
+        if re.fullmatch(r'\d{2,15}', raw) or 'music.163.com' in raw.lower():
+            return self.do_sub_add(uid, 'artist', raw, subscribe=subscribe)
+        self.send(uid, f'🔎 正在检索歌手「{self.esc(raw)}」候选，请稍候…')
+        res = self.client.call(uid, 'musicops_sub', op='search_artist', target=raw)
+        cands = (res.get('candidates') or []) if res.get('ok') else []
+        if not cands:
+            return self.send(uid, f'未检索到歌手「{self.esc(raw)}」的精确候选，可直接发送网易云歌手主页链接或数字 ID。')
+        import hashlib, time as _t
+        key = hashlib.sha1(f'{uid}:artist:{raw}:{_t.time()}'.encode()).hexdigest()[:10]
+        self.state.put('sub-pick:' + key, {'kind': 'artist', 'subscribe': bool(subscribe), 'candidates': cands, 'raw': raw}, 900)
+        mode_txt = '周期订阅' if subscribe else '单次入库'
+        lines = [f'🎤 <b>请确认要{mode_txt}的歌手：</b>']
+        kb = []
+        for idx, c in enumerate(cands[:5]):
+            meta_parts = [x for x in [c.get('country'), c.get('disambiguation'), (f'{c.get("album_size")}张专辑' if c.get('album_size') else '')] if x]
+            alb_s = f'（{" · ".join(meta_parts)[:24]}）' if meta_parts else ''
+            lines.append(f'{idx+1}. <b>{self.esc(c.get("name"))}</b> {alb_s} · ID <code>{self.esc(c.get("id"))}</code>')
+            kb.append([{'text': f'{idx+1}. {str(c.get("name"))[:22]} {alb_s}', 'callback_data': f'acct:sub:pick:{key}:{idx}'}])
+        kb.append([{'text': '取消', 'callback_data': 'acct:cancel'}])
+        self.send(uid, '\n'.join(lines), keyboard=kb)
+
+    def do_sub_album_flow(self, uid, raw, subscribe=True):
+        artist, album, year = self._parse_album_query(raw)
+        if not album:
+            return self.send(uid, '请按格式发送：<code>歌手名 - 专辑名</code> 或 <code>歌手名 - 专辑名 2024</code>')
+        yr_txt = f' ({year})' if year else ''
+        self.send(uid, f'🔎 正在检索专辑「{self.esc(artist + " - " if artist else "")}{self.esc(album)}{yr_txt}」发行信息…')
+        res = self.client.call(uid, 'musicops_sub', op='search_album', artist=artist, album=album, year=year)
+        cands = (res.get('candidates') or []) if res.get('ok') else []
+        import hashlib, time as _t
+        key = hashlib.sha1(f'{uid}:album:{raw}:{_t.time()}'.encode()).hexdigest()[:10]
+        self.state.put('sub-pick:' + key, {
+            'kind': 'album', 'subscribe': bool(subscribe),
+            'candidates': cands, 'artist': artist, 'album': album, 'year': year
+        }, 900)
+        mode_txt = '订阅并入库' if subscribe else '单次入库'
+        lines = [f'💿 <b>请确认要{mode_txt}的专辑：</b>']
+        kb = []
+        for idx, c in enumerate(cands[:5]):
+            meta = ' · '.join(x for x in [c.get('year'), (f"{c.get('track_count')}轨" if c.get('track_count') else ''), c.get('country')] if x)
+            lines.append(f'{idx+1}. <b>{self.esc(c.get("album"))}</b> — {self.esc(c.get("artist"))}' + (f' ({self.esc(meta)})' if meta else ''))
+            btn_txt = f'{idx+1}. {str(c.get("album"))[:18]} ({c.get("year") or "未知年"})'
+            kb.append([{'text': btn_txt, 'callback_data': f'acct:sub:pick:{key}:{idx}'}])
+        if not cands:
+            lines.append('未在 MusicBrainz 目录找到精确发行，你仍可直接按原词提交给 MusicOps 检索入库：')
+        kb.append([{'text': f'⚡ 按原词直接{mode_txt}', 'callback_data': f'acct:sub:pick:{key}:raw'}])
+        kb.append([{'text': '取消', 'callback_data': 'acct:cancel'}])
+        self.send(uid, '\n'.join(lines), keyboard=kb)
+
+    def handle_sub_pick(self, uid, key, choice):
+        saved = self.state.get('sub-pick:' + key)
+        if not saved:
+            return self.send(uid, '⚠️ 该确认卡片已过期，请重新发送 /sub 命令。')
+        self.state.put('sub-pick:' + key, None, 1)
+        kind = saved.get('kind')
+        sub = bool(saved.get('subscribe'))
+        cands = saved.get('candidates') or []
+        if kind == 'artist':
+            idx = int(choice)
+            if idx < 0 or idx >= len(cands):
+                return self.send(uid, '选项无效。')
+            c = cands[idx]
+            return self.do_sub_add(uid, 'artist', str(c.get('id')), subscribe=sub, display_name=c.get('name'))
+        if kind == 'album':
+            if choice == 'raw':
+                return self.do_sub_album_commit(uid, saved.get('artist',''), saved.get('album',''), saved.get('year',''), '', subscribe=sub)
+            idx = int(choice)
+            if idx < 0 or idx >= len(cands):
+                return self.send(uid, '选项无效。')
+            c = cands[idx]
+            return self.do_sub_album_commit(uid, c.get('artist',''), c.get('album',''), c.get('year',''), c.get('mbid',''), subscribe=sub)
+
+    def do_sub_album_commit(self, uid, artist, album, year, mbid, subscribe=False):
+        mode_txt = '订阅并入库' if subscribe else '单次入库'
+        self.send(uid, f'⏳ 正在向 MusicOps 提交专辑{mode_txt}（Qobuz 优先 → 流媒体回退）…')
+        res = self.client.call(uid, 'musicops_sub', op='add_album', artist=artist, album=album, year=year, mbid=mbid, subscribe=subscribe)
+        if not res.get('ok'):
+            return self.error(uid, res)
+        added = res.get('added') or {}
+        name = added.get('name') or f'{artist} - {album}'
+        pid = added.get('playlist_id') or ''
+        lines = [
+            f'✅ <b>已提交专辑{mode_txt}</b>',
+            f'专辑：{self.esc(name)}',
+        ]
+        if pid:
+            lines.append(f'任务/订阅 ID：<code>{self.esc(pid)}</code>')
+        lines.append('已进入 MusicOps 下载入库队列，将按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。')
+        kb = [[{'text': '📡 查看全部订阅', 'callback_data': 'acct:sub:list'}]]
+        self.send(uid, '\n'.join(lines), keyboard=kb)
+
+    def do_sub_add(self, uid, kind, target, subscribe=True, display_name=''):
+        label = '歌单' if kind == 'playlist' else '歌手'
+        mode_txt = '周期订阅并入库' if subscribe else '单次入库（不订阅）'
+        self.send(uid, f'⏳ 正在向 MusicOps 提交{label}{mode_txt}（Qobuz 优先 → 流媒体回退）…')
+        op = 'add_playlist' if kind == 'playlist' else 'add_artist'
+        res = self.client.call(uid, 'musicops_sub', op=op, target=target, subscribe=subscribe, display_name=display_name)
+        if not res.get('ok'):
+            return self.error(uid, res)
+        added = res.get('added') or {}
+        name = display_name or added.get('name') or target
+        pid = added.get('playlist_id') or ''
+        queued = added.get('queued') or 0
+        lines = [
+            f'✅ <b>已完成 MusicOps {label}{mode_txt}</b>',
+            f'名称：{self.esc(name)}',
+        ]
+        if pid:
+            lines.append(f'ID：<code>{self.esc(pid)}</code>')
+        if added.get('track_count'):
+            lines.append(f'解析曲目：{added.get("track_count")} 首')
+        lines.append(f'已进入 MusicOps 下载入库队列（本次入队：{queued} 项），将按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。')
+        kb = [[{'text': '📡 查看全部订阅', 'callback_data': 'acct:sub:list'}]]
+        if subscribe and pid:
+            kb.insert(0, [{'text': '🔄 立即再次检查入库', 'callback_data': 'acct:sub:check:' + pid[:48]}])
+        self.send(uid, '\n'.join(lines), keyboard=kb)
+
+    def render_subscriptions(self, uid):
+        res = self.client.call(uid, 'musicops_sub', op='list')
+        if not res.get('ok'):
+            return self.error(uid, res)
+        items = res.get('subscriptions') or []
+        is_admin = (int(uid) == 0)
+        scope_txt = '全部订阅' if is_admin else '我的订阅'
+        lines = [
+            '<b>📡 MusicOps 入库与订阅中心</b>（Qobuz 优先 → 流媒体回退）',
+            f'当前{scope_txt}：<b>{len(items)}</b> 项',
+            '',
+            '<b>支持直接发送任意平台链接：</b>歌单 / 专辑 / 单曲（网易云、QQ、汽水、酷狗、酷我、Spotify、Apple Music、YouTube、Qobuz、Deezer）',
+            '<b>快捷命令：</b>',
+            '• 单次：<code>/sub once 链接</code> · <code>/sub once artist 歌手</code> · <code>/sub once album 歌手 - 专辑 [年份]</code>',
+            '• 订阅：<code>/sub 链接</code> · <code>/sub artist 歌手</code> · <code>/sub album 歌手 - 专辑 [年份]</code>',
+        ]
+        kb = [
+            [
+                {'text': '📥 单次歌单/链接', 'callback_data': 'acct:sub:once_playlist'},
+                {'text': '📥 单次歌手', 'callback_data': 'acct:sub:once_artist'},
+                {'text': '💿 单次专辑', 'callback_data': 'acct:sub:once_album'},
+            ],
+            [
+                {'text': '📡 订阅歌单/链接', 'callback_data': 'acct:sub:add_playlist'},
+                {'text': '🎤 订阅歌手', 'callback_data': 'acct:sub:add_artist'},
+                {'text': '📀 订阅专辑', 'callback_data': 'acct:sub:add_album'},
+            ],
+            [
+                {'text': f'📋 管理{scope_txt} ({len(items)})', 'callback_data': 'acct:sub:manage'},
+            ],
+        ]
+        self.send(uid, '\n'.join(lines), keyboard=kb)
+
+    def render_sub_manage(self, uid):
+        res = self.client.call(uid, 'musicops_sub', op='list')
+        if not res.get('ok'):
+            return self.error(uid, res)
+        items = res.get('subscriptions') or []
+        is_admin = (int(uid) == 0)
+        title = '全部订阅列表（管理员视图）' if is_admin else '我的订阅列表'
+        lines = [f'<b>📋 {title}</b>（共 {len(items)} 项）']
+        kb = []
+        if not items:
+            lines.append('\n当前还没有任何订阅。')
+        else:
+            lines.append('')
+            for idx, it in enumerate(items[:20], 1):
+                if it.get('platform') == 'album':
+                    kind = '📀 专辑'
+                elif it.get('artist_id'):
+                    kind = '🎤 歌手'
+                else:
+                    kind = '🎧 歌单'
+                st = '⏸ 暂停' if it.get('paused') else '✅ 运行中'
+                lines.append(f'{idx}. {kind} <b>{self.esc(it.get("name"))}</b> · {st}')
+                lines.append(f'   ID: <code>{self.esc(it.get("playlist_id"))}</code> · 每 {it.get("interval_hours", 6)}h')
+                if it.get('last_result'):
+                    lines.append(f'   最近：{self.esc(str(it.get("last_result"))[:70])}')
+                pid = str(it.get('playlist_id') or '')
+                if pid and len(pid) <= 48 and idx <= 10:
+                    short = str(it.get('name') or pid)[:14]
+                    kb.append([
+                        {'text': f'🔄 检查 {short}', 'callback_data': f'acct:sub:check:{pid}'},
+                        {'text': f'🗑 取消 {short}', 'callback_data': f'acct:sub:del:{pid}'},
+                    ])
+        kb.append([
+            {'text': '🔄 刷新列表', 'callback_data': 'acct:sub:manage'},
+            {'text': '⬅️ 返回主菜单', 'callback_data': 'acct:sub:list'},
+        ])
+        self.send(uid, '\n'.join(lines), keyboard=kb)
+
+class PersistentMapping:
+    def __init__(self,state,prefix,ttl=86400):self.state,self.prefix,self.ttl=state,prefix,ttl
+    def get(self,key,default=None):return self.state.get(self.prefix+str(key),default)
+    def __setitem__(self,key,value):self.state.put(self.prefix+str(key),value,self.ttl)
+

@@ -204,24 +204,95 @@ def _mb_get(path, params):
         return json.loads(resp.read().decode('utf-8', 'replace'))
 
 
-def fetch_mb_artist_discography(mbid: str):
-    data = _mb_get('release-group/', {'artist': mbid, 'type': 'album|ep', 'limit': '100'})
+def _itunes_countries_for(text: str):
+    """按语种选择海外无审查 iTunes 区域：日文用 JP+US，中文用 TW+HK+US（绕过大陆平台屏蔽），其余 US。"""
+    s = text or ''
+    if re.search(r'[\u3040-\u30ff]', s):
+        return ['JP', 'US']
+    if re.search(r'[\u4e00-\u9fff]', s):
+        return ['TW', 'HK', 'US']
+    return ['US']
+
+
+def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str = ''):
+    """从海外 iTunes（港台/日/美区）补充拉取歌手专辑/EP/单曲，避免被大陆音乐软件屏蔽导致漏歌。"""
+    out = []
+    seen = set()
+    countries = _itunes_countries_for(artist_name or '中文') if not itunes_artist_id else ['TW', 'HK', 'US']
+    for ccode in countries[:2]:
+        try:
+            if itunes_artist_id:
+                url = f'https://itunes.apple.com/lookup?id={urllib.parse.quote(itunes_artist_id)}&entity=album&country={ccode}&limit=40'
+            else:
+                params = urllib.parse.urlencode({'term': artist_name, 'entity': 'album', 'country': ccode, 'limit': '25'})
+                url = 'https://itunes.apple.com/search?' + params
+            req = urllib.request.Request(url, headers={'User-Agent': UA})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode('utf-8', 'replace'))
+            for it in (data.get('results') or []):
+                if it.get('wrapperType') != 'collection':
+                    continue
+                aname = str(it.get('artistName') or '').strip()
+                if artist_name and not itunes_artist_id:
+                    # 仅保留真正匹配该歌手名（忽略简繁/大小写偏差时靠包含或前两字校验）
+                    if aname.lower() != artist_name.lower() and artist_name[:2] not in aname and aname[:2] not in artist_name:
+                        continue
+                title = str(it.get('collectionName') or '').strip()
+                if not title:
+                    continue
+                key = title.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                yr = str(it.get('releaseDate') or '')[:4]
+                ptype = 'Single' if 'single' in title.lower() else ('EP' if ' - ep' in title.lower() else 'Album')
+                out.append({'rgid': f"itunes-{it.get('collectionId','')}", 'title': title, 'year': yr, 'type': ptype})
+        except Exception:
+            continue
+    return out
+
+
+def fetch_mb_artist_discography(mbid: str, artist_name: str = ''):
+    """拉取歌手权威发行目录：优先 MusicBrainz Album/EP；若不足 3 张自动补齐 Single 及海外 iTunes 港台区发行。"""
+    if str(mbid).startswith('itunes-artist:'):
+        aid = str(mbid).split(':', 1)[1]
+        out = _fetch_itunes_artist_releases(artist_name=artist_name, itunes_artist_id=aid)
+        out.sort(key=lambda x: (x['year'] or '9999', x['title'].lower()))
+        return out
+
     bad_sec = {'Compilation', 'DJ-mix', 'Mixtape/Street', 'Remix', 'Interview', 'Spokenword', 'Live', 'Audio drama', 'Audiobook'}
     out = []
     seen = set()
-    for g in (data.get('release-groups') or []):
-        sec = set(g.get('secondary-types') or [])
-        if sec & bad_sec:
-            continue
-        title = str(g.get('title') or '').strip()
-        year = str(g.get('first-release-date') or '')[:4]
-        rgid = str(g.get('id') or '').strip()
-        ptype = str(g.get('primary-type') or 'Album')
-        key = title.lower()
-        if not title or key in seen:
-            continue
-        seen.add(key)
-        out.append({'rgid': rgid, 'title': title, 'year': year, 'type': ptype})
+
+    def _collect(rtypes: str):
+        try:
+            data = _mb_get('release-group/', {'artist': mbid, 'type': rtypes, 'limit': '100'})
+        except Exception:
+            return
+        for g in (data.get('release-groups') or []):
+            sec = set(g.get('secondary-types') or [])
+            if sec & bad_sec:
+                continue
+            title = str(g.get('title') or '').strip()
+            year = str(g.get('first-release-date') or '')[:4]
+            rgid = str(g.get('id') or '').strip()
+            ptype = str(g.get('primary-type') or 'Album')
+            key = title.lower()
+            if not title or key in seen:
+                continue
+            seen.add(key)
+            out.append({'rgid': rgid, 'title': title, 'year': year, 'type': ptype})
+
+    _collect('album|ep')
+    # 若正规专辑/EP 不足 3 张（例如网络/独立/被封禁歌手以单曲为主），自动补充 Single + 海外 iTunes 港台区发行
+    if len(out) < 3:
+        _collect('single')
+        if artist_name:
+            for it in _fetch_itunes_artist_releases(artist_name=artist_name):
+                key = it['title'].lower()
+                if key not in seen:
+                    seen.add(key)
+                    out.append(it)
     out.sort(key=lambda x: (x['year'] or '9999', x['title'].lower()))
     return out
 
@@ -405,60 +476,69 @@ def subscribe_playlist(url_or_id: str, platform: str = '', interval_hours: int =
     return process_playlist(url_or_id, subscribe=True, platform=platform, interval_hours=interval_hours)
 
 
-def search_artists(query: str, limit: int = 5):
+def search_artists(query: str, limit: int = 6):
+    """海外无审查歌手搜索：MusicBrainz（支持简繁别名）+ iTunes 港台/日/美区，彻底绕开大陆平台屏蔽。"""
     raw = (query or '').strip()
     if not raw:
         return []
+    out = []
+    seen = set()
+
+    # 1. MusicBrainz（不用死板引号，允许简繁与别名命中）
     try:
-        data = _mb_get('artist/', {'query': f'artist:"{raw}"', 'limit': str(limit)})
-        out = []
+        data = _mb_get('artist/', {'query': raw, 'limit': str(limit)})
         for a in (data.get('artists') or [])[:limit]:
-            if not a.get('id'):
+            aid = str(a.get('id') or '').strip()
+            name = str(a.get('name') or '').strip()
+            if not aid or not name:
                 continue
+            key = ('mb', aid)
+            if key in seen:
+                continue
+            seen.add(key)
             out.append({
-                'id': str(a['id']),
-                'name': str(a.get('name') or raw),
+                'id': aid,
+                'name': name,
                 'country': str(a.get('country') or ''),
                 'disambiguation': str(a.get('disambiguation') or ''),
                 'album_size': 0,
                 'source': 'musicbrainz',
             })
-        if out:
-            return out
     except Exception:
         pass
-    for endpoint in (
-        'https://music.163.com/api/cloudsearch/pc?' + urllib.parse.urlencode({'s': raw, 'type': '100', 'limit': str(limit)}),
-        'https://music.163.com/api/search/get/web?' + urllib.parse.urlencode({'s': raw, 'type': '100', 'limit': str(limit)}),
-    ):
+
+    # 2. 海外 iTunes（中文自动查 TW/HK 港台区，收录被大陆屏蔽的华语独立歌手如陈一发儿）
+    for ccode in _itunes_countries_for(raw)[:2]:
         try:
-            req = urllib.request.Request(endpoint, headers={'User-Agent': UA, 'Referer': 'https://music.163.com/'})
+            params = urllib.parse.urlencode({'term': raw, 'entity': 'musicArtist', 'country': ccode, 'limit': '5'})
+            req = urllib.request.Request('https://itunes.apple.com/search?' + params, headers={'User-Agent': UA})
             with urllib.request.urlopen(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode('utf-8', 'replace'))
-            artists = ((data.get('result') or {}).get('artists')) or []
-            if artists:
-                out = []
-                for a in artists[:limit]:
-                    if not a.get('id'):
-                        continue
-                    out.append({
-                        'id': str(a['id']),
-                        'name': str(a.get('name') or raw),
-                        'album_size': int(a.get('albumSize') or 0),
-                        'source': 'netease',
-                    })
-                if out:
-                    return out
+            for a in (data.get('results') or []):
+                aid = str(a.get('artistId') or '').strip()
+                name = str(a.get('artistName') or '').strip()
+                if not aid or not name:
+                    continue
+                if any(x['name'].lower() == name.lower() and x['source'] == 'itunes' for x in out):
+                    continue
+                out.append({
+                    'id': f'itunes-artist:{aid}',
+                    'name': name,
+                    'country': ccode,
+                    'disambiguation': str(a.get('primaryGenreName') or f'Apple Music {ccode}'),
+                    'album_size': 0,
+                    'source': 'itunes',
+                })
         except Exception:
             continue
-    return []
 
+    return out[:limit]
 
 def process_artist(artist_input: str, subscribe: bool = True, interval_hours: int = 24, display_name: str = ''):
     raw = (artist_input or '').strip()
     if not raw:
         raise MusicOpsError('请提供歌手名称或链接')
-    is_mbid = bool(re.fullmatch(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', raw))
+    is_mbid = bool(re.fullmatch(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', raw)) or raw.startswith('itunes-artist:')
     if not is_mbid and not re.fullmatch(r'\d{2,15}', raw) and 'music.163.com' not in raw.lower():
         cands = search_artists(raw, limit=5)
         if not cands:
@@ -533,6 +613,11 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
     artist = (artist or '').strip()
     album = (album or '').strip()
     year = (year or '').strip()
+    # 自动拆分「歌手 - 专辑」格式，确保 MusicBrainz 与去重能准确拿到 artist 与 album
+    if not artist and album:
+        m_sep = re.split(r'\s+[-—–]\s+', album, maxsplit=1)
+        if len(m_sep) == 2 and m_sep[0].strip() and m_sep[1].strip():
+            artist, album = m_sep[0].strip(), m_sep[1].strip()
     full_q = ' '.join(x for x in (artist, album, year) if x).strip()
     if not full_q:
         return []
@@ -578,16 +663,18 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
         seen_map[key] = len(out)
         out.append(item)
 
-    # 1. iTunes Search API 优先（对新专、西语/中文重音符及“歌手 专辑”自然输入最准）
-    try:
-        params = urllib.parse.urlencode({'term': full_q, 'entity': 'album', 'limit': '8'})
-        req = urllib.request.Request('https://itunes.apple.com/search?' + params, headers={'User-Agent': UA})
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            data = json.loads(resp.read().decode('utf-8', 'replace'))
-        for item in (data.get('results') or []):
-            _add(f"itunes-{item.get('collectionId','')}", item.get('artistName'), item.get('collectionName'), item.get('releaseDate'), item.get('trackCount'), item.get('country'))
-    except Exception:
-        pass
+    # 1. iTunes Search API 优先（含日文假名自动查 JP 区，避免只出 USA 罗马音版）
+    itunes_countries = _itunes_countries_for(full_q)
+    for ccode in itunes_countries:
+        try:
+            params = urllib.parse.urlencode({'term': full_q, 'entity': 'album', 'limit': '8', 'country': ccode})
+            req = urllib.request.Request('https://itunes.apple.com/search?' + params, headers={'User-Agent': UA})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode('utf-8', 'replace'))
+            for item in (data.get('results') or []):
+                _add(f"itunes-{item.get('collectionId','')}", item.get('artistName'), item.get('collectionName'), item.get('releaseDate'), item.get('trackCount'), item.get('country'))
+        except Exception:
+            pass
 
     # 2. Deezer Search API 补充
     if len(out) < limit:
@@ -611,8 +698,8 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
         except Exception:
             pass
 
-    # 3. MusicBrainz 兜底
-    if len(out) < limit:
+    # 3. MusicBrainz 补充（始终查询以保留日/中区原版与初回限定版）
+    if True:
         parts = []
         if artist and album:
             parts.append(f'release:"{album}"')
@@ -627,7 +714,7 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
                 'https://musicbrainz.org/ws/2/release/?' + params,
                 headers={'User-Agent': 'MusicOpsBot/1.0 (https://github.com/wsdbb72/MusicOps)'},
             )
-            with urllib.request.urlopen(req, timeout=6) as resp:
+            with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode('utf-8', 'replace'))
             for rel in (data.get('releases') or []):
                 credits = rel.get('artist-credit') or []
@@ -639,6 +726,14 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
         except Exception:
             pass
 
+    # 优先排序：歌手名与用户输入原文一致 > 非纯罗马音 > 有准确年份 > 曲目数多
+    if artist:
+        na = _norm(artist)
+        out.sort(key=lambda x: (
+            0 if _norm(x.get('artist', '')) == na else 1,
+            0 if x.get('year') else 1,
+            -int(x.get('track_count') or 0),
+        ))
     return out[:limit]
 
 def process_album(artist: str, album: str, year: str = '', mbid: str = '', subscribe: bool = False):
@@ -1001,12 +1096,16 @@ def check_all_subscriptions_for_user(tg_id: int) -> dict:
 
 
 def search_tracks(query: str, limit: int = 6):
-    """通过 iTunes + Deezer 搜索单曲在不同专辑/版本中的候选。"""
+    """海外多区（iTunes 港台/日/美区 + Deezer + MusicBrainz）搜索单曲版本，绕开大陆平台屏蔽。"""
     q = (query or '').strip()
     if not q:
         return []
+    import unicodedata
     seen = set()
     out = []
+
+    def _norm(s: str) -> str:
+        return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', s or '').lower().strip())
 
     def _add(artist, title, album, yr):
         artist = (artist or '').strip()
@@ -1015,25 +1114,30 @@ def search_tracks(query: str, limit: int = 6):
         yr = str(yr or '')[:4]
         if not title:
             return
-        key = (artist.lower(), title.lower(), album.lower(), yr)
+        key = (_norm(artist), _norm(title), _norm(album))
         if key in seen:
             return
         seen.add(key)
         out.append({'artist': artist, 'title': title, 'album': album, 'year': yr})
 
-    try:
-        params = urllib.parse.urlencode({'term': q, 'entity': 'song', 'limit': '10'})
-        req = urllib.request.Request('https://itunes.apple.com/search?' + params, headers={'User-Agent': UA})
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            data = json.loads(resp.read().decode('utf-8', 'replace'))
-        for item in (data.get('results') or []):
-            _add(item.get('artistName'), item.get('trackName'), item.get('collectionName'), item.get('releaseDate'))
-    except Exception:
-        pass
+    # 1. iTunes 多区（中文优先 TW + HK 港台区，日文优先 JP，绕过大陆封禁）
+    for ccode in _itunes_countries_for(q):
+        try:
+            params = urllib.parse.urlencode({'term': q, 'entity': 'song', 'country': ccode, 'limit': '8'})
+            req = urllib.request.Request('https://itunes.apple.com/search?' + params, headers={'User-Agent': UA})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode('utf-8', 'replace'))
+            for item in (data.get('results') or []):
+                _add(item.get('artistName'), item.get('trackName'), item.get('collectionName'), item.get('releaseDate'))
+        except Exception:
+            pass
+        if len(out) >= limit:
+            break
 
+    # 2. Deezer 补充
     if len(out) < limit:
         try:
-            params = urllib.parse.urlencode({'q': q, 'limit': '10'})
+            params = urllib.parse.urlencode({'q': q, 'limit': '8'})
             req = urllib.request.Request('https://api.deezer.com/search/track?' + params, headers={'User-Agent': UA})
             with urllib.request.urlopen(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode('utf-8', 'replace'))
@@ -1043,8 +1147,21 @@ def search_tracks(query: str, limit: int = 6):
         except Exception:
             pass
 
-    return out[:limit]
+    # 3. MusicBrainz recording 兜底
+    if len(out) < limit:
+        try:
+            data = _mb_get('recording/', {'query': q, 'limit': '6'})
+            for rec in (data.get('recordings') or []):
+                credits = rec.get('artist-credit') or []
+                aname = ''.join((c.get('name') or (c.get('artist') or {}).get('name') or '') + (c.get('joinphrase') or '') for c in credits if isinstance(c, dict)).strip()
+                rels = rec.get('releases') or []
+                alb = str(rels[0].get('title') or '') if rels else ''
+                yr = str(rels[0].get('date') or '')[:4] if rels else ''
+                _add(aname, rec.get('title'), alb, yr)
+        except Exception:
+            pass
 
+    return out[:limit]
 
 def process_track(artist: str, title: str, album: str = '', year: str = '', full_album: bool = False, tg_id: int = 0) -> dict:
     """单曲或所属全专辑入库。"""

@@ -1183,6 +1183,6 @@ def process_track(artist: str, title: str, album: str = '', year: str = '', full
             'year': year,
         },
     }
-    res = _req('/v1/search', method='POST', body=body, timeout=30)
+    res = _v1('/v1/search', body, method='POST', timeout=30)
     return {'ok': True, 'name': label, 'queued': 1, 'job_id': (res or {}).get('job_id', ''), 'full_album': False}
 

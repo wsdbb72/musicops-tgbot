@@ -278,27 +278,29 @@ class AccountUI:
         elif step=='sub_playlist':
             self.clear(uid);self.do_sub_add(uid, 'playlist', raw, subscribe=True)
         elif step == 'once_track':
-            self.clear_flow(uid)
-            res = self.client.call(uid, 'musicops_sub', op='search_track', query=text)
+            self.clear(uid)
+            self.send(uid, f'🔎 正在跨区检索单曲「{self.esc(raw)}」（含港台/日/美区无审查目录）…')
+            res = self.client.call(uid, 'musicops_sub', op='search_track', query=raw)
             if not res.get('ok'):
-                return self.error(uid, res)
+                self.error(uid, res)
+                return True
             cands = res.get('tracks') or []
             if not cands:
-                return self.send(uid, '未找到匹配的单曲版本，请换个关键词重试。')
-            if not hasattr(self, 'pending_tracks'):
-                self.pending_tracks = {}
-            self.pending_tracks[uid] = cands
+                self.send(uid, '未找到匹配的单曲版本，请换个关键词重试。')
+                return True
+            self.state.put('sub-tracks:' + str(uid), cands, ttl=3600)
             lines = ['🎵 <b>找到以下版本，请点选（支持连续点击多个版本）：</b>']
             kb = []
             for i, c in enumerate(cands):
                 yr = f' ({c["year"]})' if c.get('year') else ''
                 alb = c.get('album') or '未知专辑'
-                lines.append(f'{i+1}. <b>{c["artist"]} - {c["title"]}</b> · 《{alb}》{yr}')
+                lines.append(f'{i+1}. <b>{self.esc(c["artist"])} - {self.esc(c["title"])}</b> · 《{self.esc(alb)}》{yr}')
                 kb.append([
                     {'text': f'🎵 #{i+1} 仅入库单曲', 'callback_data': f'acct:sub:pick_track:single:{i}'},
                     {'text': f'💿 #{i+1} 入库全专辑', 'callback_data': f'acct:sub:pick_track:album:{i}'},
                 ])
-            return self.send(uid, '\n'.join(lines), keyboard=kb)
+            self.send(uid, '\n'.join(lines), keyboard=kb)
+            return True
         elif step=='once_playlist':
             self.clear(uid);self.do_sub_add(uid, 'playlist', raw, subscribe=False)
         elif step=='sub_artist':
@@ -391,7 +393,7 @@ class AccountUI:
             parts = action.split(':')
             mode = parts[2] if len(parts) > 2 else 'single'
             idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else -1
-            cands = (self.pending_tracks.get(uid) if hasattr(self, 'pending_tracks') else None) or []
+            cands = self.state.get('sub-tracks:' + str(uid)) or []
             if 0 <= idx < len(cands):
                 c = cands[idx]
                 full_alb = (mode == 'album')
@@ -412,7 +414,7 @@ class AccountUI:
             sub = (action == 'sub:add_artist')
             self.flow(uid, 'sub_artist' if sub else 'once_artist')
             title = '🎤 <b>订阅歌手（周期自动追新）</b>' if sub else '📥 <b>单次入库歌手（不订阅）</b>'
-            self.send(uid, title + '\n\n请发送歌手名称、网易云歌手链接或歌手 ID（不确定的会发候选按钮让你确认）。\n\n/cancel 可取消。')
+            self.send(uid, title + '\n\n请直接发送歌手名称（自动检索 MusicBrainz + Apple Music 港台/日/美区，绕开大陆屏蔽限制；会发候选按钮供你确认）。\n\n/cancel 可取消。')
         elif action in ('sub:add_album','sub:once_album'):
             sub = (action == 'sub:add_album')
             self.flow(uid, 'sub_album' if sub else 'once_album')
@@ -773,7 +775,7 @@ class AccountUI:
         res = self.client.call(uid, 'musicops_sub', op='search_artist', target=raw)
         cands = (res.get('candidates') or []) if res.get('ok') else []
         if not cands:
-            return self.send(uid, f'未检索到歌手「{self.esc(raw)}」的精确候选，可直接发送网易云歌手主页链接或数字 ID。')
+            return self.send(uid, f'未检索到歌手「{self.esc(raw)}」的精确候选，可尝试输入英文/繁体名或直接使用「🎵 单曲搜索」按歌名检索。')
         import hashlib, time as _t
         key = hashlib.sha1(f'{uid}:artist:{raw}:{_t.time()}'.encode()).hexdigest()[:10]
         self.state.put('sub-pick:' + key, {'kind': 'artist', 'subscribe': bool(subscribe), 'candidates': cands, 'raw': raw}, 900)

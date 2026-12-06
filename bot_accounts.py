@@ -1,4 +1,4 @@
-﻿"""Account wizard added around the original song-request path."""
+"""Account wizard added around the original song-request path."""
 import contextlib
 import html
 import json
@@ -651,8 +651,11 @@ class AccountUI:
             lines.append('')
             lines.append('库里一首都没匹配上，暂时无法创建歌单。')
         ingestible=result.get('ingestible') or 0
+        if result.get('matched_count') and result.get('missing_count'):
+            lines.append('')
+            lines.append('💡 点击「创建/覆盖歌单」后，系统会自动将缺失曲目提交至 MusicOps 后台补齐入库。')
         if ingestible:
-            keyboard.append([{'text':'把 %d 首缺失提交 MusicOps 入库' % ingestible,'callback_data':'pl|ingest|'+key}])
+            keyboard.append([{'text':'仅把 %d 首缺失提交 MusicOps 入库' % ingestible,'callback_data':'pl|ingest|'+key}])
         keyboard.append([{'text':'取消','callback_data':'pl|cancel|'+key}])
         text='\n'.join(lines)
         if message_id:
@@ -676,6 +679,9 @@ class AccountUI:
         extra=''
         if result.get('deduped'):
             extra='\n（已去掉 %d 首重复曲目 —— Plex 不允许同一首歌在歌单里出现两次）' % result['deduped']
+        auto_q=int(result.get('auto_queued_missing') or 0)
+        if auto_q>0:
+            extra+='\n📥 已自动将缺失的 <b>%d</b> 首提交至 MusicOps 后台补齐入库（入库完成后重新导入即可补全进歌单）' % auto_q
         text=('✅ 已'+verb+'歌单\n<b>'+self.esc(result.get('name'))+'</b>\n'
               +str(result.get('count',0))+' 首'+extra+'\n\n'
               'Navidrome 已生效；Plex 会在约 2 分钟内由同步任务自动生成同一歌单。')
@@ -1036,4 +1042,3 @@ class PersistentMapping:
     def __init__(self,state,prefix,ttl=86400):self.state,self.prefix,self.ttl=state,prefix,ttl
     def get(self,key,default=None):return self.state.get(self.prefix+str(key),default)
     def __setitem__(self,key,value):self.state.put(self.prefix+str(key),value,self.ttl)
-

@@ -1,4 +1,4 @@
-﻿"""MusicOps Go 核心 v1 REST API 客户端（宿主机 127.0.0.1:8080）。
+"""MusicOps Go 核心 v1 REST API 客户端（宿主机 127.0.0.1:8080）。
 
 支持：
   - 全平台歌单（含汽水音乐短链展开 + HTML _ROUTER_DATA 兜底）：单次入库 & 周期订阅
@@ -266,7 +266,7 @@ def fetch_mb_artist_discography(mbid: str, artist_name: str = ''):
 
     def _collect(rtypes: str):
         try:
-            data = _mb_get('release-group/', {'artist': mbid, 'type': rtypes, 'limit': '100'})
+            data = _mb_get('release-group', {'artist': mbid, 'type': rtypes, 'limit': '100'})
         except Exception:
             return
         for g in (data.get('release-groups') or []):
@@ -486,7 +486,7 @@ def search_artists(query: str, limit: int = 6):
 
     # 1. MusicBrainz（不用死板引号，允许简繁与别名命中）
     try:
-        data = _mb_get('artist/', {'query': raw, 'limit': str(limit)})
+        data = _mb_get('artist', {'query': raw, 'limit': str(limit)})
         for a in (data.get('artists') or [])[:limit]:
             aid = str(a.get('id') or '').strip()
             name = str(a.get('name') or '').strip()
@@ -545,7 +545,7 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
             raise MusicOpsError(f'未找到歌手「{raw}」')
         raw = cands[0]['id']
         display_name = display_name or cands[0]['name']
-        is_mbid = (cands[0].get('source') == 'musicbrainz')
+        is_mbid = (cands[0].get('source') in ('musicbrainz', 'itunes'))
 
     if is_mbid:
         art_name = display_name
@@ -555,9 +555,17 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
                 art_name = str(info.get('name') or raw)
             except Exception:
                 art_name = raw
-        albums = fetch_mb_artist_discography(raw)
+        albums = fetch_mb_artist_discography(raw, artist_name=art_name)
         if not albums:
-            raise MusicOpsError(f'MusicBrainz 未找到歌手「{art_name}」的正规专辑/EP')
+            trks = search_tracks(art_name, limit=8)
+            seen_a = set()
+            for tr in trks:
+                alb_t = (tr.get('album') or tr.get('title') or '').strip()
+                if alb_t and alb_t.lower() not in seen_a:
+                    seen_a.add(alb_t.lower())
+                    albums.append({'rgid': '', 'title': alb_t, 'year': tr.get('year') or '', 'type': 'Single'})
+        if not albums:
+            raise MusicOpsError(f'暂未在海外目录找到歌手「{art_name}」的发行记录')
         queued = 0
         seen_rgids = []
         for alb in albums:
@@ -568,7 +576,7 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
                     seen_rgids.append(alb['rgid'])
             except Exception:
                 continue
-        sub_id = 'mbartist-' + raw[:12]
+        sub_id = 'mbartist-' + hashlib.sha1(raw.encode()).hexdigest()[:12]
         if subscribe:
             rows = _load_mb_artist_subs()
             rows = [r for r in rows if r.get('id') != sub_id]
@@ -1150,7 +1158,7 @@ def search_tracks(query: str, limit: int = 6):
     # 3. MusicBrainz recording 兜底
     if len(out) < limit:
         try:
-            data = _mb_get('recording/', {'query': q, 'limit': '6'})
+            data = _mb_get('recording', {'query': q, 'limit': '6'})
             for rec in (data.get('recordings') or []):
                 credits = rec.get('artist-credit') or []
                 aname = ''.join((c.get('name') or (c.get('artist') or {}).get('name') or '') + (c.get('joinphrase') or '') for c in credits if isinstance(c, dict)).strip()
@@ -1296,4 +1304,3 @@ def qobuz_direct_send_async(chat_id: int, track_id: str, title: str = '', artist
 
     threading.Thread(target=_worker, daemon=True).start()
     return {'ok': True, 'queued': True}
-

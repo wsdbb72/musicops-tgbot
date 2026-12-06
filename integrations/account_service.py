@@ -351,7 +351,7 @@ class AccountService:
             db.execute("DELETE FROM events WHERE tg_id=? AND kind IN ('plex_authorized','plex_bound')",(tg_id,))
         url = 'https://app.plex.tv/auth#?' + urllib.parse.urlencode({
             'clientID': client, 'code': pin['code'], 'context[device][product]': 'MusicOps Telegram',
-            'forwardUrl': 'https://t.me/' + self.config.get('bot_username', 'stremradiooo_bot')})
+            'forwardUrl': 'https://t.me/' + self.config.get('bot_username', 'your_musicops_bot')})
         return {'email': email, 'oauth_url': url, 'expires_in': int(expires - time.time()), 'state': 'authorize_plex'}
 
     def pin(self, tg_id):
@@ -418,7 +418,7 @@ class AccountService:
         return {'state': 'invitation_pending', 'email': pin['email'], **invitation}
 
     def pin_url(self,pin):
-        return 'https://app.plex.tv/auth#?' + urllib.parse.urlencode({'clientID':pin['client'],'code':pin['code'],'context[device][product]':'MusicOps Telegram','forwardUrl':'https://t.me/'+self.config.get('bot_username','stremradiooo_bot')})
+        return 'https://app.plex.tv/auth#?' + urllib.parse.urlencode({'clientID':pin['client'],'code':pin['code'],'context[device][product]':'MusicOps Telegram','forwardUrl':'https://t.me/'+self.config.get('bot_username','your_musicops_bot')})
 
     def unbind(self, tg_id, target='all'):
         target = str(target or 'all').strip().lower()

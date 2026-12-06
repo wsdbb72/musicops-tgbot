@@ -185,7 +185,7 @@ class AccountUI:
                     '② 在你自己的 Navidrome 里生成同样排序的歌单，Plex 约 5 分钟后自动同步\n'
                     '③ 把库里没有的歌列出来（歌名 / 歌手 / 专辑）\n\n'
                     '同一个歌单再发一次时，可以选择<b>覆盖原歌单</b>或<b>生成新歌单</b>。\n\n'
-                    '现在直接把链接发过来就行。单次最多 2000 首。')
+                    '💡 现在也可以直接在 /sub 订阅或单次入库歌单完成后，一键选择同步创建到你的 Navidrome & Plex 歌单。\n\n如需单独导入，直接把链接发过来就行（单次最多 2000 首）。')
                 return True
             if cmd=='/lastfm':
                 self.render_lastfm(uid,raw.split(None,1)[1] if len(raw.split(None,1))>1 else 'status');return True
@@ -403,6 +403,15 @@ class AccountUI:
                 else:
                     tag = '整张专辑' if full_alb else '此版本单曲'
                     self.send(uid, f'✅ 已提交入库（{tag}）：<b>{c["artist"]} - {c["title"]}</b>（{c["album"] or "未知专辑"}）\n入库后将自动去重、保留最高音质并刮削全量标签与带时间轴歌词。')
+        elif action.startswith('sub:import_pl:'):
+            ikey = action.split(':', 2)[2]
+            raw_url = self.state.get('sub-import:' + ikey)
+            if not raw_url:
+                self.send(uid, '该歌单同步按钮已过期，请重新发送歌单链接。')
+            else:
+                url = self.playlist_link(raw_url) or raw_url
+                self.send(uid, '📂 正在为你创建个人 Navidrome 歌单（Plex 将随后自动同步）…')
+                self.start_import(uid, url)
         elif action=='sub:manage':
             self.render_sub_manage(uid)
         elif action in ('sub:add_playlist','sub:once_playlist'):
@@ -881,9 +890,17 @@ class AccountUI:
         if added.get('track_count'):
             lines.append(f'解析曲目：{added.get("track_count")} 首')
         lines.append(f'已进入 MusicOps 下载入库队列（本次入队：{queued} 项），将按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。')
-        kb = [[{'text': '📡 查看全部订阅', 'callback_data': 'acct:sub:list'}]]
+        kb = [[{'text': '📡 查看我的/全部订阅', 'callback_data': 'acct:sub:list'}]]
         if subscribe and pid:
             kb.insert(0, [{'text': '🔄 立即再次检查入库', 'callback_data': 'acct:sub:check:' + pid[:48]}])
+        if kind == 'playlist' and added.get('media_kind', 'playlist') == 'playlist':
+            import hashlib, time as _t
+            ikey = hashlib.sha1(f'{uid}:{target}:{_t.time()}'.encode()).hexdigest()[:10]
+            self.state.put('sub-import:' + ikey, target, ttl=86400)
+            lines.append('\n💡 是否顺便在你自己的 <b>Navidrome & Plex</b> 中创建这个歌单？')
+            kb.insert(0, [
+                {'text': '📂 同步创建到我的 Navidrome / Plex 歌单', 'callback_data': 'acct:sub:import_pl:' + ikey},
+            ])
         self.send(uid, '\n'.join(lines), keyboard=kb)
 
     def render_subscriptions(self, uid):

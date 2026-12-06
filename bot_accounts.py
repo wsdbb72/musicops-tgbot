@@ -276,7 +276,7 @@ class AccountUI:
             if result.get('ok'):self.clear(uid);self.render_status(uid,result)
             else:self.error(uid,result)
         elif step=='sub_playlist':
-            self.clear(uid);self.do_sub_add(uid, 'playlist', raw, subscribe=True)
+            self.clear(uid);self.ask_playlist_scope(uid, raw, subscribe=True)
         elif step == 'once_track':
             self.clear(uid)
             self.send(uid, f'🔎 正在跨区检索单曲「{self.esc(raw)}」（含港台/日/美区无审查目录）…')
@@ -302,7 +302,25 @@ class AccountUI:
             self.send(uid, '\n'.join(lines), keyboard=kb)
             return True
         elif step=='once_playlist':
-            self.clear(uid);self.do_sub_add(uid, 'playlist', raw, subscribe=False)
+            self.clear(uid);self.ask_playlist_scope(uid, raw, subscribe=False)
+        elif step=='direct_dl':
+            self.clear(uid)
+            self.send(uid, f'🔎 正在 Qobuz 检索「{self.esc(raw)}」无损音频…')
+            res = self.client.call(uid, 'musicops_sub', op='qobuz_search', query=raw)
+            if not res.get('ok'):
+                self.error(uid, res); return True
+            items = res.get('items') or []
+            if not items:
+                self.send(uid, 'Qobuz 未找到匹配的可用无损曲目，请换个关键词（推荐原版英文/繁体名）重试。'); return True
+            self.state.put('qdl-cands:' + str(uid), items, ttl=3600)
+            lines = ['⬇️ <b>Qobuz 直下无损文件（不入库，直接发送音频文件）：</b>']
+            kb = []
+            for i, it in enumerate(items):
+                spec = f'{it.get("bit_depth") or 16}bit/{it.get("sample_rate") or 44.1}kHz'
+                lines.append(f'{i+1}. <b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b> · 《{self.esc(it.get("album",""))}》 [{spec}]')
+                kb.append([{'text': f'⬇️ #{i+1} 直下 {str(it.get("title",""))[:20]} ({spec})', 'callback_data': f'acct:sub:qdl_pick:{i}'}])
+            self.send(uid, '\n'.join(lines), keyboard=kb)
+            return True
         elif step=='sub_artist':
             self.clear(uid);self.do_sub_artist_flow(uid, raw, subscribe=True)
         elif step=='once_artist':
@@ -412,6 +430,27 @@ class AccountUI:
                 url = self.playlist_link(raw_url) or raw_url
                 self.send(uid, '📂 正在为你创建个人 Navidrome 歌单（Plex 将随后自动同步）…')
                 self.start_import(uid, url)
+        elif action=='sub:direct_dl':
+            self.flow(uid, 'direct_dl')
+            self.send(uid, '⬇️ <b>Qobuz 直下无损音频（不入库）</b>\n请发送歌名或 <code>歌手 歌名</code>，我将直接从 Qobuz 拉取无损 FLAC 文件发送给你。\n\n/cancel 可取消。')
+        elif action.startswith('sub:qdl_pick:'):
+            idx = int(action.split(':')[2]) if action.split(':')[2].isdigit() else -1
+            items = self.state.get('qdl-cands:' + str(uid)) or []
+            if 0 <= idx < len(items):
+                it = items[idx]
+                self.send(uid, f'⏳ 正在从 Qobuz 拉取无损文件：<b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b>，稍候直接发送到聊天窗口…')
+                res = self.client.call(uid, 'musicops_sub', op='qobuz_dl', track_id=str(it.get('id','')), title=str(it.get('title','')), artist=str(it.get('artist','')))
+                if not res.get('ok'):
+                    self.error(uid, res)
+        elif action.startswith('sub:pl_scope:'):
+            parts = action.split(':')
+            scope = parts[2] if len(parts) > 2 else 'single'
+            pkey = parts[3] if len(parts) > 3 else ''
+            saved = self.state.get('pl-scope:' + pkey)
+            if not saved:
+                self.send(uid, '该选择已过期，请重新在 /sub 中发送歌单链接。')
+            else:
+                self.do_sub_add(uid, 'playlist', saved['target'], subscribe=saved['subscribe'], complete_album=(scope == 'album'))
         elif action=='sub:manage':
             self.render_sub_manage(uid)
         elif action in ('sub:add_playlist','sub:once_playlist'):
@@ -869,12 +908,28 @@ class AccountUI:
         kb = [[{'text': '📡 查看全部订阅', 'callback_data': 'acct:sub:list'}]]
         self.send(uid, '\n'.join(lines), keyboard=kb)
 
-    def do_sub_add(self, uid, kind, target, subscribe=True, display_name=''):
+    def ask_playlist_scope(self, uid, target, subscribe=True):
+        raw = (target or '').strip()
+        # 专辑或单曲链接直接入库，只有歌单链接才二选一「仅单曲 vs 所属整专」
+        low = raw.lower()
+        if any(k in low for k in ('/album/', '/track/', '/song?', '/song/', 'track_id=', '/album?')):
+            return self.do_sub_add(uid, 'playlist', raw, subscribe=subscribe, complete_album=False)
+        import hashlib, time as _t
+        pkey = hashlib.sha1(f'{uid}:pl:{raw}:{_t.time()}'.encode()).hexdigest()[:10]
+        self.state.put('pl-scope:' + pkey, {'target': raw, 'subscribe': bool(subscribe)}, ttl=3600)
+        mode_txt = '周期订阅歌单' if subscribe else '单次入库歌单'
+        kb = [
+            [{'text': '🎵 仅下载歌单里的单曲（推荐）', 'callback_data': f'acct:sub:pl_scope:single:{pkey}'}],
+            [{'text': '💿 下载每首歌所属的整张专辑', 'callback_data': f'acct:sub:pl_scope:album:{pkey}'}],
+        ]
+        self.send(uid, f'📋 <b>{mode_txt} — 请选择下载范围：</b>\n• <b>仅单曲</b>：只补齐歌单内包含的歌曲\n• <b>整张专辑</b>：把歌单里每首歌所在的完整专辑全部下载入库', keyboard=kb)
+
+    def do_sub_add(self, uid, kind, target, subscribe=True, display_name='', complete_album=False):
         label = '歌单' if kind == 'playlist' else '歌手'
         mode_txt = '周期订阅并入库' if subscribe else '单次入库（不订阅）'
         self.send(uid, f'⏳ 正在向 MusicOps 提交{label}{mode_txt}（Qobuz 优先 → 流媒体回退）…')
         op = 'add_playlist' if kind == 'playlist' else 'add_artist'
-        res = self.client.call(uid, 'musicops_sub', op=op, target=target, subscribe=subscribe, display_name=display_name)
+        res = self.client.call(uid, 'musicops_sub', op=op, target=target, subscribe=subscribe, display_name=display_name, complete_album=bool(complete_album))
         if not res.get('ok'):
             return self.error(uid, res)
         added = res.get('added') or {}
@@ -932,6 +987,7 @@ class AccountUI:
                 {'text': '📀 订阅专辑', 'callback_data': 'acct:sub:add_album'},
             ],
             [
+                {'text': '⬇️ Qobuz直下文件', 'callback_data': 'acct:sub:direct_dl'},
                 {'text': f'📋 管理{scope_txt} ({len(items)})', 'callback_data': 'acct:sub:manage'},
             ],
         ]

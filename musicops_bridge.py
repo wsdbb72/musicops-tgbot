@@ -393,7 +393,7 @@ def _save_and_enqueue_lines(name: str, lines: list, plat: str, subscribe: bool, 
     }, timeout=60)
     pl = saved.get('playlist') or {}
     pid = pl.get('id') or ''
-    enq = _v1('/v1/playlists/enqueue', {'job_id': pid, 'album_completion': True}, timeout=120) if pid else {}
+    enq = _v1('/v1/playlists/enqueue', {'job_id': pid, 'album_completion': bool(complete_album)}, timeout=120) if pid else {}
     if subscribe and pid:
         try:
             _v1('/v1/subscriptions', {'playlist_id': pid, 'interval_hours': interval_hours, 'include_existing': False}, timeout=30)
@@ -408,7 +408,7 @@ def _save_and_enqueue_lines(name: str, lines: list, plat: str, subscribe: bool, 
         'subscribed': bool(subscribe),
     }
 
-def process_playlist(url_or_id: str, subscribe: bool = True, platform: str = '', interval_hours: int = 6):
+def process_playlist(url_or_id: str, subscribe: bool = True, platform: str = '', interval_hours: int = 6, complete_album: bool = False):
     raw = extract_url(url_or_id)
     if not raw:
         raise MusicOpsError('请提供歌单链接或 ID')
@@ -441,7 +441,7 @@ def process_playlist(url_or_id: str, subscribe: bool = True, platform: str = '',
         }, timeout=60)
         pl = saved.get('playlist') or {}
         pid = pl.get('id') or ''
-        enq = _v1('/v1/playlists/enqueue', {'job_id': pid, 'album_completion': True}, timeout=120) if pid else {}
+        enq = _v1('/v1/playlists/enqueue', {'job_id': pid, 'album_completion': bool(complete_album)}, timeout=120) if pid else {}
         if subscribe and pid:
             try:
                 _v1('/v1/subscriptions', {'playlist_id': pid, 'interval_hours': interval_hours, 'include_existing': False}, timeout=30)
@@ -1032,7 +1032,7 @@ def _resolve_album_or_track_url(url: str, kind: str, plat: str):
     raise MusicOpsError(f'未能从该 {plat} 链接解析出专辑或歌曲信息，请直接发送「歌手名 - 专辑名」')
 
 
-def process_media_url(raw_url: str, subscribe: bool = True, tg_id: int = 0):
+def process_media_url(raw_url: str, subscribe: bool = True, tg_id: int = 0, complete_album: bool = False):
     url = expand_short_url(extract_url(raw_url))
     plat = detect_platform(url)
     kind = detect_url_kind(url)
@@ -1185,4 +1185,115 @@ def process_track(artist: str, title: str, album: str = '', year: str = '', full
     }
     res = _v1('/v1/search', body, method='POST', timeout=30)
     return {'ok': True, 'name': label, 'queued': 1, 'job_id': (res or {}).get('job_id', ''), 'full_album': False}
+
+
+def qobuz_direct_search(query: str, limit: int = 6) -> list:
+    """调用 MusicOps 的 /v1/qobuz/search 检索直下候选（不走入库流程）。"""
+    q = (query or '').strip()
+    if not q:
+        return []
+    path = '/v1/qobuz/search?' + urllib.parse.urlencode({'q': q, 'limit': str(limit)})
+    body = _v1(path, timeout=25)
+    return list((body or {}).get('items') or [])
+
+
+def _send_tg_audio_file(chat_id: int, file_path: str, title: str, performer: str, caption: str = ''):
+    """直接通过 Telegram sendAudio 接口向用户发送音频文件本体（multipart/form-data）。"""
+    import subprocess
+    token = ''
+    env_p = '/opt/navidrome-plex/telegram.env'
+    if os.path.isfile(env_p):
+        for line in open(env_p, encoding='utf-8'):
+            line = line.strip()
+            if line.startswith('MUSIC_TELEGRAM_TOKEN='):
+                token = line.split('=', 1)[1].strip().strip('"').strip("'")
+                break
+    if not token:
+        raise RuntimeError('missing MUSIC_TELEGRAM_TOKEN')
+    cmd = [
+        'curl', '-sS', '--max-time', '120',
+        '-F', f'chat_id={int(chat_id)}',
+        '-F', f'title={title or "Track"}',
+        '-F', f'performer={performer or "Unknown"}',
+        '-F', f'caption={caption}',
+        '-F', f'audio=@{file_path}',
+        f'https://api.telegram.org/bot{token}/sendAudio',
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=130)
+    res = json.loads(r.stdout or '{}')
+    if not res.get('ok'):
+        raise RuntimeError(res.get('description') or 'Telegram sendAudio failed')
+    return True
+
+
+def _send_tg_text(chat_id: int, text: str):
+    token = ''
+    env_p = '/opt/navidrome-plex/telegram.env'
+    if os.path.isfile(env_p):
+        for line in open(env_p, encoding='utf-8'):
+            line = line.strip()
+            if line.startswith('MUSIC_TELEGRAM_TOKEN='):
+                token = line.split('=', 1)[1].strip().strip('"').strip("'")
+                break
+    if not token:
+        return
+    payload = json.dumps({'chat_id': int(chat_id), 'text': text, 'parse_mode': 'HTML'}).encode('utf-8')
+    req = urllib.request.Request(f'https://api.telegram.org/bot{token}/sendMessage', data=payload, headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+    except Exception:
+        pass
+
+
+def qobuz_direct_send_async(chat_id: int, track_id: str, title: str = '', artist: str = ''):
+    """后台通过 MusicOps /v1/qobuz/direct-download 拉取无损文件并直接发送到 TG（不走入库流程）。"""
+    import threading, tempfile
+
+    def _worker():
+        tmp_path = None
+        try:
+            # 优先 Hi-Res (27)，若超过 TG 50MB 限制自动回退 16bit FLAC (6)
+            chosen_fmt = 27
+            raw = b''
+            hdrs = {}
+            for fmt_id in (27, 6):
+                url = MUSICOPS_URL.rstrip('/') + '/v1/qobuz/direct-download?' + urllib.parse.urlencode({'track_id': track_id, 'format_id': str(fmt_id)})
+                req = urllib.request.Request(url, headers={'Authorization': _auth()})
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    raw = resp.read()
+                    hdrs = dict(resp.headers.items())
+                chosen_fmt = fmt_id
+                if len(raw) <= 48 * 1024 * 1024:
+                    break
+            if not raw:
+                _send_tg_text(chat_id, '❌ Qobuz 下载返回空文件，请稍后重试。')
+                return
+            if len(raw) > 49 * 1024 * 1024:
+                _send_tg_text(chat_id, f'⚠️ <b>{artist} - {title}</b> 无损文件体积 {len(raw)/1024/1024:.1f} MB 超过 Telegram Bot 50MB 单文件上限，请改用 curl 接口直下。')
+                return
+            safe_name = re.sub(r'[\\/:*?"<>|]+', '_', f'{artist} - {title}'.strip(' -') or f'qobuz-{track_id}')[:100]
+            ext = '.mp3' if 'mpeg' in str(hdrs.get('Content-Type', '')).lower() else '.flac'
+            fd, tmp_path = tempfile.mkstemp(prefix='qdl_', suffix=ext)
+            os.close(fd)
+            named_path = os.path.join(os.path.dirname(tmp_path), safe_name + ext)
+            with open(named_path, 'wb') as f:
+                f.write(raw)
+            os.remove(tmp_path)
+            tmp_path = named_path
+            bd = hdrs.get('X-MusicOps-Bit-Depth') or ('24' if chosen_fmt == 27 else '16')
+            sr = hdrs.get('X-MusicOps-Sample-Rate') or '44.1'
+            cap = f'⬇️ Qobuz 直下（未入库） · {bd}bit/{sr}kHz · {len(raw)/1024/1024:.1f} MB'
+            _send_tg_audio_file(chat_id, tmp_path, title or safe_name, artist or 'Qobuz', caption=cap)
+        except Exception as e:
+            _send_tg_text(chat_id, f'❌ Qobuz 直下失败：{e}')
+        finally:
+            if tmp_path and os.path.isfile(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {'ok': True, 'queued': True}
 

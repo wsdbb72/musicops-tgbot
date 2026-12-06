@@ -54,7 +54,7 @@ def dispatch(service,tg,action,data):
             if op=='add_playlist':
                 target=str(data.get('target','')).strip()
                 sub=bool(data.get('subscribe', True))
-                res=musicops_bridge.process_media_url(target, subscribe=sub, tg_id=tg)
+                res=musicops_bridge.process_media_url(target, subscribe=sub, tg_id=tg, complete_album=bool(data.get('complete_album', False)))
                 return {'added':res,'kind':'playlist','subscribe':sub}
             if op=='search_artist':
                 query=str(data.get('target','')).strip()
@@ -85,6 +85,14 @@ def dispatch(service,tg,action,data):
                 if not musicops_bridge.can_manage_sub(tg, pid): raise AccountError('forbidden','只能操作你自己的订阅。')
                 res=musicops_bridge.check_subscription(pid)
                 return {'checked':res,'playlist_id':pid}
+            if op=='qobuz_search':
+                q=str(data.get('query','')).strip()
+                if not q: raise AccountError('invalid','请输入歌名或歌手 歌名。')
+                return {'items': musicops_bridge.qobuz_direct_search(q, limit=6)}
+            if op=='qobuz_dl':
+                tid=str(data.get('track_id','')).strip()
+                if not tid: raise AccountError('invalid','缺少 Qobuz 音轨 ID。')
+                return musicops_bridge.qobuz_direct_send_async(tg, tid, str(data.get('title','')), str(data.get('artist','')))
             if op=='search_track':
                 q=str(data.get('query','')).strip()
                 if not q: raise AccountError('invalid','请输入歌名（可带歌手名）。')

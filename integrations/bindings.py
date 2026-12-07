@@ -1,4 +1,4 @@
-﻿"""Unique-name account binding using existing Plex sharing authorizations."""
+"""Unique-name account binding using existing Plex sharing authorizations."""
 import base64
 from contextlib import closing
 import hashlib
@@ -7,11 +7,11 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from service import norm
 
 
 def plex_xml(url, token, method='GET'):
@@ -24,17 +24,24 @@ def plex_xml(url, token, method='GET'):
 
 def candidates(nav_users, plex_users):
     """Require a unique relation in both directions, including casefolded nicknames."""
+    from service import norm
     possibilities = {}
     for user in nav_users:
         names = {norm(user.get(k)) for k in ('username', 'name')} - {''}
-        possibilities[user['id']] = {str(p['id']) for p in plex_users
-            if names & ({norm(p.get(k)) for k in ('username', 'name')} - {''})}
+        possibilities[user['id']] = {
+            str(p['id'])
+            for p in plex_users
+            if names & ({norm(p.get(k)) for k in ('username', 'name')} - {''})
+        }
     reverse = {}
     for user_id, values in possibilities.items():
         for value in values:
             reverse.setdefault(value, set()).add(user_id)
-    return {user_id: next(iter(values)) for user_id, values in possibilities.items()
-            if len(values) == 1 and len(reverse[next(iter(values))]) == 1}
+    return {
+        user_id: next(iter(values))
+        for user_id, values in possibilities.items()
+        if len(values) == 1 and len(reverse[next(iter(values))]) == 1
+    }
 
 
 def cipher(config):
@@ -53,24 +60,55 @@ def decrypt_token(config, user_id, encrypted):
 
 def save(config, bindings):
     path = Path(config['state_dir']) / 'plex-bindings.json'
-    temp = path.with_suffix('.tmp')
-    temp.write_text(json.dumps(bindings, ensure_ascii=False))
-    temp.chmod(0o600)
-    os.replace(temp, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.parent / (f'.{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp')
+    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(bindings, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(temp, 0o600)
+        except OSError:
+            pass
+        for attempt in range(5):
+            try:
+                os.replace(temp, path)
+                break
+            except PermissionError:
+                if os.name != 'nt' or attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except Exception:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def load(config):
     path = Path(config['state_dir']) / 'plex-bindings.json'
-    return json.loads(path.read_text()) if path.exists() else {}
+    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
 
 
 def bot_managed_accounts(config):
-    path=Path(config['state_dir'])/'telegram-accounts.sqlite'
-    if not path.exists():return set(),set()
-    with closing(sqlite3.connect('file:'+str(path)+'?mode=ro',uri=True)) as db:
-        names={r[0].casefold() for r in db.execute('SELECT username FROM registrations')}
-        ids={r[0] for r in db.execute('SELECT nav_id FROM accounts WHERE nav_id IS NOT NULL')}
-    return ids,names
+    paths = []
+    if config.get('account_db'):
+        paths.append(Path(config['account_db']))
+    if config.get('state_dir'):
+        default_path = Path(config['state_dir']) / 'telegram-accounts.sqlite'
+        if default_path not in paths:
+            paths.append(default_path)
+    ids, names = set(), set()
+    for path in paths:
+        if not path.exists():
+            continue
+        with closing(sqlite3.connect('file:' + str(path) + '?mode=ro', uri=True)) as db:
+            names.update(r[0].casefold() for r in db.execute('SELECT username FROM registrations') if r[0])
+            ids.update(r[0] for r in db.execute('SELECT nav_id FROM accounts WHERE nav_id IS NOT NULL'))
+    return ids, names
 
 
 def auto_bind(config):
@@ -108,34 +146,37 @@ def auto_bind(config):
         users = [{'id': r[0], 'username': r[1], 'name': r[2]}
                  for r in db.execute('SELECT id,user_name,name FROM user')]
     matches, stored, report = candidates(users, list(accounts.values())), load(config), []
-    bot_ids,bot_names=bot_managed_accounts(config)
+    bot_ids, bot_names = bot_managed_accounts(config)
     for user in users:
         if user['id'] in bot_ids or user['username'].casefold() in bot_names:
-            report.append({'username':user['username'],'status':'explicit_bot_binding_required_or_managed'});continue
+            report.append({'username': user['username'], 'status': 'explicit_bot_binding_required_or_managed'})
+            continue
         if user['id'] in stored:
             continue
         key = matches.get(user['id'])
         if key is None:
-            report.append({'username': user['username'], 'status': 'no_unique_match'}); continue
+            report.append({'username': user['username'], 'status': 'no_unique_match'})
+            continue
         target = accounts[key]
         access = target.get('token')
         if not access and target.get('home') and not target.get('protected'):
             try:
                 reply = plex_xml('https://plex.tv/api/home/users/' + key + '/switch', token, 'POST')
-                if str(reply.get('id')) == key:
+                if str(reply.get('id')) == str(key):
                     access = reply.get('authenticationToken')
                     target['provenance'] = 'authorized_home_switch'
             except Exception:
                 access = None
         if not access:
-            report.append({'username': user['username'], 'status': 'user_authorization_required'}); continue
+            report.append({'username': user['username'], 'status': 'user_authorization_required'})
+            continue
         try:
             sections = plex_xml(config.get('plex_url', 'http://127.0.0.1:32400') + '/library/sections', access)
             if not any(s.get('key') == str(config.get('section', 1)) for s in sections):
                 raise PermissionError()
-            if any(record.get('plex_id') == key for record in stored.values()):
+            if any(str(record.get('plex_id')) == str(key) for record in stored.values()):
                 raise ValueError('Plex user already bound')
-            stored[user['id']] = {'plex_id': key, 'plex_name': target.get('username') or target.get('name'),
+            stored[user['id']] = {'plex_id': str(key), 'plex_name': target.get('username') or target.get('name'),
                 'token_enc': encrypt_token(config, user['id'], access), 'provenance': target['provenance']}
             save(config, stored)
             report.append({'username': user['username'], 'status': 'bound'})
@@ -146,11 +187,10 @@ def auto_bind(config):
 
 if __name__ == '__main__':
     import sys
-    config = json.loads(Path(sys.argv[1]).read_text())
+    config = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
     from job_lock import acquire
-    lockfile = open(Path(config['state_dir']) / 'integration.lock', 'a')
+    lockfile = open(Path(config['state_dir']) / 'integration.lock', 'a', encoding='utf-8')
     if not acquire(lockfile):
         print('Account auto-binding deferred while another integration job runs.')
         raise SystemExit(0)
     print(json.dumps(auto_bind(config), ensure_ascii=False))
-

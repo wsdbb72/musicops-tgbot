@@ -6,25 +6,358 @@
   - 专辑（歌手名 + 专辑名 + 可选年份）MusicBrainz 候选确认 + 单次入库 & 周期订阅
 """
 import base64
+from contextlib import contextmanager
 import hashlib
+import html
+import ipaddress
 import json
+import logging
+import os
 import re
+import shutil
+import socket
+import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+logger = logging.getLogger(__name__)
 
 BASE = 'http://127.0.0.1:8080'
 PASSWORD_FILE = '/opt/stack/musicops/config/web-password'
 ALBUM_SUBS_FILE = Path('/opt/navidrome-plex/state/album-subscriptions.json')
 ARTIST_MB_SUBS_FILE = Path('/opt/navidrome-plex/state/artist-mb-subscriptions.json')
+SUB_OWNERS_FILE = Path('/opt/navidrome-plex/state/sub-owners.json')
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+
+# 允许访问的已知音乐平台域名白名单（防 SSRF）
+ALLOWED_MUSIC_HOSTS = (
+    'music.163.com',
+    '163cn.tv',
+    'y.qq.com',
+    'c.y.qq.com',
+    'c6.y.qq.com',
+    'i.y.qq.com',
+    'music.apple.com',
+    'itunes.apple.com',
+    'open.spotify.com',
+    'spotify.com',
+    'spotify.link',
+    'youtube.com',
+    'music.youtube.com',
+    'youtu.be',
+    'kugou.com',
+    't1.kugou.com',
+    't2.kugou.com',
+    'kuwo.cn',
+    'migu.cn',
+    'music.migu.cn',
+    'qishui.douyin.com',
+    'music.douyin.com',
+    'v.douyin.com',
+    'douyin.com',
+    'luna.music.douyin.com',
+    'bilibili.com',
+    'b23.tv',
+    'qobuz.com',
+    'open.qobuz.com',
+    'deezer.com',
+    'api.deezer.com',
+    'deezer.page.link',
+    'link.deezer.com',
+)
+
+SHORT_URL_HOSTS = (
+    'qishui.douyin.com',
+    'v.douyin.com',
+    '163cn.tv',
+    'b23.tv',
+    'spotify.link',
+    'c6.y.qq.com',
+    'c.y.qq.com',
+    't1.kugou.com',
+    't2.kugou.com',
+    'deezer.page.link',
+    'link.deezer.com',
+)
+
+_CGNAT_NET = ipaddress.ip_network('100.64.0.0/10')
+_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_LOCKS = {}
 
 
 class MusicOpsError(Exception):
     pass
+
+
+def _parse_admin_ids(raw) -> set:
+    """解析逗号/空格分隔或列表形式的管理员 Telegram UID，忽略 0 与非法值。"""
+    ids = set()
+    if raw is None:
+        return ids
+    if isinstance(raw, int):
+        if raw > 0:
+            ids.add(raw)
+        return ids
+    if isinstance(raw, str):
+        tokens = re.split(r'[\s,;]+', raw.strip())
+    elif isinstance(raw, (list, tuple, set)):
+        tokens = list(raw)
+    else:
+        return ids
+    for tok in tokens:
+        try:
+            val = int(str(tok).strip())
+            if val > 0:
+                ids.add(val)
+        except Exception:
+            continue
+    return ids
+
+
+def _resolve_default_admin_tg_id() -> int:
+    ids = sorted(_parse_admin_ids(os.environ.get('ADMIN_TG_ID', '')))
+    return ids[0] if ids else 0
+
+
+# 保留 ADMIN_TG_ID 兼容旧引用（从 env 解析首个非零正整数，无则为 0）
+ADMIN_TG_ID = _resolve_default_admin_tg_id()
+
+
+def is_admin_tg(tg_id, config=None) -> bool:
+    """统一管理员身份判断：合并 config(admin_tg_ids/admin_tg_id) 与环境变量 ADMIN_TG_ID。"""
+    try:
+        uid = int(tg_id or 0)
+    except Exception:
+        return False
+    if uid <= 0:
+        return False
+    admins = set()
+    if isinstance(config, dict):
+        admins |= _parse_admin_ids(config.get('admin_tg_ids'))
+        admins |= _parse_admin_ids(config.get('admin_tg_id'))
+    admins |= _parse_admin_ids(os.environ.get('ADMIN_TG_ID', ''))
+    if isinstance(ADMIN_TG_ID, int) and ADMIN_TG_ID > 0:
+        admins.add(ADMIN_TG_ID)
+    return uid in admins
+
+
+def _get_path_rlock(path: Path) -> threading.RLock:
+    key = str(path.resolve())
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _FILE_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _locked_json_file(path: Path):
+    """线程锁 + Linux fcntl.flock 文件锁，确保本地 JSON 状态并发读写安全。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rlock = _get_path_rlock(path)
+    lock_file = path.with_name(path.name + '.lock')
+    with rlock:
+        lock_fp = None
+        try:
+            if fcntl is not None:
+                lock_fp = open(lock_file, 'a+', encoding='utf-8')
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            if lock_fp is not None:
+                try:
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    lock_fp.close()
+                except Exception:
+                    pass
+
+
+def _read_json_unlocked(path: Path, default_factory):
+    if not path.exists():
+        return default_factory()
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except Exception as e:
+        logger.warning('读取 JSON 文件失败 %s: %s', path, e)
+        return default_factory()
+
+
+def _write_json_atomic_unlocked(path: Path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            dir=str(path.parent),
+            prefix=path.name + '.',
+            suffix='.tmp',
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            json.dump(data, tf, ensure_ascii=False, indent=2)
+            tf.flush()
+            try:
+                os.fsync(tf.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, str(path))
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _load_json_file(path: Path, default_factory):
+    with _locked_json_file(path):
+        return _read_json_unlocked(path, default_factory)
+
+
+def _save_json_file(path: Path, data):
+    with _locked_json_file(path):
+        _write_json_atomic_unlocked(path, data)
+
+
+def _update_json_file(path: Path, default_factory, mutator):
+    with _locked_json_file(path):
+        current = _read_json_unlocked(path, default_factory)
+        updated = mutator(current)
+        _write_json_atomic_unlocked(path, updated)
+        return updated
+
+
+def _host_matches(host: str, allowed_hosts) -> bool:
+    h = (host or '').strip().lower().rstrip('.')
+    if not h:
+        return False
+    for allowed in allowed_hosts:
+        a = (allowed or '').strip().lower().rstrip('.')
+        if not a:
+            continue
+        if h == a or h.endswith('.' + a):
+            return True
+    return False
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(str(ip_str).split('%', 1)[0])
+    except ValueError:
+        return False
+    if getattr(ip, 'ipv4_mapped', None) is not None:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    ):
+        return False
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return False
+    return True
+
+
+def _is_safe_public_url(url: str, allowed_hosts=None) -> bool:
+    """校验 URL 协议、域名白名单及解析后的全部 IP 均为公网地址，防御 SSRF。"""
+    if not isinstance(url, str):
+        return False
+    u = url.strip()
+    if not u or any(ch in u for ch in ('\r', '\n', '\x00')):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(u)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ('http', 'https'):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 80, 443):
+        return False
+    host = (parsed.hostname or '').strip().lower().rstrip('.')
+    if not host or host in ('localhost', 'localhost.localdomain'):
+        return False
+    if allowed_hosts is not None and not _host_matches(host, allowed_hosts):
+        return False
+
+    # 如果 host 本身是 IP 字面量，直接校验是否公网 IP
+    try:
+        ipaddress.ip_address(host.split('%', 1)[0])
+        return _is_public_ip(host)
+    except ValueError:
+        pass
+
+    target_port = port or (443 if parsed.scheme.lower() == 'https' else 80)
+    try:
+        infos = socket.getaddrinfo(host, target_port, type=socket.SOCK_STREAM)
+    except Exception:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr or not _is_public_ip(sockaddr[0]):
+            return False
+    return True
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """重定向安全校验：每跳都必须通过公网 IP 与白名单域名检查。"""
+
+    max_redirections = 5
+
+    def __init__(self, allowed_hosts=None):
+        super().__init__()
+        self.allowed_hosts = allowed_hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_safe_public_url(target, allowed_hosts=self.allowed_hosts):
+            raise urllib.error.URLError('已拦截不安全的重定向目标地址')
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _safe_urlopen(url: str, headers=None, timeout: int = 15, allowed_hosts=None, method=None):
+    if not _is_safe_public_url(url, allowed_hosts=allowed_hosts):
+        raise MusicOpsError('不允许访问该链接地址（非白名单域名或指向内网地址）')
+    req = urllib.request.Request(url, headers=headers or {'User-Agent': UA}, method=method)
+    opener = urllib.request.build_opener(_SafeRedirectHandler(allowed_hosts=allowed_hosts))
+    return opener.open(req, timeout=timeout)
+
+
+def _escape_lucene(text: str) -> str:
+    """对 MusicBrainz Lucene 引号短语中的反斜杠与双引号做转义。"""
+    return (text or '').replace('\\', '\\\\').replace('"', '\\"')
 
 
 def _auth():
@@ -38,7 +371,12 @@ def _v1(path, payload=None, method=None, timeout=60):
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         headers['Content-Type'] = 'application/json'
-    req = urllib.request.Request(BASE + path, data=data, headers=headers, method=method or ('POST' if data is not None else 'GET'))
+    req = urllib.request.Request(
+        BASE + path,
+        data=data,
+        headers=headers,
+        method=method or ('POST' if data is not None else 'GET'),
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode('utf-8', 'replace')
@@ -67,54 +405,79 @@ def expand_short_url(url: str) -> str:
     u = extract_url(url)
     if not u.startswith(('http://', 'https://')):
         return u
-    low = u.lower()
-    short_hosts = ('qishui.douyin.com/s/', 'v.douyin.com/', '163cn.tv/', 'b23.tv/', 'spotify.link/', 'c6.y.qq.com/', 't1.kugou.com/', 't2.kugou.com/', 'deezer.page.link/', 'link.deezer.com/')
-    if not any(h in low for h in short_hosts):
+    parsed = urllib.parse.urlparse(u)
+    host = (parsed.hostname or '').lower().rstrip('.')
+    path = (parsed.path or '').lower()
+    is_short = False
+    if host == 'qishui.douyin.com' and path.startswith('/s/'):
+        is_short = True
+    elif host == 'c.y.qq.com' and '/base/fcgi-bin/u' in path:
+        is_short = True
+    elif _host_matches(host, tuple(h for h in SHORT_URL_HOSTS if h not in ('qishui.douyin.com', 'c.y.qq.com'))):
+        is_short = True
+    if not is_short:
         return u
-    req = urllib.request.Request(u, headers={'User-Agent': UA})
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _safe_urlopen(
+            u,
+            headers={'User-Agent': UA, 'Range': 'bytes=0-1023'},
+            timeout=15,
+            allowed_hosts=ALLOWED_MUSIC_HOSTS,
+        ) as resp:
             final_url = resp.geturl() or u
-            return final_url
-    except Exception:
+            if _is_safe_public_url(final_url, allowed_hosts=ALLOWED_MUSIC_HOSTS):
+                return final_url
+            return u
+    except Exception as e:
+        logger.warning('短链展开失败 %s: %s', u, e)
         return u
 
 
 def detect_platform(raw_url: str) -> str:
-    low = (raw_url or '').lower()
-    if 'music.163.com' in low or '163cn.tv' in low:
+    u = extract_url(raw_url)
+    host = (urllib.parse.urlparse(u).hostname or '').lower().rstrip('.')
+    if _host_matches(host, ('music.163.com', '163cn.tv')):
         return 'netease'
-    if 'y.qq.com' in low or 'qq.com' in low:
+    if _host_matches(host, ('y.qq.com', 'c.y.qq.com', 'c6.y.qq.com', 'i.y.qq.com')):
         return 'qqmusic'
-    if 'music.apple.com' in low:
+    if _host_matches(host, ('music.apple.com', 'itunes.apple.com')):
         return 'applemusic'
-    if 'open.spotify.com' in low or 'spotify.com' in low or 'spotify.link' in low:
+    if _host_matches(host, ('open.spotify.com', 'spotify.com', 'spotify.link')):
         return 'spotify'
-    if 'youtube.com' in low or 'youtu.be' in low:
+    if _host_matches(host, ('youtube.com', 'music.youtube.com', 'youtu.be')):
         return 'youtube'
-    if 'kugou.com' in low:
+    if _host_matches(host, ('kugou.com', 't1.kugou.com', 't2.kugou.com')):
         return 'kugou'
-    if 'kuwo.cn' in low:
+    if _host_matches(host, ('kuwo.cn',)):
         return 'kuwo'
-    if 'migu.cn' in low:
+    if _host_matches(host, ('migu.cn', 'music.migu.cn')):
         return 'migu'
-    if 'qishui' in low or 'douyin' in low or 'luna.music' in low:
+    if _host_matches(host, ('qishui.douyin.com', 'music.douyin.com', 'v.douyin.com', 'douyin.com', 'luna.music.douyin.com')):
         return 'qishui'
-    if 'bilibili.com' in low or 'b23.tv' in low:
+    if _host_matches(host, ('bilibili.com', 'b23.tv')):
         return 'bilibili'
-    if 'qobuz.com' in low:
+    if _host_matches(host, ('qobuz.com', 'open.qobuz.com')):
         return 'qobuz'
-    if 'deezer.com' in low or 'deezer.page.link' in low:
+    if _host_matches(host, ('deezer.com', 'api.deezer.com', 'deezer.page.link', 'link.deezer.com')):
         return 'deezer'
     return 'netease'
 
 
 def _fetch_qishui_fallback(url: str):
     """当 MusicOps 直接拉取汽水接口失败时，解析分享页 HTML 中的 _ROUTER_DATA 提取曲目。"""
-    req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9'})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        final_url = resp.geturl() or url
-        html = resp.read().decode('utf-8', 'replace')
+    try:
+        with _safe_urlopen(
+            url,
+            headers={'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9'},
+            timeout=20,
+            allowed_hosts=('qishui.douyin.com', 'music.douyin.com', 'v.douyin.com', 'douyin.com', 'luna.music.douyin.com'),
+        ) as resp:
+            final_url = resp.geturl() or url
+            page_html = resp.read().decode('utf-8', 'replace')
+    except MusicOpsError:
+        raise
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError) as e:
+        raise MusicOpsError(f'拉取汽水歌单页面失败：{e}')
     pid = ''
     qs = urllib.parse.parse_qs(urllib.parse.urlparse(final_url).query)
     for k in ('playlist_id', 'playlistId', 'id'):
@@ -125,10 +488,13 @@ def _fetch_qishui_fallback(url: str):
         m_id = re.search(r'/(?:playlist|share/playlist)/([A-Za-z0-9_-]+)', final_url)
         if m_id:
             pid = m_id.group(1)
-    m = re.search(r'_ROUTER_DATA\s*=\s*(\{.*?\})\s*;?\s*</script>', html, re.S)
+    m = re.search(r'_ROUTER_DATA\s*=\s*(\{.*?\})\s*;?\s*</script>', page_html, re.S)
     if not m:
         raise MusicOpsError('汽水歌单页面未返回公开曲目数据（可能为私密歌单或链接已失效）')
-    data = json.loads(m.group(1))
+    try:
+        data = json.loads(m.group(1))
+    except json.JSONDecodeError as e:
+        raise MusicOpsError(f'解析汽水歌单数据失败：{e}')
     tracks = []
     name = ''
 
@@ -169,39 +535,29 @@ def _fetch_qishui_fallback(url: str):
 
 
 def _load_album_subs():
-    if not ALBUM_SUBS_FILE.exists():
-        return []
-    try:
-        return json.loads(ALBUM_SUBS_FILE.read_text(encoding='utf-8'))
-    except Exception:
-        return []
+    return _load_json_file(ALBUM_SUBS_FILE, list)
 
 
 def _save_album_subs(rows):
-    ALBUM_SUBS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    ALBUM_SUBS_FILE.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding='utf-8')
-
+    _save_json_file(ALBUM_SUBS_FILE, rows)
 
 
 def _load_mb_artist_subs():
-    if not ARTIST_MB_SUBS_FILE.exists():
-        return []
-    try:
-        return json.loads(ARTIST_MB_SUBS_FILE.read_text(encoding='utf-8'))
-    except Exception:
-        return []
+    return _load_json_file(ARTIST_MB_SUBS_FILE, list)
 
 
 def _save_mb_artist_subs(rows):
-    ARTIST_MB_SUBS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    ARTIST_MB_SUBS_FILE.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding='utf-8')
+    _save_json_file(ARTIST_MB_SUBS_FILE, rows)
 
 
 def _mb_get(path, params):
     url = 'https://musicbrainz.org/ws/2/' + path + '?' + urllib.parse.urlencode({**params, 'fmt': 'json'})
     req = urllib.request.Request(url, headers={'User-Agent': 'MusicOpsBot/1.0 (https://github.com/wsdbb72/MusicOps)'})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode('utf-8', 'replace'))
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode('utf-8', 'replace'))
+    except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError) as e:
+        raise MusicOpsError(f'MusicBrainz 查询失败：{e}')
 
 
 def _itunes_countries_for(text: str):
@@ -215,11 +571,12 @@ def _itunes_countries_for(text: str):
 
 
 def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str = ''):
-    """从海外 iTunes（港台/日/美区）补充拉取歌手专辑/EP/单曲，避免被大陆音乐软件屏蔽导致漏歌。"""
+    """从海外 iTunes（港台/日/美区）完整遍历拉取歌手专辑/EP/单曲，避免被大陆音乐软件屏蔽导致漏歌。"""
     out = []
     seen = set()
-    countries = _itunes_countries_for(artist_name or '中文') if not itunes_artist_id else ['TW', 'HK', 'US']
-    for ccode in countries[:2]:
+    preferred = _itunes_countries_for(artist_name or '中文') if not itunes_artist_id else []
+    countries = list(dict.fromkeys(list(preferred) + ['TW', 'HK', 'JP', 'US']))
+    for ccode in countries:
         try:
             if itunes_artist_id:
                 url = f'https://itunes.apple.com/lookup?id={urllib.parse.quote(itunes_artist_id)}&entity=album&country={ccode}&limit=40'
@@ -253,7 +610,7 @@ def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str =
 
 
 def fetch_mb_artist_discography(mbid: str, artist_name: str = ''):
-    """拉取歌手权威发行目录：优先 MusicBrainz Album/EP；若不足 3 张自动补齐 Single 及海外 iTunes 港台区发行。"""
+    """拉取歌手权威发行目录：优先 MusicBrainz Album/EP；若不足 3 张自动补齐 Single 及海外 iTunes 发行。"""
     if str(mbid).startswith('itunes-artist:'):
         aid = str(mbid).split(':', 1)[1]
         out = _fetch_itunes_artist_releases(artist_name=artist_name, itunes_artist_id=aid)
@@ -284,7 +641,7 @@ def fetch_mb_artist_discography(mbid: str, artist_name: str = ''):
             out.append({'rgid': rgid, 'title': title, 'year': year, 'type': ptype})
 
     _collect('album|ep')
-    # 若正规专辑/EP 不足 3 张（例如网络/独立/被封禁歌手以单曲为主），自动补充 Single + 海外 iTunes 港台区发行
+    # 若正规专辑/EP 不足 3 张（例如网络/独立/被封禁歌手以单曲为主），自动补充 Single + 海外 iTunes 发行
     if len(out) < 3:
         _collect('single')
         if artist_name:
@@ -295,6 +652,7 @@ def fetch_mb_artist_discography(mbid: str, artist_name: str = ''):
                     out.append(it)
     out.sort(key=lambda x: (x['year'] or '9999', x['title'].lower()))
     return out
+
 
 def list_subscriptions():
     body = _v1('/v1/subscriptions', timeout=20)
@@ -323,21 +681,45 @@ def list_subscriptions():
     return rows
 
 
-
-def _fetch_deezer_playlist(url: str):
+def _fetch_deezer_playlist(url: str, max_tracks: int = 2000):
     m = re.search(r'/playlist/(\d+)', url)
     if not m:
         raise MusicOpsError('未能从 Deezer 链接提取歌单 ID')
     pid = m.group(1)
-    req = urllib.request.Request(f'https://api.deezer.com/playlist/{pid}', headers={'User-Agent': UA})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        data = json.loads(resp.read().decode('utf-8', 'replace'))
+    try:
+        req = urllib.request.Request(f'https://api.deezer.com/playlist/{pid}', headers={'User-Agent': UA})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode('utf-8', 'replace'))
+    except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError) as e:
+        raise MusicOpsError(f'Deezer 歌单拉取失败：{e}')
     if data.get('error'):
         raise MusicOpsError(f"Deezer 接口错误：{data['error'].get('message', '无法读取')}")
     name = str(data.get('title') or f'Deezer-{pid}')
-    tracks = (data.get('tracks') or {}).get('data') or []
+    tracks_obj = data.get('tracks') or {}
+    tracks = list(tracks_obj.get('data') or [])
+    next_url = tracks_obj.get('next')
+    pages = 0
+    while next_url and len(tracks) < max_tracks and pages < 40:
+        pages += 1
+        try:
+            with _safe_urlopen(
+                str(next_url),
+                headers={'User-Agent': UA},
+                timeout=20,
+                allowed_hosts=('api.deezer.com',),
+            ) as resp:
+                page_data = json.loads(resp.read().decode('utf-8', 'replace'))
+        except Exception as e:
+            logger.warning('Deezer 歌单分页拉取中断（已拉取 %d 首）: %s', len(tracks), e)
+            break
+        page_items = page_data.get('data') or []
+        if not page_items:
+            break
+        tracks.extend(page_items)
+        next_url = page_data.get('next')
+
     lines = []
-    for t in tracks:
+    for t in tracks[:max_tracks]:
         title = str(t.get('title') or '').strip()
         artist = str((t.get('artist') or {}).get('name') or 'Unknown').strip()
         if title:
@@ -353,9 +735,18 @@ def _fetch_qobuz_playlist(url: str):
         raise MusicOpsError('未能从 Qobuz 链接提取歌单 ID')
     pid = m.group(1)
     open_url = f'https://open.qobuz.com/playlist/{pid}'
-    req = urllib.request.Request(open_url, headers={'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9'})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        html_txt = resp.read().decode('utf-8', 'replace')
+    try:
+        with _safe_urlopen(
+            open_url,
+            headers={'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9'},
+            timeout=20,
+            allowed_hosts=('open.qobuz.com', 'qobuz.com'),
+        ) as resp:
+            html_txt = resp.read().decode('utf-8', 'replace')
+    except MusicOpsError:
+        raise
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError) as e:
+        raise MusicOpsError(f'Qobuz 歌单拉取失败：{e}')
     name = f'Qobuz-{pid}'
     m_t = re.search(r'<title>([^<]+)</title>', html_txt, re.I)
     if m_t:
@@ -377,7 +768,12 @@ def _fetch_qobuz_playlist(url: str):
                     continue
                 title = str(tr.get('name') or '').strip()
                 by = tr.get('byArtist') or {}
-                artist = str(by.get('name') if isinstance(by, dict) else (by[0].get('name') if isinstance(by, list) and by and isinstance(by[0], dict) else '') or 'Unknown').strip()
+                artist = str(
+                    by.get('name')
+                    if isinstance(by, dict)
+                    else (by[0].get('name') if isinstance(by, list) and by and isinstance(by[0], dict) else '')
+                    or 'Unknown'
+                ).strip()
                 if title:
                     lines.append(f'{artist} - {title}')
     if not lines:
@@ -385,30 +781,100 @@ def _fetch_qobuz_playlist(url: str):
     return {'name': name, 'playlist_id': f'qobuz-{pid}', 'lines': lines}
 
 
-def _save_and_enqueue_lines(name: str, lines: list, plat: str, subscribe: bool, interval_hours: int):
-    saved = _v1('/v1/playlists', {
-        'name': name,
-        'content': '\n'.join(lines),
-        'text_order': 'artist-title',
-    }, timeout=60)
+def _extract_queued_count(enq: dict, fallback: int = 0) -> int:
+    if not isinstance(enq, dict):
+        return fallback
+    if enq.get('queued') is not None:
+        return int(enq.get('queued') or 0)
+    rep = enq.get('report')
+    if isinstance(rep, dict) and isinstance(rep.get('created'), list):
+        return len(rep['created'])
+    return fallback
+
+
+def _save_and_enqueue_lines(
+    name: str,
+    lines: list,
+    plat: str,
+    subscribe: bool,
+    interval_hours: int,
+    complete_album: bool = False,
+):
+    saved = _v1(
+        '/v1/playlists',
+        {
+            'name': name,
+            'content': '\n'.join(lines),
+            'text_order': 'artist-title',
+        },
+        timeout=60,
+    )
     pl = saved.get('playlist') or {}
     pid = pl.get('id') or ''
-    enq = _v1('/v1/playlists/enqueue', {'job_id': pid, 'album_completion': bool(complete_album)}, timeout=120) if pid else {}
+    enq = {}
+    if pid:
+        try:
+            enq = _v1(
+                '/v1/playlists/enqueue',
+                {'job_id': pid, 'album_completion': bool(complete_album)},
+                timeout=120,
+            )
+        except MusicOpsError as e:
+            # 兼容 MusicOps v1.0.66：若 /v1/playlists/enqueue 仅识别 incoming/playlist-<job_id>.m3u，
+            # 先通过 /v1/search(scene='playlist', playlist_id=pid) 挂载任务清单再入队。
+            if 'PLAYLIST_NOT_FOUND' in str(e) or '没有找到这份歌单的曲目文件' in str(e):
+                job_id = 'tg-pl-' + hashlib.sha1(f'{pid}:{time.time()}'.encode('utf-8')).hexdigest()[:10]
+                _v1(
+                    '/v1/search',
+                    {
+                        'job_id': job_id,
+                        'batch_id': job_id,
+                        'scene': 'playlist',
+                        'playlist_id': pid,
+                        'query': name,
+                        'expected_title': name,
+                        'synthetic': False,
+                    },
+                    timeout=60,
+                )
+                enq = _v1(
+                    '/v1/playlists/enqueue',
+                    {'job_id': job_id, 'album_completion': bool(complete_album)},
+                    timeout=120,
+                )
+            else:
+                raise
     if subscribe and pid:
         try:
-            _v1('/v1/subscriptions', {'playlist_id': pid, 'interval_hours': interval_hours, 'include_existing': False}, timeout=30)
-        except MusicOpsError:
-            pass
+            _v1(
+                '/v1/subscriptions',
+                {
+                    'playlist_id': pid,
+                    'interval_hours': max(1, min(168, int(interval_hours or 6))),
+                    'include_existing': False,
+                },
+                timeout=30,
+            )
+        except MusicOpsError as e:
+            logger.warning('创建歌单订阅失败 %s: %s', pid, e)
     return {
         'playlist_id': pid,
         'platform': plat,
         'name': pl.get('name') or name,
         'track_count': len(lines),
-        'queued': enq.get('queued') or len(lines),
+        'queued': _extract_queued_count(enq, fallback=len(lines)),
         'subscribed': bool(subscribe),
+        'complete_album': bool(complete_album),
     }
 
-def process_playlist(url_or_id: str, subscribe: bool = True, platform: str = '', interval_hours: int = 6, complete_album: bool = False):
+
+def process_playlist(
+    url_or_id: str,
+    subscribe: bool = True,
+    platform: str = '',
+    interval_hours: int = 6,
+    complete_album: bool = False,
+):
     raw = extract_url(url_or_id)
     if not raw:
         raise MusicOpsError('请提供歌单链接或 ID')
@@ -416,64 +882,89 @@ def process_playlist(url_or_id: str, subscribe: bool = True, platform: str = '',
     plat = platform or detect_platform(expanded)
     if plat == 'deezer':
         fb = _fetch_deezer_playlist(expanded)
-        return _save_and_enqueue_lines(fb['name'], fb['lines'], 'deezer', subscribe, interval_hours)
+        return _save_and_enqueue_lines(
+            fb['name'], fb['lines'], 'deezer', subscribe, interval_hours, complete_album=complete_album
+        )
     if plat == 'qobuz':
         fb = _fetch_qobuz_playlist(expanded)
-        return _save_and_enqueue_lines(fb['name'], fb['lines'], 'qobuz', subscribe, interval_hours)
+        return _save_and_enqueue_lines(
+            fb['name'], fb['lines'], 'qobuz', subscribe, interval_hours, complete_album=complete_album
+        )
     try:
-        body = _v1('/v1/playlists/fetch', {
-            'platform': plat,
-            'playlist_id': expanded,
-            'save': True,
-            'subscribe': bool(subscribe),
-            'enqueue': True,
-            'mode': 'all',
-        }, timeout=120)
+        # MusicOps /v1/playlists/fetch 仅负责拉取清单并创建识别任务（返回 playlist_id 与 job_id），
+        # 不直接消费 album_completion / interval_hours；后续必须通过 /v1/playlists/enqueue 显式下发 album_completion。
+        body = _v1(
+            '/v1/playlists/fetch',
+            {
+                'platform': plat,
+                'playlist_id': expanded,
+                'save': True,
+                'subscribe': bool(subscribe),
+                'enqueue': True,
+                'mode': 'all',
+            },
+            timeout=120,
+        )
     except MusicOpsError:
         if plat != 'qishui':
             raise
         # 汽水音乐 HTML _ROUTER_DATA 兜底：保存为歌单并触发入库
         fb = _fetch_qishui_fallback(expanded)
-        saved = _v1('/v1/playlists', {
-            'name': fb['name'],
-            'content': '\n'.join(fb['lines']),
-            'text_order': 'artist-title',
-        }, timeout=60)
-        pl = saved.get('playlist') or {}
-        pid = pl.get('id') or ''
-        enq = _v1('/v1/playlists/enqueue', {'job_id': pid, 'album_completion': bool(complete_album)}, timeout=120) if pid else {}
-        if subscribe and pid:
-            try:
-                _v1('/v1/subscriptions', {'playlist_id': pid, 'interval_hours': interval_hours, 'include_existing': False}, timeout=30)
-            except MusicOpsError:
-                pass
-        return {
-            'playlist_id': pid,
-            'platform': 'qishui',
-            'name': pl.get('name') or fb['name'],
-            'track_count': len(fb['lines']),
-            'queued': enq.get('queued') or len(fb['lines']),
-            'subscribed': bool(subscribe),
-        }
+        return _save_and_enqueue_lines(
+            fb['name'], fb['lines'], 'qishui', subscribe, interval_hours, complete_album=complete_album
+        )
 
     playlist_id = body.get('id') or body.get('playlist_id') or ''
     if not playlist_id and isinstance(body.get('playlist'), dict):
         playlist_id = body['playlist'].get('id') or ''
-    check_res = None
+    job_id = body.get('job_id') or ''
+    enq = {}
+    enqueue_target = job_id or playlist_id
+    if enqueue_target:
+        try:
+            enq = _v1(
+                '/v1/playlists/enqueue',
+                {'job_id': enqueue_target, 'album_completion': bool(complete_album)},
+                timeout=120,
+            )
+        except MusicOpsError as e:
+            if not job_id and ('PLAYLIST_NOT_FOUND' in str(e) or '没有找到这份歌单的曲目文件' in str(e)):
+                logger.warning('歌单 %s 未生成可入队清单，跳过额外 enqueue: %s', playlist_id, e)
+            else:
+                raise
     if subscribe and playlist_id:
+        try:
+            _v1(
+                '/v1/subscriptions',
+                {
+                    'playlist_id': playlist_id,
+                    'interval_hours': max(1, min(168, int(interval_hours or 6))),
+                    'include_existing': False,
+                },
+                timeout=30,
+            )
+        except MusicOpsError as e:
+            logger.warning('同步订阅周期 interval_hours 失败 %s: %s', playlist_id, e)
         threading.Thread(target=lambda pid=playlist_id: _safe_check(pid), daemon=True).start()
     return {
         'playlist_id': playlist_id,
         'platform': plat,
         'name': body.get('name') or (body.get('playlist') or {}).get('name') or playlist_id or raw,
         'track_count': body.get('track_count') or body.get('count') or 0,
-        'queued': body.get('queued') or (check_res or {}).get('queued') or 0,
+        'queued': _extract_queued_count(enq, fallback=int(body.get('queued') or 0)),
         'subscribed': bool(subscribe),
+        'complete_album': bool(complete_album),
     }
 
 
-def subscribe_playlist(url_or_id: str, platform: str = '', interval_hours: int = 6):
-    return process_playlist(url_or_id, subscribe=True, platform=platform, interval_hours=interval_hours)
+def subscribe_playlist(url_or_id: str, platform: str = '', interval_hours: int = 6, complete_album: bool = False):
+    return process_playlist(
+        url_or_id,
+        subscribe=True,
+        platform=platform,
+        interval_hours=interval_hours,
+        complete_album=complete_album,
+    )
 
 
 def search_artists(query: str, limit: int = 6):
@@ -507,7 +998,7 @@ def search_artists(query: str, limit: int = 6):
     except Exception:
         pass
 
-    # 2. 海外 iTunes（中文自动查 TW/HK 港台区，收录被大陆屏蔽的华语独立歌手如陈一发儿）
+    # 2. 海外 iTunes（中文自动查 TW/HK 港台区，收录被大陆屏蔽的华语独立歌手）
     for ccode in _itunes_countries_for(raw)[:2]:
         try:
             params = urllib.parse.urlencode({'term': raw, 'entity': 'musicArtist', 'country': ccode, 'limit': '5'})
@@ -534,12 +1025,30 @@ def search_artists(query: str, limit: int = 6):
 
     return out[:limit]
 
+
+def _lookup_itunes_artist_name(itunes_artist_id: str) -> str:
+    for ccode in ('TW', 'HK', 'JP', 'US'):
+        try:
+            url = f'https://itunes.apple.com/lookup?id={urllib.parse.quote(itunes_artist_id)}&country={ccode}'
+            req = urllib.request.Request(url, headers={'User-Agent': UA})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode('utf-8', 'replace'))
+            for it in (data.get('results') or []):
+                name = str(it.get('artistName') or '').strip()
+                if name:
+                    return name
+        except Exception:
+            continue
+    return ''
+
+
 def process_artist(artist_input: str, subscribe: bool = True, interval_hours: int = 24, display_name: str = ''):
     raw = (artist_input or '').strip()
     if not raw:
         raise MusicOpsError('请提供歌手名称或链接')
     is_mbid = bool(re.fullmatch(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', raw)) or raw.startswith('itunes-artist:')
-    if not is_mbid and not re.fullmatch(r'\d{2,15}', raw) and 'music.163.com' not in raw.lower():
+    host = (urllib.parse.urlparse(extract_url(raw)).hostname or '').lower().rstrip('.')
+    if not is_mbid and not re.fullmatch(r'\d{2,15}', raw) and not _host_matches(host, ('music.163.com',)):
         cands = search_artists(raw, limit=5)
         if not cands:
             raise MusicOpsError(f'未找到歌手「{raw}」')
@@ -550,11 +1059,16 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
     if is_mbid:
         art_name = display_name
         if not art_name:
-            try:
-                info = _mb_get('artist/' + raw, {})
-                art_name = str(info.get('name') or raw)
-            except Exception:
-                art_name = raw
+            if raw.startswith('itunes-artist:'):
+                # 不拿 itunes-artist: 前缀请求 MusicBrainz，改为查询 iTunes artistName
+                aid = raw.split(':', 1)[1]
+                art_name = _lookup_itunes_artist_name(aid) or raw
+            else:
+                try:
+                    info = _mb_get('artist/' + raw, {})
+                    art_name = str(info.get('name') or raw)
+                except Exception:
+                    art_name = raw
         albums = fetch_mb_artist_discography(raw, artist_name=art_name)
         if not albums:
             trks = search_tracks(art_name, limit=8)
@@ -566,51 +1080,108 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
                     albums.append({'rgid': '', 'title': alb_t, 'year': tr.get('year') or '', 'type': 'Single'})
         if not albums:
             raise MusicOpsError(f'暂未在海外目录找到歌手「{art_name}」的发行记录')
+
+        sync_albums = albums[:10] if len(albums) > 15 else albums
+        bg_albums = albums[10:] if len(albums) > 15 else []
         queued = 0
         seen_rgids = []
-        for alb in albums:
+        for alb in sync_albums:
             try:
                 process_album(art_name, alb['title'], alb['year'], '', subscribe=False)
                 queued += 1
                 if alb['rgid']:
                     seen_rgids.append(alb['rgid'])
-            except Exception:
+            except Exception as e:
+                logger.warning('同步提交歌手专辑失败 %s - %s: %s', art_name, alb.get('title'), e)
                 continue
-        sub_id = 'mbartist-' + hashlib.sha1(raw.encode()).hexdigest()[:12]
+
+        sub_id = 'mbartist-' + hashlib.sha1(raw.encode('utf-8')).hexdigest()[:12]
         if subscribe:
-            rows = _load_mb_artist_subs()
-            rows = [r for r in rows if r.get('id') != sub_id]
-            rows.append({
-                'id': sub_id,
-                'mbid': raw,
-                'name': art_name,
-                'interval_hours': max(6, min(168, int(interval_hours or 24))),
-                'paused': False,
-                'seen_rgids': seen_rgids,
-                'last_result': f'MusicBrainz 正规专辑/EP 共 {len(albums)} 张，已入队 {queued} 张',
-            })
-            _save_mb_artist_subs(rows)
+            def _upsert_sub(rows):
+                new_rows = [r for r in rows if r.get('id') != sub_id]
+                last_msg = f'MusicBrainz 正规专辑/EP 共 {len(albums)} 张，已入队 {queued} 张'
+                if bg_albums:
+                    last_msg += f'（其余 {len(bg_albums)} 张后台入队中）'
+                new_rows.append({
+                    'id': sub_id,
+                    'mbid': raw,
+                    'name': art_name,
+                    'interval_hours': max(6, min(168, int(interval_hours or 24))),
+                    'paused': False,
+                    'seen_rgids': seen_rgids,
+                    'last_result': last_msg,
+                })
+                return new_rows
+            _update_json_file(ARTIST_MB_SUBS_FILE, list, _upsert_sub)
+
+        if bg_albums:
+            def _bg_submit_remaining(artist=art_name, rem=list(bg_albums), sid=sub_id, is_sub=bool(subscribe), init_q=queued, total_n=len(albums)):
+                bg_ok = 0
+                bg_rgids = []
+                for alb in rem:
+                    try:
+                        process_album(artist, alb['title'], alb['year'], '', subscribe=False)
+                        bg_ok += 1
+                        if alb.get('rgid'):
+                            bg_rgids.append(alb['rgid'])
+                    except Exception as err:
+                        logger.warning('后台提交歌手专辑失败 %s - %s: %s', artist, alb.get('title'), err)
+                logger.info('歌手「%s」后台批量提交完成：成功 %d / %d 张', artist, bg_ok, len(rem))
+                if is_sub and (bg_ok or bg_rgids):
+                    def _merge_bg(rows):
+                        for r in rows:
+                            if r.get('id') == sid:
+                                merged = list(dict.fromkeys(list(r.get('seen_rgids') or []) + bg_rgids))
+                                r['seen_rgids'] = merged
+                                r['last_result'] = f'MusicBrainz 正规专辑/EP 共 {total_n} 张，已入队 {init_q + bg_ok} 张'
+                                break
+                        return rows
+                    try:
+                        _update_json_file(ARTIST_MB_SUBS_FILE, list, _merge_bg)
+                    except Exception as err:
+                        logger.warning('更新歌手后台入队状态失败 %s: %s', sid, err)
+
+            threading.Thread(target=_bg_submit_remaining, daemon=True).start()
+
         return {
             'playlist_id': sub_id if subscribe else ('once-' + sub_id),
             'artist_id': raw,
             'name': art_name,
             'track_count': len(albums),
             'queued': queued,
+            'background_queued': len(bg_albums),
             'subscribed': bool(subscribe),
             'source': 'musicbrainz',
             'albums': [f"{a['title']} ({a['year']})" if a['year'] else a['title'] for a in albums[:10]],
         }
 
     if not subscribe:
-        job_id = 'tg-artist-' + hashlib.sha1(f'{raw}:{time.time()}'.encode()).hexdigest()[:10]
-        _v1('/v1/search', {'job_id': job_id, 'batch_id': job_id, 'scene': 'upgrade', 'query': display_name or raw, 'expected_artist': display_name or raw, 'expected_title': display_name or raw, 'synthetic': False}, timeout=60)
+        job_id = 'tg-artist-' + hashlib.sha1(f'{raw}:{time.time()}'.encode('utf-8')).hexdigest()[:10]
+        _v1(
+            '/v1/search',
+            {
+                'job_id': job_id,
+                'batch_id': job_id,
+                'scene': 'upgrade',
+                'query': display_name or raw,
+                'expected_artist': display_name or raw,
+                'expected_title': display_name or raw,
+                'synthetic': False,
+            },
+            timeout=60,
+        )
         return {'playlist_id': job_id, 'artist_id': raw, 'name': display_name or raw, 'queued': 1, 'subscribed': False}
-    body = _v1('/v1/subscriptions', {'artist': raw, 'interval_hours': max(1, min(168, int(interval_hours or 12))), 'include_existing': True}, timeout=60)
+    body = _v1(
+        '/v1/subscriptions',
+        {'artist': raw, 'interval_hours': max(1, min(168, int(interval_hours or 12))), 'include_existing': True},
+        timeout=60,
+    )
     sub = body.get('subscription') or {}
     pid = sub.get('playlist_id') or ''
     if pid:
         threading.Thread(target=lambda p=pid: _safe_check(p), daemon=True).start()
     return {'playlist_id': pid, 'artist_id': sub.get('artist_id') or raw, 'name': sub.get('name') or display_name or raw, 'queued': 0, 'subscribed': True}
+
 
 def subscribe_artist(artist_input: str, interval_hours: int = 12):
     return process_artist(artist_input, subscribe=True, interval_hours=interval_hours)
@@ -630,7 +1201,6 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
     if not full_q:
         return []
 
-    import unicodedata
     seen_map = {}
     out = []
 
@@ -647,9 +1217,6 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
             return
         if year and re.fullmatch(r'\d{4}', year) and yr and yr != year:
             return
-        # 按「规范化艺人 + 规范化专辑名 + 曲目数」合并不同地区的同内容版本；
-        # 曲目数不同（如普通版 vs 豪华版）则保留给用户区分选择。
-        # 若用户已指定歌手，按「规范化专辑名 + 年份 + 曲目数」合并罗马音/外文别名与跨地区同内容版本
         key = (_norm(title), yr, tcount) if artist else (_norm(art_name), _norm(title), tcount)
         item = {
             'mbid': str(mbid or ''),
@@ -662,7 +1229,6 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
         if key in seen_map:
             idx = seen_map[key]
             prev = out[idx]
-            # 优先保留：与用户输入歌手原文更一致 > 有准确年份
             exact_new = artist and _norm(art_name) == _norm(artist)
             exact_old = artist and _norm(prev.get('artist', '')) == _norm(artist)
             if (exact_new and not exact_old) or (yr and not prev.get('year') and not exact_old):
@@ -680,7 +1246,14 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
             with urllib.request.urlopen(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode('utf-8', 'replace'))
             for item in (data.get('results') or []):
-                _add(f"itunes-{item.get('collectionId','')}", item.get('artistName'), item.get('collectionName'), item.get('releaseDate'), item.get('trackCount'), item.get('country'))
+                _add(
+                    f"itunes-{item.get('collectionId','')}",
+                    item.get('artistName'),
+                    item.get('collectionName'),
+                    item.get('releaseDate'),
+                    item.get('trackCount'),
+                    item.get('country'),
+                )
         except Exception:
             pass
 
@@ -706,35 +1279,34 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
         except Exception:
             pass
 
-    # 3. MusicBrainz 补充（始终查询以保留日/中区原版与初回限定版）
-    if True:
-        parts = []
-        if artist and album:
-            parts.append(f'release:"{album}"')
-            parts.append(f'artist:"{artist}"')
-        else:
-            parts.append(full_q)
-        if year and re.fullmatch(r'\d{4}', year):
-            parts.append(f'date:{year}*')
-        try:
-            params = urllib.parse.urlencode({'query': ' AND '.join(parts), 'fmt': 'json', 'limit': '8'})
-            req = urllib.request.Request(
-                'https://musicbrainz.org/ws/2/release/?' + params,
-                headers={'User-Agent': 'MusicOpsBot/1.0 (https://github.com/wsdbb72/MusicOps)'},
-            )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode('utf-8', 'replace'))
-            for rel in (data.get('releases') or []):
-                credits = rel.get('artist-credit') or []
-                art_name = ''.join(
-                    (c.get('name') or (c.get('artist') or {}).get('name') or '') + (c.get('joinphrase') or '')
-                    for c in credits if isinstance(c, dict)
-                ).strip()
-                _add(rel.get('id'), art_name, rel.get('title'), rel.get('date'), rel.get('track-count'), rel.get('country'))
-        except Exception:
-            pass
+    # 3. MusicBrainz 补充（始终查询以保留日/中区原版与初回限定版，转义 Lucene 反斜杠与双引号）
+    parts = []
+    if artist and album:
+        parts.append(f'release:"{_escape_lucene(album)}"')
+        parts.append(f'artist:"{_escape_lucene(artist)}"')
+    else:
+        parts.append(_escape_lucene(full_q))
+    if year and re.fullmatch(r'\d{4}', year):
+        parts.append(f'date:{year}*')
+    try:
+        params = urllib.parse.urlencode({'query': ' AND '.join(parts), 'fmt': 'json', 'limit': '8'})
+        req = urllib.request.Request(
+            'https://musicbrainz.org/ws/2/release/?' + params,
+            headers={'User-Agent': 'MusicOpsBot/1.0 (https://github.com/wsdbb72/MusicOps)'},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode('utf-8', 'replace'))
+        for rel in (data.get('releases') or []):
+            credits = rel.get('artist-credit') or []
+            art_name = ''.join(
+                (c.get('name') or (c.get('artist') or {}).get('name') or '') + (c.get('joinphrase') or '')
+                for c in credits if isinstance(c, dict)
+            ).strip()
+            _add(rel.get('id'), art_name, rel.get('title'), rel.get('date'), rel.get('track-count'), rel.get('country'))
+    except Exception:
+        pass
 
-    # 优先排序：歌手名与用户输入原文一致 > 非纯罗马音 > 有准确年份 > 曲目数多
+    # 优先排序：歌手名与用户输入原文一致 > 有准确年份 > 曲目数多
     if artist:
         na = _norm(artist)
         out.sort(key=lambda x: (
@@ -744,6 +1316,7 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
         ))
     return out[:limit]
 
+
 def process_album(artist: str, album: str, year: str = '', mbid: str = '', subscribe: bool = False):
     artist = (artist or '').strip()
     album = (album or '').strip()
@@ -751,7 +1324,7 @@ def process_album(artist: str, album: str, year: str = '', mbid: str = '', subsc
     if not album:
         raise MusicOpsError('请提供专辑名称')
     query = f'{artist} {album}'.strip()
-    job_id = 'tg-album-' + hashlib.sha1(f'{artist}:{album}:{year}:{time.time()}'.encode()).hexdigest()[:10]
+    job_id = 'tg-album-' + hashlib.sha1(f'{artist}:{album}:{year}:{time.time()}'.encode('utf-8')).hexdigest()[:10]
     payload = {
         'job_id': job_id,
         'batch_id': job_id,
@@ -760,34 +1333,37 @@ def process_album(artist: str, album: str, year: str = '', mbid: str = '', subsc
         'expected_artist': artist,
         'expected_title': album,
         'synthetic': False,
-    }
-    payload['identity'] = {
-        'evidence_id': 'tg-mb-' + job_id,
-        'kind': 'catalog',
-        'source': 'musicbrainz',
-        'subject_id': mbid or '',
-        'tracklist_verified': False,
-        'identity_confirmed': False,
-        'payload': year or '',
+        'identity': {
+            'evidence_id': 'tg-mb-' + job_id,
+            'kind': 'catalog',
+            'source': 'musicbrainz',
+            'subject_id': mbid or '',
+            'tracklist_verified': False,
+            'identity_confirmed': False,
+            'payload': year or '',
+        },
     }
     _v1('/v1/search', payload, timeout=60)
     sub_id = ''
     if subscribe:
-        rows = _load_album_subs()
-        sub_id = 'album-' + hashlib.sha1(f'{artist.lower()}:{album.lower()}:{year}'.encode()).hexdigest()[:10]
-        if not any(r.get('id') == sub_id for r in rows):
-            rows.append({
-                'id': sub_id,
-                'artist': artist,
-                'album': album,
-                'year': year,
-                'mbid': mbid,
-                'interval_hours': 24,
-                'paused': False,
-                'last_job_id': job_id,
-                'last_result': f'已提交任务 {job_id}',
-            })
-            _save_album_subs(rows)
+        sub_id = 'album-' + hashlib.sha1(f'{artist.lower()}:{album.lower()}:{year}'.encode('utf-8')).hexdigest()[:10]
+
+        def _add_album_sub(rows):
+            if not any(r.get('id') == sub_id for r in rows):
+                rows.append({
+                    'id': sub_id,
+                    'artist': artist,
+                    'album': album,
+                    'year': year,
+                    'mbid': mbid,
+                    'interval_hours': 24,
+                    'paused': False,
+                    'last_job_id': job_id,
+                    'last_result': f'已提交任务 {job_id}',
+                })
+            return rows
+
+        _update_json_file(ALBUM_SUBS_FILE, list, _add_album_sub)
     return {
         'playlist_id': sub_id or job_id,
         'name': f'{artist} - {album}' + (f' ({year})' if year else ''),
@@ -800,63 +1376,110 @@ def check_subscription(playlist_id: str):
     pid = str(playlist_id).strip()
     if pid.startswith('mbartist-'):
         rows = _load_mb_artist_subs()
-        for r in rows:
-            if r.get('id') == pid:
-                seen_set = set(r.get('seen_rgids') or [])
-                albums = fetch_mb_artist_discography(r['mbid'])
-                added_n = 0
-                for alb in albums:
-                    if alb['rgid'] and alb['rgid'] in seen_set:
-                        continue
-                    try:
-                        process_album(r['name'], alb['title'], alb['year'], '', subscribe=False)
-                        added_n += 1
-                        if alb['rgid']:
-                            seen_set.add(alb['rgid'])
-                    except Exception:
-                        continue
-                r['seen_rgids'] = list(seen_set)
-                r['last_result'] = f'已核查 MusicBrainz（正规共 {len(albums)} 张，新增入队 {added_n} 张）'
-                _save_mb_artist_subs(rows)
-                return {'ok': True, 'queued': added_n}
-        raise MusicOpsError('未找到该歌手订阅')
-    if pid.startswith('mbartist-'):
-        rows = _load_mb_artist_subs()
-        _save_mb_artist_subs([r for r in rows if r.get('id') != pid])
-        return {'ok': True}
+        target = next((r for r in rows if r.get('id') == pid), None)
+        if not target:
+            raise MusicOpsError('未找到该歌手订阅')
+        seen_set = set(target.get('seen_rgids') or [])
+        albums = fetch_mb_artist_discography(target['mbid'], artist_name=target.get('name', ''))
+        added_n = 0
+        for alb in albums:
+            if alb['rgid'] and alb['rgid'] in seen_set:
+                continue
+            try:
+                process_album(target['name'], alb['title'], alb['year'], '', subscribe=False)
+                added_n += 1
+                if alb['rgid']:
+                    seen_set.add(alb['rgid'])
+            except Exception as e:
+                logger.warning('检查歌手订阅时入队专辑失败 %s - %s: %s', target.get('name'), alb.get('title'), e)
+                continue
+
+        def _update_mb(cur_rows):
+            for r in cur_rows:
+                if r.get('id') == pid:
+                    r['seen_rgids'] = list(seen_set)
+                    r['last_result'] = f'已核查 MusicBrainz（正规共 {len(albums)} 张，新增入队 {added_n} 张）'
+                    break
+            return cur_rows
+
+        _update_json_file(ARTIST_MB_SUBS_FILE, list, _update_mb)
+        return {'ok': True, 'queued': added_n}
     if pid.startswith('album-'):
         rows = _load_album_subs()
-        for r in rows:
-            if r.get('id') == pid:
-                res = process_album(r.get('artist', ''), r.get('album', ''), r.get('year', ''), r.get('mbid', ''), subscribe=False)
-                r['last_result'] = f"已重新检查入库（{res['playlist_id']}）"
-                _save_album_subs(rows)
-                return {'ok': True, 'queued': 1}
-        raise MusicOpsError('未找到该专辑订阅')
+        target = next((r for r in rows if r.get('id') == pid), None)
+        if not target:
+            raise MusicOpsError('未找到该专辑订阅')
+        res = process_album(
+            target.get('artist', ''),
+            target.get('album', ''),
+            target.get('year', ''),
+            target.get('mbid', ''),
+            subscribe=False,
+        )
+
+        def _update_alb(cur_rows):
+            for r in cur_rows:
+                if r.get('id') == pid:
+                    r['last_result'] = f"已重新检查入库（{res['playlist_id']}）"
+                    break
+            return cur_rows
+
+        _update_json_file(ALBUM_SUBS_FILE, list, _update_alb)
+        return {'ok': True, 'queued': 1}
     return _v1('/v1/subscriptions/check', {'playlist_id': pid}, timeout=120)
+
+
+def _remove_sub_owner(pid: str):
+    if not pid:
+        return
+
+    def _drop(mapping):
+        if isinstance(mapping, dict):
+            mapping.pop(str(pid), None)
+            return mapping
+        return {}
+
+    _update_json_file(SUB_OWNERS_FILE, dict, _drop)
 
 
 def delete_subscription(playlist_id: str):
     pid = str(playlist_id).strip()
-    if pid.startswith('album-'):
-        rows = _load_album_subs()
-        new_rows = [r for r in rows if r.get('id') != pid]
-        _save_album_subs(new_rows)
+    if pid.startswith('mbartist-'):
+        _update_json_file(
+            ARTIST_MB_SUBS_FILE,
+            list,
+            lambda rows: [r for r in rows if r.get('id') != pid],
+        )
+        _remove_sub_owner(pid)
         return {'ok': True}
-    return _v1('/v1/subscriptions/delete', {'playlist_id': pid}, timeout=30)
+    if pid.startswith('album-'):
+        _update_json_file(
+            ALBUM_SUBS_FILE,
+            list,
+            lambda rows: [r for r in rows if r.get('id') != pid],
+        )
+        _remove_sub_owner(pid)
+        return {'ok': True}
+    res = _v1('/v1/subscriptions/delete', {'playlist_id': pid}, timeout=30)
+    _remove_sub_owner(pid)
+    return res
 
 
 def resolve_playlist(url, platform='auto', poll_seconds=240):
     """兼容旧 playlist_import 调用：使用 Go 核心 /v1/playlists/fetch 解析歌单。"""
     expanded = expand_short_url(url)
     plat = detect_platform(expanded) if platform in ('', 'auto', None) else platform
-    body = _v1('/v1/playlists/fetch', {
-        'platform': plat,
-        'playlist_id': expanded,
-        'save': True,
-        'subscribe': False,
-        'enqueue': False,
-    }, timeout=min(180, poll_seconds))
+    body = _v1(
+        '/v1/playlists/fetch',
+        {
+            'platform': plat,
+            'playlist_id': expanded,
+            'save': True,
+            'subscribe': False,
+            'enqueue': False,
+        },
+        timeout=min(180, poll_seconds),
+    )
     tracks = body.get('tracks') or []
     targets = []
     for t in tracks:
@@ -880,70 +1503,93 @@ def resolve_playlist(url, platform='auto', poll_seconds=240):
 def submit_workflow(target_ids, prefer_24bit=False, prefer_full_album=False):
     raise MusicOpsError('请使用 /sub 命令触发 MusicOps 自动入库或订阅')
 
+
 def _safe_check(pid):
     try:
         check_subscription(pid)
-    except Exception:
-        pass
-
-
-ADMIN_TG_ID = int(os.environ.get('ADMIN_TG_ID', '0'))
-SUB_OWNERS_FILE = Path('/opt/navidrome-plex/state/sub-owners.json')
+    except Exception as e:
+        logger.warning('后台检查订阅 %s 失败: %s', pid, e)
 
 
 def _load_sub_owners():
-    if not SUB_OWNERS_FILE.exists():
-        return {}
-    try:
-        return json.loads(SUB_OWNERS_FILE.read_text(encoding='utf-8'))
-    except Exception:
-        return {}
+    return _load_json_file(SUB_OWNERS_FILE, dict)
 
 
 def _save_sub_owners(mapping):
-    SUB_OWNERS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    SUB_OWNERS_FILE.write_text(json.dumps(mapping, ensure_ascii=False, indent=2), encoding='utf-8')
+    _save_json_file(SUB_OWNERS_FILE, mapping)
 
 
 def record_sub_owner(pid: str, tg_id: int):
     if not pid or not tg_id:
         return
-    m = _load_sub_owners()
-    m[str(pid)] = int(tg_id)
-    _save_sub_owners(m)
+
+    def _set_owner(mapping):
+        if not isinstance(mapping, dict):
+            mapping = {}
+        mapping[str(pid)] = int(tg_id)
+        return mapping
+
+    _update_json_file(SUB_OWNERS_FILE, dict, _set_owner)
 
 
-def list_subscriptions_for_user(tg_id: int):
+def list_subscriptions_for_user(tg_id: int, config=None, is_admin=None):
     rows = list_subscriptions()
-    if int(tg_id or 0) == ADMIN_TG_ID:
+    admin_flag = bool(is_admin) if is_admin is not None else is_admin_tg(tg_id, config=config)
+    if admin_flag:
         return rows
+    try:
+        uid = int(tg_id or 0)
+    except Exception:
+        return []
+    if uid <= 0:
+        return []
     owners = _load_sub_owners()
-    return [r for r in rows if int(owners.get(str(r.get('playlist_id', '')), 0)) == int(tg_id)]
+    return [r for r in rows if int(owners.get(str(r.get('playlist_id', '')), 0)) == uid]
 
 
-def can_manage_sub(tg_id: int, pid: str) -> bool:
-    if int(tg_id or 0) == ADMIN_TG_ID:
+def is_owner_or_admin(tg_id: int, pid: str, config=None, is_admin=None) -> bool:
+    admin_flag = bool(is_admin) if is_admin is not None else is_admin_tg(tg_id, config=config)
+    if admin_flag:
         return True
+    try:
+        uid = int(tg_id or 0)
+    except Exception:
+        return False
+    if uid <= 0:
+        return False
     owners = _load_sub_owners()
-    return int(owners.get(str(pid), 0)) == int(tg_id)
+    return int(owners.get(str(pid), 0)) == uid
+
+
+def can_manage_sub(tg_id: int, pid: str, config=None, is_admin=None) -> bool:
+    return is_owner_or_admin(tg_id, pid, config=config, is_admin=is_admin)
 
 
 def _fetch_html_meta(url: str):
-    req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        html_txt = r.read().decode('utf-8', 'replace')
+    try:
+        with _safe_urlopen(
+            url,
+            headers={'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'},
+            timeout=15,
+            allowed_hosts=ALLOWED_MUSIC_HOSTS,
+        ) as r:
+            html_txt = r.read(512 * 1024).decode('utf-8', 'replace')
+    except MusicOpsError:
+        raise
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError) as e:
+        raise MusicOpsError(f'抓取网页元信息失败：{e}')
     og_t = ''
     og_d = ''
     m1 = re.search(r"""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""", html_txt, re.I)
     if m1:
-        og_t = m1.group(1).strip()
+        og_t = html.unescape(m1.group(1).strip())
     m2 = re.search(r"""<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']""", html_txt, re.I)
     if m2:
-        og_d = m2.group(1).strip()
+        og_d = html.unescape(m2.group(1).strip())
     if not og_t:
         mt = re.search(r'<title[^>]*>([^<]+)</title>', html_txt, re.I)
         if mt:
-            og_t = mt.group(1).strip()
+            og_t = html.unescape(mt.group(1).strip())
     return og_t, og_d
 
 
@@ -960,83 +1606,129 @@ def detect_url_kind(url: str) -> str:
 
 def _resolve_album_or_track_url(url: str, kind: str, plat: str):
     """解析各平台专辑/单曲链接，返回 (artist, title, year)。"""
+    if not _is_safe_public_url(url, allowed_hosts=ALLOWED_MUSIC_HOSTS):
+        raise MusicOpsError('不支持或被安全拦截的链接地址，请提供已知音乐平台链接或直接发送「歌手名 - 专辑名」')
     artist, title, year = '', '', ''
-    if plat == 'deezer':
-        m = re.search(r'/(album|track)/(\d+)', url)
-        if m:
-            d = json.loads(urllib.request.urlopen(urllib.request.Request(f'https://api.deezer.com/{m.group(1)}/{m.group(2)}', headers={'User-Agent': UA}), timeout=12).read().decode('utf-8', 'replace'))
+    try:
+        if plat == 'deezer':
+            m = re.search(r'/(album|track)/(\d+)', url)
+            if m:
+                with urllib.request.urlopen(
+                    urllib.request.Request(f'https://api.deezer.com/{m.group(1)}/{m.group(2)}', headers={'User-Agent': UA}),
+                    timeout=12,
+                ) as resp:
+                    d = json.loads(resp.read().decode('utf-8', 'replace'))
+                title = str(d.get('title') or '').strip()
+                artist = str((d.get('artist') or {}).get('name') or '').strip()
+                year = str(d.get('release_date') or '')[:4]
+                if title:
+                    return artist, title, year
+        elif plat == 'applemusic':
+            ids = re.findall(r'(\d{6,15})', url)
+            if ids:
+                with urllib.request.urlopen(
+                    urllib.request.Request(f'https://itunes.apple.com/lookup?id={ids[-1]}', headers={'User-Agent': UA}),
+                    timeout=12,
+                ) as resp:
+                    d = json.loads(resp.read().decode('utf-8', 'replace'))
+                res = (d.get('results') or [{}])[0]
+                artist = str(res.get('artistName') or '').strip()
+                title = str(res.get('trackName') if kind == 'track' else (res.get('collectionName') or res.get('trackName')) or '').strip()
+                year = str(res.get('releaseDate') or '')[:4]
+                if title:
+                    return artist, title, year
+        elif plat == 'netease':
+            m = re.search(r'id=(\d+)', url)
+            if m:
+                nid = m.group(1)
+                if kind == 'album':
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f'https://music.163.com/api/v1/album/{nid}',
+                            headers={'User-Agent': UA, 'Referer': 'https://music.163.com/'},
+                        ),
+                        timeout=12,
+                    ) as resp:
+                        d = json.loads(resp.read().decode('utf-8', 'replace'))
+                    alb = d.get('album') or {}
+                    title = str(alb.get('name') or '').strip()
+                    artist = str((alb.get('artist') or {}).get('name') or '').strip()
+                    pub = int(alb.get('publishTime') or 0)
+                    year = time.strftime('%Y', time.gmtime(pub / 1000)) if pub > 0 else ''
+                else:
+                    with urllib.request.urlopen(
+                        urllib.request.Request(
+                            f'https://music.163.com/api/song/detail/?ids=[{nid}]',
+                            headers={'User-Agent': UA, 'Referer': 'https://music.163.com/'},
+                        ),
+                        timeout=12,
+                    ) as resp:
+                        d = json.loads(resp.read().decode('utf-8', 'replace'))
+                    s = (d.get('songs') or [{}])[0]
+                    title = str(s.get('name') or '').strip()
+                    arts = s.get('artists') or []
+                    artist = str(arts[0].get('name') if arts else '').strip()
+                if title:
+                    return artist, title, year
+        elif plat == 'spotify':
+            with urllib.request.urlopen(
+                urllib.request.Request(
+                    'https://open.spotify.com/oembed?' + urllib.parse.urlencode({'url': url}),
+                    headers={'User-Agent': UA},
+                ),
+                timeout=12,
+            ) as resp:
+                d = json.loads(resp.read().decode('utf-8', 'replace'))
             title = str(d.get('title') or '').strip()
-            artist = str((d.get('artist') or {}).get('name') or '').strip()
-            year = str(d.get('release_date') or '')[:4]
-            if title:
-                return artist, title, year
-    elif plat == 'applemusic':
-        ids = re.findall(r'(\d{6,15})', url)
-        if ids:
-            d = json.loads(urllib.request.urlopen(urllib.request.Request(f'https://itunes.apple.com/lookup?id={ids[-1]}', headers={'User-Agent': UA}), timeout=12).read().decode('utf-8', 'replace'))
-            res = (d.get('results') or [{}])[0]
-            artist = str(res.get('artistName') or '').strip()
-            title = str(res.get('trackName') if kind == 'track' else (res.get('collectionName') or res.get('trackName')) or '').strip()
-            year = str(res.get('releaseDate') or '')[:4]
-            if title:
-                return artist, title, year
-    elif plat == 'netease':
-        m = re.search(r'id=(\d+)', url)
-        if m:
-            nid = m.group(1)
-            if kind == 'album':
-                d = json.loads(urllib.request.urlopen(urllib.request.Request(f'https://music.163.com/api/v1/album/{nid}', headers={'User-Agent': UA, 'Referer': 'https://music.163.com/'}), timeout=12).read().decode('utf-8', 'replace'))
-                alb = d.get('album') or {}
-                title = str(alb.get('name') or '').strip()
-                artist = str((alb.get('artist') or {}).get('name') or '').strip()
-                pub = int(alb.get('publishTime') or 0)
-                year = time.strftime('%Y', time.gmtime(pub / 1000)) if pub > 0 else ''
-            else:
-                d = json.loads(urllib.request.urlopen(urllib.request.Request(f'https://music.163.com/api/song/detail/?ids=[{nid}]', headers={'User-Agent': UA, 'Referer': 'https://music.163.com/'}), timeout=12).read().decode('utf-8', 'replace'))
-                s = (d.get('songs') or [{}])[0]
-                title = str(s.get('name') or '').strip()
-                arts = s.get('artists') or []
-                artist = str(arts[0].get('name') if arts else '').strip()
-            if title:
-                return artist, title, year
-    elif plat == 'spotify':
-        try:
-            d = json.loads(urllib.request.urlopen(urllib.request.Request('https://open.spotify.com/oembed?' + urllib.parse.urlencode({'url': url}), headers={'User-Agent': UA}), timeout=12).read().decode('utf-8', 'replace'))
-            title = str(d.get('title') or '').strip()
-            og_t, og_d = _fetch_html_meta(url)
-            if ' · ' in og_d:
-                artist = og_d.split(' · ')[0].strip()
-            if title:
-                return artist, title, year
-        except Exception:
-            pass
-    elif plat == 'qobuz':
-        # 优先尝试 MusicOps 本地已保存的 Qobuz 鉴权或从公开 oEmbed/网页解析
-        m = re.search(r'/(album|track)/([A-Za-z0-9_-]+)', url)
-        if m:
-            qtype, qid = m.group(1), m.group(2)
             try:
-                # 借用 MusicOps 内置 /v1/sources/lookup 或直接给 MusicOps 按 Qobuz ID/URL 检索
-                og_t, og_d = _fetch_html_meta(url)
-                if og_t and og_t.lower() != 'open qobuz':
-                    title = og_t
+                _, og_d = _fetch_html_meta(url)
+                if ' · ' in og_d:
+                    artist = og_d.split(' · ')[0].strip()
             except Exception:
                 pass
-            if not title:
-                # 直接用 Qobuz album/track ID 作为检索关键词交给 MusicOps（MusicOps Qobuz 最高优先级支持精确匹配）
-                return '', qid, ''
-    # 通用 HTML OG 兜底（覆盖 QQ / 汽水 / 酷狗 / 酷我 / YouTube 等）
-    try:
-        og_t, og_d = _fetch_html_meta(url)
-        if og_t:
-            clean_t = re.sub(r'\s*[-|_·]\s*(QQ音乐|网易云音乐|汽水音乐|酷狗音乐|酷我音乐|Spotify|Apple Music|YouTube.*|Qobuz).*$', '', og_t, flags=re.I).strip()
-            for sep in (' - ', ' — ', ' – ', ' by '):
-                if sep in clean_t:
-                    p1, p2 = clean_t.split(sep, 1)
-                    return p2.strip() if sep == ' by ' else p1.strip(), p1.strip() if sep == ' by ' else p2.strip(), year
-            return artist, clean_t, year
-    except Exception:
-        pass
+            if title:
+                return artist, title, year
+        elif plat == 'qobuz':
+            m = re.search(r'/(album|track)/([A-Za-z0-9_-]+)', url)
+            if m:
+                qid = m.group(2)
+                try:
+                    og_t, _ = _fetch_html_meta(url)
+                    if og_t and og_t.lower() != 'open qobuz':
+                        title = og_t
+                except Exception:
+                    pass
+                if not title:
+                    return '', qid, ''
+    except MusicOpsError:
+        raise
+    except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError) as e:
+        logger.warning('平台 %s 链接直解失败，回退 OG 抓取: %s', plat, e)
+
+    # 通用 HTML OG 兜底（仅允许通过 _is_safe_public_url 白名单与公网 IP 校验的已知音乐平台）
+    if _is_safe_public_url(url, allowed_hosts=ALLOWED_MUSIC_HOSTS):
+        try:
+            og_t, _ = _fetch_html_meta(url)
+            if og_t:
+                clean_t = re.sub(
+                    r'\s*[-|_·]\s*(QQ音乐|网易云音乐|汽水音乐|酷狗音乐|酷我音乐|Spotify|Apple Music|YouTube.*|Qobuz).*$',
+                    '',
+                    og_t,
+                    flags=re.I,
+                ).strip()
+                for sep in (' - ', ' — ', ' – ', ' by '):
+                    if sep in clean_t:
+                        p1, p2 = clean_t.split(sep, 1)
+                        return (
+                            p2.strip() if sep == ' by ' else p1.strip(),
+                            p1.strip() if sep == ' by ' else p2.strip(),
+                            year,
+                        )
+                return artist, clean_t, year
+        except MusicOpsError:
+            pass
+        except Exception as e:
+            logger.warning('通用 OG 抓取失败 %s: %s', url, e)
     raise MusicOpsError(f'未能从该 {plat} 链接解析出专辑或歌曲信息，请直接发送「歌手名 - 专辑名」')
 
 
@@ -1045,7 +1737,7 @@ def process_media_url(raw_url: str, subscribe: bool = True, tg_id: int = 0, comp
     plat = detect_platform(url)
     kind = detect_url_kind(url)
     if kind == 'playlist':
-        res = process_playlist(url, subscribe=subscribe, platform=plat)
+        res = process_playlist(url, subscribe=subscribe, platform=plat, complete_album=complete_album)
         if subscribe and res.get('playlist_id'):
             record_sub_owner(res['playlist_id'], tg_id)
         res['media_kind'] = 'playlist'
@@ -1058,26 +1750,30 @@ def process_media_url(raw_url: str, subscribe: bool = True, tg_id: int = 0, comp
         res['media_kind'] = 'album'
         return res
     # 单曲链接：单次入库（不订阅）
-    job_id = 'tg-trk-' + hashlib.sha1(f'{artist}:{title}:{time.time()}'.encode()).hexdigest()[:10]
+    job_id = 'tg-trk-' + hashlib.sha1(f'{artist}:{title}:{time.time()}'.encode('utf-8')).hexdigest()[:10]
     query = f'{artist} {title}'.strip()
-    _v1('/v1/search', {
-        'job_id': job_id,
-        'batch_id': job_id,
-        'scene': 'upgrade',
-        'query': query,
-        'expected_artist': artist,
-        'expected_title': title,
-        'identity': {
-            'evidence_id': 'tg-trk-' + job_id,
-            'kind': 'catalog',
-            'source': 'musicbrainz',
-            'subject_id': '',
-            'tracklist_verified': False,
-            'identity_confirmed': False,
-            'payload': url,
+    _v1(
+        '/v1/search',
+        {
+            'job_id': job_id,
+            'batch_id': job_id,
+            'scene': 'playlist',
+            'query': query,
+            'expected_artist': artist,
+            'expected_title': title,
+            'identity': {
+                'evidence_id': 'tg-trk-' + job_id,
+                'kind': 'catalog',
+                'source': 'musicops-tgbot',
+                'subject_id': '',
+                'tracklist_verified': False,
+                'identity_confirmed': False,
+                'payload': url,
+            },
+            'synthetic': False,
         },
-        'synthetic': False,
-    }, timeout=60)
+        timeout=60,
+    )
     return {
         'playlist_id': job_id,
         'name': f'{artist} - {title}' if artist else title,
@@ -1087,17 +1783,18 @@ def process_media_url(raw_url: str, subscribe: bool = True, tg_id: int = 0, comp
     }
 
 
-def check_all_subscriptions_for_user(tg_id: int) -> dict:
+def check_all_subscriptions_for_user(tg_id: int, config=None, is_admin=None) -> dict:
     """后台异步一键刷新当前用户有权限的全部订阅（管理员刷新全部）。"""
-    import threading
-    items = list_subscriptions_for_user(tg_id)
+    items = list_subscriptions_for_user(tg_id, config=config, is_admin=is_admin)
     pids = [str(it.get('playlist_id') or '') for it in items if it.get('playlist_id')]
+
     def _worker():
         for pid in pids:
             try:
                 check_subscription(pid)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning('批量检查订阅 %s 失败: %s', pid, e)
+
     if pids:
         threading.Thread(target=_worker, daemon=True).start()
     return {'ok': True, 'count': len(pids)}
@@ -1108,7 +1805,6 @@ def search_tracks(query: str, limit: int = 6):
     q = (query or '').strip()
     if not q:
         return []
-    import unicodedata
     seen = set()
     out = []
 
@@ -1161,7 +1857,10 @@ def search_tracks(query: str, limit: int = 6):
             data = _mb_get('recording', {'query': q, 'limit': '6'})
             for rec in (data.get('recordings') or []):
                 credits = rec.get('artist-credit') or []
-                aname = ''.join((c.get('name') or (c.get('artist') or {}).get('name') or '') + (c.get('joinphrase') or '') for c in credits if isinstance(c, dict)).strip()
+                aname = ''.join(
+                    (c.get('name') or (c.get('artist') or {}).get('name') or '') + (c.get('joinphrase') or '')
+                    for c in credits if isinstance(c, dict)
+                ).strip()
                 rels = rec.get('releases') or []
                 alb = str(rels[0].get('title') or '') if rels else ''
                 yr = str(rels[0].get('date') or '')[:4] if rels else ''
@@ -1171,28 +1870,48 @@ def search_tracks(query: str, limit: int = 6):
 
     return out[:limit]
 
+
 def process_track(artist: str, title: str, album: str = '', year: str = '', full_album: bool = False, tg_id: int = 0) -> dict:
     """单曲或所属全专辑入库。"""
+    artist = (artist or '').strip()
+    title = (title or '').strip()
+    album = (album or '').strip()
+    year = (year or '').strip()
+    if not title:
+        raise MusicOpsError('请提供曲目名称')
     if full_album and album:
         return process_album(artist, album, year=year, subscribe=False)
     label = f'{artist} - {title}' if artist else title
     if album:
         label = f'{label} ({album})'
     q = f'{artist} {title} {album}'.strip()
+    job_id = 'tg-trk-' + hashlib.sha1(f'{artist}:{title}:{album}:{time.time()}'.encode('utf-8')).hexdigest()[:10]
     body = {
+        'job_id': job_id,
+        'batch_id': job_id,
+        'scene': 'playlist',
         'query': q,
-        'scene': 'upgrade',
         'expected_artist': artist,
         'expected_title': title,
+        'synthetic': False,
         'identity': {
-            'artist': artist,
-            'album': album or title,
-            'title': title,
-            'year': year,
+            'evidence_id': 'tg-trk-' + job_id,
+            'kind': 'catalog',
+            'source': 'musicops-tgbot',
+            'subject_id': '',
+            'tracklist_verified': False,
+            'identity_confirmed': False,
+            'payload': json.dumps({'artist': artist, 'album': album or title, 'title': title, 'year': year}, ensure_ascii=False),
         },
     }
     res = _v1('/v1/search', body, method='POST', timeout=30)
-    return {'ok': True, 'name': label, 'queued': 1, 'job_id': (res or {}).get('job_id', ''), 'full_album': False}
+    return {
+        'ok': True,
+        'name': label,
+        'queued': 1,
+        'job_id': (res or {}).get('job_id') or job_id,
+        'full_album': False,
+    }
 
 
 def qobuz_direct_search(query: str, limit: int = 6) -> list:
@@ -1205,68 +1924,119 @@ def qobuz_direct_search(query: str, limit: int = 6) -> list:
     return list((body or {}).get('items') or [])
 
 
-def _send_tg_audio_file(chat_id: int, file_path: str, title: str, performer: str, caption: str = ''):
-    """直接通过 Telegram sendAudio 接口向用户发送音频文件本体（multipart/form-data）。"""
-    import subprocess
-    token = ''
+def _read_tg_bot_token() -> str:
+    env_tok = os.environ.get('MUSIC_TELEGRAM_TOKEN', '').strip()
+    if env_tok:
+        return env_tok
     env_p = '/opt/navidrome-plex/telegram.env'
     if os.path.isfile(env_p):
-        for line in open(env_p, encoding='utf-8'):
-            line = line.strip()
-            if line.startswith('MUSIC_TELEGRAM_TOKEN='):
-                token = line.split('=', 1)[1].strip().strip('"').strip("'")
-                break
+        with open(env_p, encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith('MUSIC_TELEGRAM_TOKEN='):
+                    return line.split('=', 1)[1].strip().strip('"').strip("'")
+    return ''
+
+
+def _build_multipart_form_data(fields: dict, files: dict):
+    """使用标准库构造安全 multipart/form-data 请求体，返回 (body_bytes, content_type)。"""
+    boundary = '----MusicOpsBoundary' + uuid.uuid4().hex
+    parts = []
+    for k, v in (fields or {}).items():
+        safe_key = str(k).replace('\r', '').replace('\n', '').replace('"', '')
+        parts.append(f'--{boundary}\r\n'.encode('ascii'))
+        parts.append(f'Content-Disposition: form-data; name="{safe_key}"\r\n\r\n'.encode('utf-8'))
+        parts.append(str(v if v is not None else '').encode('utf-8'))
+        parts.append(b'\r\n')
+    for field_name, file_spec in (files or {}).items():
+        filename, content_bytes, content_type = file_spec
+        safe_field = str(field_name).replace('\r', '').replace('\n', '').replace('"', '')
+        safe_fname = os.path.basename(str(filename or 'audio.flac')).replace('\r', '').replace('\n', '').replace('"', '_')
+        safe_ctype = str(content_type or 'application/octet-stream').replace('\r', '').replace('\n', '')
+        parts.append(f'--{boundary}\r\n'.encode('ascii'))
+        parts.append(
+            f'Content-Disposition: form-data; name="{safe_field}"; filename="{safe_fname}"\r\n'.encode('utf-8')
+        )
+        parts.append(f'Content-Type: {safe_ctype}\r\n\r\n'.encode('ascii'))
+        parts.append(content_bytes)
+        parts.append(b'\r\n')
+    parts.append(f'--{boundary}--\r\n'.encode('ascii'))
+    return b''.join(parts), f'multipart/form-data; boundary={boundary}'
+
+
+def _send_tg_audio_file(chat_id: int, file_path: str, title: str, performer: str, caption: str = ''):
+    """直接通过 Python 标准库 multipart/form-data 调用 Telegram sendAudio，杜绝 curl 注入与 Token 命令行泄露。"""
+    token = _read_tg_bot_token()
     if not token:
         raise RuntimeError('missing MUSIC_TELEGRAM_TOKEN')
-    cmd = [
-        'curl', '-sS', '--max-time', '120',
-        '-F', f'chat_id={int(chat_id)}',
-        '-F', f'title={title or "Track"}',
-        '-F', f'performer={performer or "Unknown"}',
-        '-F', f'caption={caption}',
-        '-F', f'audio=@{file_path}',
+    with open(file_path, 'rb') as fp:
+        audio_bytes = fp.read()
+    ext = os.path.splitext(file_path)[1].lower()
+    ctype = 'audio/mpeg' if ext == '.mp3' else ('audio/flac' if ext == '.flac' else 'application/octet-stream')
+    fields = {
+        'chat_id': str(int(chat_id)),
+        'title': title or 'Track',
+        'performer': performer or 'Unknown',
+        'caption': caption or '',
+    }
+    body, content_type = _build_multipart_form_data(
+        fields=fields,
+        files={'audio': (os.path.basename(file_path), audio_bytes, ctype)},
+    )
+    req = urllib.request.Request(
         f'https://api.telegram.org/bot{token}/sendAudio',
-    ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=130)
-    res = json.loads(r.stdout or '{}')
+        data=body,
+        headers={
+            'Content-Type': content_type,
+            'Content-Length': str(len(body)),
+        },
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            raw = resp.read().decode('utf-8', 'replace')
+            res = json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode('utf-8', 'replace')
+        try:
+            err_body = json.loads(raw)
+            desc = err_body.get('description') or f'HTTP {e.code}'
+        except Exception:
+            desc = f'HTTP {e.code}'
+        raise RuntimeError(desc)
     if not res.get('ok'):
         raise RuntimeError(res.get('description') or 'Telegram sendAudio failed')
     return True
 
 
 def _send_tg_text(chat_id: int, text: str):
-    token = ''
-    env_p = '/opt/navidrome-plex/telegram.env'
-    if os.path.isfile(env_p):
-        for line in open(env_p, encoding='utf-8'):
-            line = line.strip()
-            if line.startswith('MUSIC_TELEGRAM_TOKEN='):
-                token = line.split('=', 1)[1].strip().strip('"').strip("'")
-                break
+    token = _read_tg_bot_token()
     if not token:
         return
     payload = json.dumps({'chat_id': int(chat_id), 'text': text, 'parse_mode': 'HTML'}).encode('utf-8')
-    req = urllib.request.Request(f'https://api.telegram.org/bot{token}/sendMessage', data=payload, headers={'Content-Type': 'application/json'})
+    req = urllib.request.Request(
+        f'https://api.telegram.org/bot{token}/sendMessage',
+        data=payload,
+        headers={'Content-Type': 'application/json'},
+    )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             resp.read()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning('发送 Telegram 文本消息失败 chat=%s: %s', chat_id, e)
 
 
 def qobuz_direct_send_async(chat_id: int, track_id: str, title: str = '', artist: str = ''):
     """后台通过 MusicOps /v1/qobuz/direct-download 拉取无损文件并直接发送到 TG（不走入库流程）。"""
-    import threading, tempfile
 
     def _worker():
-        tmp_path = None
         try:
             # 优先 Hi-Res (27)，若超过 TG 50MB 限制自动回退 16bit FLAC (6)
             chosen_fmt = 27
             raw = b''
             hdrs = {}
             for fmt_id in (27, 6):
-                url = MUSICOPS_URL.rstrip('/') + '/v1/qobuz/direct-download?' + urllib.parse.urlencode({'track_id': track_id, 'format_id': str(fmt_id)})
+                url = BASE.rstrip('/') + '/v1/qobuz/direct-download?' + urllib.parse.urlencode({'track_id': track_id, 'format_id': str(fmt_id)})
                 req = urllib.request.Request(url, headers={'Authorization': _auth()})
                 with urllib.request.urlopen(req, timeout=120) as resp:
                     raw = resp.read()
@@ -1278,29 +2048,26 @@ def qobuz_direct_send_async(chat_id: int, track_id: str, title: str = '', artist
                 _send_tg_text(chat_id, '❌ Qobuz 下载返回空文件，请稍后重试。')
                 return
             if len(raw) > 49 * 1024 * 1024:
-                _send_tg_text(chat_id, f'⚠️ <b>{artist} - {title}</b> 无损文件体积 {len(raw)/1024/1024:.1f} MB 超过 Telegram Bot 50MB 单文件上限，请改用 curl 接口直下。')
+                esc_artist = html.escape(str(artist or ''))
+                esc_title = html.escape(str(title or ''))
+                _send_tg_text(
+                    chat_id,
+                    f'⚠️ <b>{esc_artist} - {esc_title}</b> 无损文件体积 {len(raw)/1024/1024:.1f} MB 超过 Telegram Bot 50MB 单文件上限，请改用直链接口下载。',
+                )
                 return
             safe_name = re.sub(r'[\\/:*?"<>|]+', '_', f'{artist} - {title}'.strip(' -') or f'qobuz-{track_id}')[:100]
             ext = '.mp3' if 'mpeg' in str(hdrs.get('Content-Type', '')).lower() else '.flac'
-            fd, tmp_path = tempfile.mkstemp(prefix='qdl_', suffix=ext)
-            os.close(fd)
-            named_path = os.path.join(os.path.dirname(tmp_path), safe_name + ext)
-            with open(named_path, 'wb') as f:
-                f.write(raw)
-            os.remove(tmp_path)
-            tmp_path = named_path
-            bd = hdrs.get('X-MusicOps-Bit-Depth') or ('24' if chosen_fmt == 27 else '16')
-            sr = hdrs.get('X-MusicOps-Sample-Rate') or '44.1'
-            cap = f'⬇️ Qobuz 直下（未入库） · {bd}bit/{sr}kHz · {len(raw)/1024/1024:.1f} MB'
-            _send_tg_audio_file(chat_id, tmp_path, title or safe_name, artist or 'Qobuz', caption=cap)
+            with tempfile.TemporaryDirectory(prefix='qdl_') as tmp_dir:
+                named_path = os.path.join(tmp_dir, safe_name + ext)
+                with open(named_path, 'wb') as f:
+                    f.write(raw)
+                bd = hdrs.get('X-MusicOps-Bit-Depth') or ('24' if chosen_fmt == 27 else '16')
+                sr = hdrs.get('X-MusicOps-Sample-Rate') or '44.1'
+                cap = f'⬇️ Qobuz 直下（未入库） · {bd}bit/{sr}kHz · {len(raw)/1024/1024:.1f} MB'
+                _send_tg_audio_file(chat_id, named_path, title or safe_name, artist or 'Qobuz', caption=cap)
         except Exception as e:
-            _send_tg_text(chat_id, f'❌ Qobuz 直下失败：{e}')
-        finally:
-            if tmp_path and os.path.isfile(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except Exception:
-                    pass
+            logger.warning('Qobuz 直下失败 track_id=%s: %s', track_id, e)
+            _send_tg_text(chat_id, f'❌ Qobuz 直下失败：{html.escape(str(e))}')
 
     threading.Thread(target=_worker, daemon=True).start()
     return {'ok': True, 'queued': True}

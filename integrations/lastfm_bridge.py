@@ -1,21 +1,30 @@
-﻿"""User-authorized Last.fm integration. One scrobble source: Navi's merged ledger."""
+"""User-authorized Last.fm integration. One scrobble source: Navi's merged ledger."""
 import contextlib
 import hashlib
 import json
+import logging
 import sqlite3
+import threading
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from bindings import encrypt_token, decrypt_token, load
-from daily import accounts, Client, save_state
+from daily import account_for, accounts, Client, save_state
+
+
+LOG = logging.getLogger('lastfm-bridge')
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS = set()
 
 
 class APIError(Exception):
-    def __init__(self, code):
+    def __init__(self, code, message=''):
         self.code = int(code)
-        super().__init__('Last.fm error ' + str(code))
+        self.message = str(message or '')
+        super().__init__('Last.fm error ' + str(code) + (': ' + self.message if self.message else ''))
 
 
 def norm(s):
@@ -31,14 +40,17 @@ def items(value):
 
 
 def plex_users(bindings, allowed):
-    choices={}
-    for uid,b in bindings.items():
-        if uid not in allowed:continue
-        identifiers={str(b['plex_id'])}
-        local=b.get('local_account_id',1 if b.get('provenance')=='owner' else None)
-        if local is not None:identifiers.add(str(local))
-        for ident in identifiers:choices.setdefault(ident,set()).add(uid)
-    return {ident:next(iter(uids)) for ident,uids in choices.items() if len(uids)==1}
+    choices = {}
+    for uid, b in bindings.items():
+        if uid not in allowed:
+            continue
+        identifiers = {str(b['plex_id'])}
+        local = b.get('local_account_id', 1 if b.get('provenance') == 'owner' else None)
+        if local is not None:
+            identifiers.add(str(local))
+        for ident in identifiers:
+            choices.setdefault(ident, set()).add(uid)
+    return {ident: next(iter(uids)) for ident, uids in choices.items() if len(uids) == 1}
 
 
 def native_active(song):
@@ -46,46 +58,82 @@ def native_active(song):
         return song['state'] == 'playing'
     # Subsonic clients may report now-playing only at track start. minutesAgo
     # must be interpreted against track length, not a fixed one-minute cutoff.
-    return max(0,int(song.get('minutesAgo',0)))*60 <= max(30,float(song.get('duration') or 0))+60
+    return max(0, int(song.get('minutesAgo', 0))) * 60 <= max(30, float(song.get('duration') or 0)) + 60
 
 
 class Bridge:
+    MAX_DELIVERY_ATTEMPTS = 15
+    OUTBOX_RETENTION_SECONDS = 30 * 86400
+
     def __init__(self, config):
         self.config = config
-        self.path = Path(config['state_dir'])/'lastfm.sqlite'
-        with self.db() as db:
-            db.executescript('''PRAGMA journal_mode=WAL;
+        self.path = Path(config['state_dir']) / 'lastfm.sqlite'
+        resolved = str(self.path.resolve())
+        if resolved not in _INITIALIZED_DBS or not self.path.exists():
+            with _INIT_LOCK:
+                if resolved not in _INITIALIZED_DBS or not self.path.exists():
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    with self.db() as db:
+                        db.executescript('''PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS users(uid TEXT PRIMARY KEY,name TEXT NOT NULL COLLATE NOCASE UNIQUE,session TEXT NOT NULL,since REAL NOT NULL,cursor INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS pending(uid TEXT PRIMARY KEY,token TEXT NOT NULL,expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,uid TEXT NOT NULL,track TEXT NOT NULL,stamp INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,next REAL NOT NULL DEFAULT 0,error TEXT);
 CREATE INDEX IF NOT EXISTS delivery_due ON outbox(state,next);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 ''')
-        self.path.chmod(0o600)
+                    try:
+                        self.path.chmod(0o600)
+                    except OSError:
+                        pass
+                    _INITIALIZED_DBS.add(resolved)
 
     @contextlib.contextmanager
     def db(self):
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
+        db.execute('PRAGMA busy_timeout=10000')
         db.execute('PRAGMA synchronous=NORMAL')
         try:
-            with db: yield db
-        finally: db.close()
+            with db:
+                yield db
+        finally:
+            db.close()
 
     def api(self, method, session=None, **params):
-        delay=0.4-(time.monotonic()-getattr(self,'_last_request',0))
-        if delay>0:time.sleep(delay)
-        self._last_request=time.monotonic()
+        delay = 0.4 - (time.monotonic() - getattr(self, '_last_request', 0))
+        if delay > 0:
+            time.sleep(delay)
+        self._last_request = time.monotonic()
         values = {'method': method, 'api_key': self.config['lastfm_api_key'], **params}
-        if session: values['sk'] = session
+        if session:
+            values['sk'] = session
         if session or method.startswith('auth.'):
             values['api_sig'] = signature(values, self.config['lastfm_shared_secret'])
         values['format'] = 'json'
         # Authentication and personal data stay out of URL/access logs.
-        req = urllib.request.Request('https://ws.audioscrobbler.com/2.0/',
-              data=urllib.parse.urlencode(values).encode(), headers={'User-Agent':'MusicOps-LastFM/1.0'})
-        with urllib.request.urlopen(req, timeout=20) as response: data = json.load(response)
-        if data.get('error'): raise APIError(data['error'])
+        req = urllib.request.Request(
+            'https://ws.audioscrobbler.com/2.0/',
+            data=urllib.parse.urlencode(values).encode(),
+            headers={'User-Agent': 'MusicOps-LastFM/1.0'},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as response:
+                data = json.load(response)
+        except urllib.error.HTTPError as exc:
+            body = None
+            try:
+                raw = exc.read(1024 * 1024)
+                if raw:
+                    parsed = json.loads(raw.decode('utf-8', 'replace'))
+                    if isinstance(parsed, dict) and parsed.get('error') is not None:
+                        body = parsed
+            except Exception:
+                body = None
+            if body is not None:
+                raise APIError(int(body['error']), body.get('message', '')) from None
+            raise
+        if data.get('error'):
+            raise APIError(int(data['error']), data.get('message', ''))
         return data
 
     def user(self, uid):
@@ -96,302 +144,472 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
     def status(self, uid):
         user = self.user(uid)
         with self.db() as db:
-            states = {r[0]:r[1] for r in db.execute('SELECT state,COUNT(*) FROM outbox WHERE uid=? GROUP BY state',(uid,))}
+            states = {r[0]: r[1] for r in db.execute('SELECT state,COUNT(*) FROM outbox WHERE uid=? GROUP BY state', (uid,))}
         return {'bound': bool(user), 'username': user['name'] if user else '', 'deliveries': states}
 
     def start(self, uid):
         token = self.api('auth.getToken')['token']
         with self.db() as db:
-            db.execute('INSERT OR REPLACE INTO pending VALUES(?,?,?)',
-                (uid, encrypt_token(self.config, 'lastfm-pending:'+uid, token), time.time()+3600))
-        return 'https://www.last.fm/api/auth/?' + urllib.parse.urlencode({'api_key':self.config['lastfm_api_key'], 'token':token})
+            db.execute(
+                'INSERT OR REPLACE INTO pending VALUES(?,?,?)',
+                (uid, encrypt_token(self.config, 'lastfm-pending:' + uid, token), time.time() + 3600),
+            )
+        return 'https://www.last.fm/api/auth/?' + urllib.parse.urlencode({'api_key': self.config['lastfm_api_key'], 'token': token})
 
     def complete(self, uid):
-        with self.db() as db: row = db.execute('SELECT * FROM pending WHERE uid=?',(uid,)).fetchone()
-        if not row or row['expires'] < time.time(): raise APIError(15)
-        token = decrypt_token(self.config, 'lastfm-pending:'+uid, row['token'])
+        with self.db() as db:
+            row = db.execute('SELECT * FROM pending WHERE uid=?', (uid,)).fetchone()
+        if not row or row['expires'] < time.time():
+            raise APIError(15)
+        token = decrypt_token(self.config, 'lastfm-pending:' + uid, row['token'])
         session = self.api('auth.getSession', token=token)['session']
         # A session belongs to this consented user; never bind by matching a name.
-        with contextlib.closing(sqlite3.connect('file:'+self.config['nav_db']+'?mode=ro',uri=True)) as nav:
+        with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True)) as nav:
             cursor = nav.execute('SELECT COALESCE(MAX(id),0) FROM scrobbles').fetchone()[0]
         with self.db() as db:
-            old = db.execute('SELECT uid FROM users WHERE name=? COLLATE NOCASE',(session['name'],)).fetchone()
-            if old and old['uid'] != uid: raise APIError(1001)
-            db.execute('INSERT OR REPLACE INTO users VALUES(?,?,?,?,?)',
-                (uid,session['name'],encrypt_token(self.config,'lastfm:'+uid,session['key']),time.time(),cursor))
-            db.execute('DELETE FROM pending WHERE uid=?',(uid,))
-            db.execute('DELETE FROM outbox WHERE uid=?',(uid,))
-            db.execute('DELETE FROM kv WHERE key LIKE ?',('favorites:'+uid+':%',))
+            old = db.execute('SELECT uid FROM users WHERE name=? COLLATE NOCASE', (session['name'],)).fetchone()
+            if old and old['uid'] != uid:
+                raise APIError(1001)
+            db.execute(
+                'INSERT OR REPLACE INTO users VALUES(?,?,?,?,?)',
+                (uid, session['name'], encrypt_token(self.config, 'lastfm:' + uid, session['key']), time.time(), cursor),
+            )
+            db.execute('DELETE FROM pending WHERE uid=?', (uid,))
+            db.execute('DELETE FROM outbox WHERE uid=?', (uid,))
+            db.execute('DELETE FROM kv WHERE key LIKE ?', ('favorites:' + uid + ':%',))
         return self.status(uid)
 
     def unlink(self, uid):
         with self.db() as db:
-            db.execute('DELETE FROM users WHERE uid=?',(uid,))
-            db.execute('DELETE FROM pending WHERE uid=?',(uid,))
-            db.execute('DELETE FROM outbox WHERE uid=?',(uid,))
-            db.execute('DELETE FROM kv WHERE key LIKE ?',('favorites:'+uid+':%',))
+            db.execute('DELETE FROM users WHERE uid=?', (uid,))
+            db.execute('DELETE FROM pending WHERE uid=?', (uid,))
+            db.execute('DELETE FROM outbox WHERE uid=?', (uid,))
+            db.execute('DELETE FROM kv WHERE key LIKE ?', ('favorites:' + uid + ':%',))
 
     def backfill(self, uid):
-        if not self.user(uid):raise APIError(9)
-        since=time.time()-14*86400+60
-        with contextlib.closing(sqlite3.connect('file:'+self.config['nav_db']+'?mode=ro',uri=True)) as nav:
-            first=nav.execute('SELECT MIN(id) FROM scrobbles WHERE user_id=? AND submission_time>=?',(uid,since)).fetchone()[0]
+        if not self.user(uid):
+            raise APIError(9)
+        since = time.time() - 14 * 86400 + 60
+        with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True)) as nav:
+            first = nav.execute('SELECT MIN(id) FROM scrobbles WHERE user_id=? AND submission_time>=?', (uid, since)).fetchone()[0]
+        if first is None:
+            return '近 14 天没有可补传的新播放记录。'
         with self.db() as db:
-            key='backfill:'+uid
+            key = 'backfill:' + uid
             db.execute('BEGIN IMMEDIATE')
-            previous=db.execute('SELECT value FROM kv WHERE key=?',(key,)).fetchone()
-            if previous and time.time()-float(previous[0])<900:
+            previous = db.execute('SELECT value FROM kv WHERE key=?', (key,)).fetchone()
+            if previous and time.time() - float(previous[0]) < 900:
                 return '补传请求已经受理，后台正在分批核对，无需重复提交。'
-            db.execute('UPDATE users SET since=?,cursor=? WHERE uid=?',(since,max(0,(first or 1)-1),uid))
-            db.execute('INSERT OR REPLACE INTO kv VALUES(?,?)',(key,str(time.time())))
+            db.execute('UPDATE users SET since=?,cursor=? WHERE uid=?', (since, max(0, first - 1), uid))
+            db.execute('INSERT OR REPLACE INTO kv VALUES(?,?)', (key, str(time.time())))
         return '已登记近14天真实听歌记录补传，后台分批处理并核对已有记录。没有准确时间戳的历史播放次数不会补造。'
 
     def session(self, user):
-        return decrypt_token(self.config,'lastfm:'+user['uid'],user['session'])
+        return decrypt_token(self.config, 'lastfm:' + user['uid'], user['session'])
 
     def collect(self):
         # Roon records some short/partial listens that do not qualify for Last.fm.
         # Keep those real plays in Navi/Plex, without inflating Last.fm history.
-        partial_roon=set()
-        roon_path=Path(self.config['state_dir'])/'roon-sync.sqlite'
+        partial_roon = set()
+        roon_path = Path(self.config['state_dir']) / 'roon-sync.sqlite'
         if roon_path.exists():
-            with contextlib.closing(sqlite3.connect('file:'+self.config['nav_db']+'?mode=ro',uri=True,timeout=5)) as native:
-                owner=native.execute("SELECT id FROM user WHERE user_name='wsdbb72'").fetchone()
-            with contextlib.closing(sqlite3.connect('file:'+str(roon_path)+'?mode=ro',uri=True,timeout=5)) as source:
-                for track,payload in source.execute("SELECT track,payload FROM events WHERE track IS NOT NULL AND state IN ('writing','sent','uncertain')"):
-                    event=json.loads(payload)
-                    if owner and (event['duration']<=30 or event['listened']<min(240,event['duration']/2)):partial_roon.add((owner[0],track,int(event['at'])))
-        with self.db() as db: users = [dict(r) for r in db.execute('SELECT * FROM users')]
+            with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as native:
+                owner = native.execute("SELECT id FROM user WHERE user_name='wsdbb72'").fetchone()
+            with contextlib.closing(sqlite3.connect('file:' + str(roon_path) + '?mode=ro', uri=True, timeout=5)) as source:
+                for track, payload in source.execute("SELECT track,payload FROM events WHERE track IS NOT NULL AND state IN ('writing','sent','uncertain')"):
+                    event = json.loads(payload)
+                    if owner and (event['duration'] <= 30 or event['listened'] < min(240, event['duration'] / 2)):
+                        partial_roon.add((owner[0], track, int(event['at'])))
+        with self.db() as db:
+            users = [dict(r) for r in db.execute('SELECT * FROM users')]
         for user in users:
-            with contextlib.closing(sqlite3.connect('file:'+self.config['nav_db']+'?mode=ro',uri=True,timeout=5)) as nav:
-                rows = nav.execute('SELECT s.id,s.media_file_id,s.submission_time,m.title,m.artist,m.album,m.duration FROM scrobbles s JOIN media_file m ON m.id=s.media_file_id WHERE s.user_id=? AND s.id>? ORDER BY s.id LIMIT 500',
-                    (user['uid'],user['cursor'])).fetchall()
+            with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as nav:
+                rows = nav.execute(
+                    'SELECT s.id,s.media_file_id,s.submission_time,m.title,m.artist,m.album,m.duration FROM scrobbles s JOIN media_file m ON m.id=s.media_file_id WHERE s.user_id=? AND s.id>? ORDER BY s.id LIMIT 500',
+                    (user['uid'], user['cursor']),
+                ).fetchall()
             with self.db() as db:
                 for ident, track, stamp, title, artist, album, duration in rows:
-                    if (user['uid'],track,int(stamp)) in partial_roon:continue
-                    if stamp < user['since'] or stamp > time.time()+60 or duration <= 30 or not title or not artist: continue
-                    key = hashlib.sha256(json.dumps([user['uid'],norm(title),norm(artist),stamp]).encode()).hexdigest()
-                    db.execute('INSERT OR IGNORE INTO outbox(id,uid,track,stamp) VALUES(?,?,?,?)',
-                               (key,user['uid'],json.dumps({'artist':artist,'track':title,'album':album,'duration':int(duration)}),stamp))
-                if rows: db.execute('UPDATE users SET cursor=? WHERE uid=? AND cursor=?',(rows[-1][0],user['uid'],user['cursor']))
+                    if (user['uid'], track, int(stamp)) in partial_roon:
+                        continue
+                    if stamp < user['since'] or stamp > time.time() + 60 or duration <= 30 or not title or not artist:
+                        continue
+                    key = hashlib.sha256(json.dumps([user['uid'], norm(title), norm(artist), stamp]).encode()).hexdigest()
+                    db.execute(
+                        'INSERT OR IGNORE INTO outbox(id,uid,track,stamp) VALUES(?,?,?,?)',
+                        (key, user['uid'], json.dumps({'artist': artist, 'track': title, 'album': album, 'duration': int(duration)}), stamp),
+                    )
+                if rows:
+                    db.execute('UPDATE users SET cursor=? WHERE uid=? AND cursor=?', (rows[-1][0], user['uid'], user['cursor']))
 
     def native_linked(self, uid):
-        with contextlib.closing(sqlite3.connect('file:'+self.config['nav_db']+'?mode=ro',uri=True,timeout=5)) as nav:
-            if not nav.execute("SELECT 1 FROM sqlite_master WHERE name='user_props'").fetchone():return False
-            return bool(nav.execute("SELECT 1 FROM user_props WHERE user_id=? AND key='LastFMSessionKey' AND value!=''",(uid,)).fetchone())
+        with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as nav:
+            if not nav.execute("SELECT 1 FROM sqlite_master WHERE name='user_props'").fetchone():
+                return False
+            return bool(nav.execute("SELECT 1 FROM user_props WHERE user_id=? AND key='LastFMSessionKey' AND value!=''", (uid,)).fetchone())
 
     def deliver(self):
-        with self.db() as db: rows = [dict(r) for r in db.execute("SELECT * FROM outbox WHERE state IN ('pending','uncertain') AND next<=? ORDER BY stamp LIMIT 20",(time.time(),))]
+        with self.db() as db:
+            rows = [dict(r) for r in db.execute(
+                "SELECT * FROM outbox WHERE state IN ('pending','uncertain') AND next<=? ORDER BY stamp LIMIT 20",
+                (time.time(),),
+            )]
         for row in rows:
             user = self.user(row['uid'])
-            if not user: continue
+            if not user:
+                with self.db() as db:
+                    db.execute('DELETE FROM outbox WHERE id=?', (row['id'],))
+                continue
             if self.native_linked(row['uid']):
-                with self.db() as db:db.execute("UPDATE outbox SET next=?,error='native_scrobbler_active' WHERE id=?",(time.time()+900,row['id']))
+                with self.db() as db:
+                    db.execute("UPDATE outbox SET next=?,error='native_scrobbler_active' WHERE id=?", (time.time() + 900, row['id']))
                 continue
             with self.db() as db:
-                claimed=db.execute("UPDATE outbox SET state='uncertain',next=? WHERE id=? AND state IN ('pending','uncertain') AND next<=?",(time.time()+300,row['id'],time.time())).rowcount
-            if not claimed:continue
+                claimed = db.execute(
+                    "UPDATE outbox SET state='uncertain',next=? WHERE id=? AND state IN ('pending','uncertain') AND next<=?",
+                    (time.time() + 300, row['id'], time.time()),
+                ).rowcount
+            if not claimed:
+                continue
             song = json.loads(row['track'])
             try:
                 # Also prevents a client/native scrobbler from double submitting.
-                recent = self.api('user.getRecentTracks',user=user['name'],limit=50,
-                                  **{'from':row['stamp']-2,'to':row['stamp']+2})
-                exists = any(int(t.get('date',{}).get('uts',0)) == row['stamp'] and
-                             norm(t.get('name'))==norm(song['track']) and
-                             norm(t.get('artist',{}).get('#text'))==norm(song['artist'])
-                             for t in items(recent.get('recenttracks',{}).get('track')))
-                if exists: state = 'already_present'
+                recent = self.api(
+                    'user.getRecentTracks',
+                    user=user['name'],
+                    limit=50,
+                    **{'from': row['stamp'] - 2, 'to': row['stamp'] + 2},
+                )
+                exists = any(
+                    int(t.get('date', {}).get('uts', 0)) == row['stamp']
+                    and norm(t.get('name')) == norm(song['track'])
+                    and norm(t.get('artist', {}).get('#text')) == norm(song['artist'])
+                    for t in items(recent.get('recenttracks', {}).get('track'))
+                )
+                if exists:
+                    state = 'already_present'
                 else:
-                    with self.db() as db: db.execute("UPDATE outbox SET state='uncertain',next=? WHERE id=?",(time.time()+300,row['id']))
-                    result = self.api('track.scrobble',session=self.session(user),timestamp=row['stamp'],**song)
-                    attr = result.get('scrobbles',{}).get('@attr',{})
-                    state = 'sent' if int(attr.get('accepted',0)) == 1 else 'ignored'
-                with self.db() as db: db.execute('UPDATE outbox SET state=?,error=NULL WHERE id=?',(state,row['id']))
+                    with self.db() as db:
+                        db.execute("UPDATE outbox SET state='uncertain',next=? WHERE id=?", (time.time() + 300, row['id']))
+                    result = self.api('track.scrobble', session=self.session(user), timestamp=row['stamp'], **song)
+                    attr = result.get('scrobbles', {}).get('@attr', {})
+                    state = 'sent' if int(attr.get('accepted', 0)) == 1 else 'ignored'
+                with self.db() as db:
+                    db.execute('UPDATE outbox SET state=?,error=NULL WHERE id=?', (state, row['id']))
             except Exception as error:
-                code = error.code if isinstance(error,APIError) else type(error).__name__
-                state = 'reauthorize' if code in (4,9) else 'pending'
-                with self.db() as db: db.execute('UPDATE outbox SET state=?,attempts=attempts+1,next=?,error=? WHERE id=?',
-                    (state,time.time()+min(21600,60*2**min(row['attempts'],8)),str(code),row['id']))
+                code = error.code if isinstance(error, APIError) else type(error).__name__
+                next_attempts = int(row.get('attempts') or 0) + 1
+                if code in (4, 9):
+                    state = 'reauthorize'
+                elif next_attempts >= self.MAX_DELIVERY_ATTEMPTS:
+                    state = 'failed'
+                else:
+                    state = 'pending'
+                with self.db() as db:
+                    db.execute(
+                        'UPDATE outbox SET state=?,attempts=?,next=?,error=? WHERE id=?',
+                        (state, next_attempts, time.time() + min(21600, 60 * 2 ** min(row['attempts'], 8)), str(code), row['id']),
+                    )
+        # 定期清理超过 30 天的已完成/已放弃记录，防止 outbox 表无限膨胀
+        cutoff = time.time() - self.OUTBOX_RETENTION_SECONDS
+        with self.db() as db:
+            db.execute(
+                "DELETE FROM outbox WHERE state IN ('done','sent','already_present','ignored','failed') AND stamp<?",
+                (cutoff,),
+            )
 
     def now_playing(self):
         import xml.etree.ElementTree as ET
-        from plex_sync import plex
         users = {}
         with self.db() as db:
-            for row in db.execute('SELECT * FROM users'): users[row['uid']] = dict(row)
-        if not users: return
-        credentials = list(accounts(self.config))
-        lookup = {c[1]:c[0] for c in credentials}
+            for row in db.execute('SELECT * FROM users'):
+                users[row['uid']] = dict(row)
+        if not users:
+            return
         active = {}
         started = {}
-        if credentials:
-            # Native now-playing includes all users; filter strictly to authorized IDs.
-            c = next((c for c in credentials if c[1]=='wsdbb72'),credentials[0])
-            for song in items(Client(self.config.get('nav_url','http://127.0.0.1:4533'),c[1],c[2]).call('getNowPlaying').get('nowPlaying',{}).get('entry')):
-                uid = lookup.get(song.get('username'))
-                if uid in users and native_active(song):
-                    when=time.time()-max(0,int(song.get('minutesAgo',0)))*60
-                    if when>=started.get(uid,0):
-                        active[uid] = {k:song.get(k) for k in ('artist','title','album','duration')}
-                        started[uid]=when
-        token = ET.parse(self.config['plex_preferences']).getroot().get('PlexOnlineToken')
-        mapping = plex_users(load(self.config),users)
-        for song in plex(self.config,token,'/status/sessions').get('Metadata',[]):
-            uid = mapping.get(str(song.get('User',{}).get('id')))
-            if uid and song.get('type')=='track' and song.get('Player',{}).get('state')=='playing':
-                when=time.time()-max(0,float(song.get('viewOffset') or 0))/1000
-                if when>=started.get(uid,0):
-                    active[uid] = {'artist':song.get('originalTitle') or song.get('grandparentTitle'),'title':song.get('title'),
-                                   'album':song.get('parentTitle'),'duration':int(song.get('duration',0))//1000}
-                    started[uid]=when
-        for uid,song in active.items():
-            if not song.get('artist') or not song.get('title'): continue
-            key = 'now:'+uid
-            fingerprint = json.dumps(song,sort_keys=True)
-            with self.db() as db: previous = db.execute('SELECT value FROM kv WHERE key=?',(key,)).fetchone()
+        try:
+            credentials = list(accounts(self.config))
+            lookup = {c[1]: c[0] for c in credentials}
+            if credentials:
+                # Native now-playing includes all users; filter strictly to authorized IDs.
+                c = next((c for c in credentials if c[1] == 'wsdbb72'), credentials[0])
+                entries = Client(self.config.get('nav_url', 'http://127.0.0.1:4533'), c[1], c[2]).call('getNowPlaying').get('nowPlaying', {}).get('entry')
+                for song in items(entries):
+                    uid = lookup.get(song.get('username'))
+                    if uid in users and native_active(song):
+                        when = time.time() - max(0, int(song.get('minutesAgo', 0))) * 60
+                        if when >= started.get(uid, 0):
+                            active[uid] = {k: song.get(k) for k in ('artist', 'title', 'album', 'duration')}
+                            started[uid] = when
+        except Exception as exc:
+            LOG.warning('Navidrome now_playing fetch failed: %s', type(exc).__name__)
+        try:
+            from plex_sync import plex
+            token = ET.parse(self.config['plex_preferences']).getroot().get('PlexOnlineToken')
+            mapping = plex_users(load(self.config), users)
+            for song in plex(self.config, token, '/status/sessions').get('Metadata', []):
+                uid = mapping.get(str(song.get('User', {}).get('id')))
+                if uid and song.get('type') == 'track' and song.get('Player', {}).get('state') == 'playing':
+                    when = time.time() - max(0, float(song.get('viewOffset') or 0)) / 1000
+                    if when >= started.get(uid, 0):
+                        active[uid] = {
+                            'artist': song.get('originalTitle') or song.get('grandparentTitle'),
+                            'title': song.get('title'),
+                            'album': song.get('parentTitle'),
+                            'duration': int(song.get('duration', 0)) // 1000,
+                        }
+                        started[uid] = when
+        except Exception as exc:
+            LOG.warning('Plex now_playing fetch failed: %s', type(exc).__name__)
+        for uid, song in active.items():
+            if not song.get('artist') or not song.get('title'):
+                continue
+            key = 'now:' + uid
+            fingerprint = json.dumps(song, sort_keys=True)
+            with self.db() as db:
+                previous = db.execute('SELECT value FROM kv WHERE key=?', (key,)).fetchone()
             if previous:
                 old = json.loads(previous[0])
-                if old['song']==fingerprint and time.time()-old['time']<120: continue
+                if old['song'] == fingerprint and time.time() - old['time'] < 120:
+                    continue
             try:
-                self.api('track.updateNowPlaying',session=self.session(users[uid]),artist=song['artist'],
-                         track=song['title'],album=song.get('album') or '',duration=int(song.get('duration') or 0))
-            except Exception: pass  # Do not queue or replay stale now-playing requests.
-            with self.db() as db: db.execute('INSERT OR REPLACE INTO kv VALUES(?,?)',(key,json.dumps({'song':fingerprint,'time':time.time()})))
+                self.api(
+                    'track.updateNowPlaying',
+                    session=self.session(users[uid]),
+                    artist=song['artist'],
+                    track=song['title'],
+                    album=song.get('album') or '',
+                    duration=int(song.get('duration') or 0),
+                )
+            except Exception:
+                pass  # Do not queue or replay stale now-playing requests.
+            with self.db() as db:
+                db.execute('INSERT OR REPLACE INTO kv VALUES(?,?)', (key, json.dumps({'song': fingerprint, 'time': time.time()})))
 
     def favorites(self, uid):
         user = self.user(uid)
-        if not user: return
-        with contextlib.closing(sqlite3.connect('file:'+self.config['nav_db']+'?mode=ro',uri=True,timeout=5)) as nav:
-            starred={r[0] for r in nav.execute("SELECT item_id FROM annotation WHERE user_id=? AND item_type='media_file' AND starred=1",(uid,))}
-            admin=bool(nav.execute('SELECT is_admin FROM user WHERE id=?',(uid,)).fetchone()[0])
-            rights='' if admin else ' AND library_id IN (SELECT library_id FROM user_library WHERE user_id=?)'
-            rows=nav.execute('SELECT id,artist,title FROM media_file WHERE missing=0'+rights,() if admin else (uid,)).fetchall()
+        if not user:
+            return
+        with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as nav:
+            starred = {r[0] for r in nav.execute("SELECT item_id FROM annotation WHERE user_id=? AND item_type='media_file' AND starred=1", (uid,))}
+            row = nav.execute('SELECT is_admin FROM user WHERE id=?', (uid,)).fetchone()
+            if not row:
+                return
+            admin = bool(row[0])
+            rights = '' if admin else ' AND library_id IN (SELECT library_id FROM user_library WHERE user_id=?)'
+            rows = nav.execute('SELECT id,artist,title FROM media_file WHERE missing=0' + rights, () if admin else (uid,)).fetchall()
         current = {}
-        for ident,artist,title in rows:
+        for ident, artist, title in rows:
             if artist and title:
-                key = hashlib.sha256(json.dumps([norm(artist),norm(title)]).encode()).hexdigest()
-                current.setdefault(key,{'artist':artist,'track':title,'starred':False,'ids':[]})
+                key = hashlib.sha256(json.dumps([norm(artist), norm(title)]).encode()).hexdigest()
+                current.setdefault(key, {'artist': artist, 'track': title, 'starred': False, 'ids': []})
                 current[key]['starred'] |= ident in starred
                 current[key]['ids'].append(ident)
         # Fetch the complete loved list; never unlove based on a truncated page.
-        remote = {};page = 1
+        remote = {}
+        page = 1
         while True:
-            data = self.api('user.getLovedTracks',user=user['name'],limit=200,page=page)['lovedtracks']
-            if 'totalPages' not in data.get('@attr',{}):raise RuntimeError('Incomplete loved-list response; preserve favorites')
+            data = self.api('user.getLovedTracks', user=user['name'], limit=200, page=page)['lovedtracks']
+            if 'totalPages' not in data.get('@attr', {}):
+                raise RuntimeError('Incomplete loved-list response; preserve favorites')
             for t in items(data.get('track')):
-                key=hashlib.sha256(json.dumps([norm(t.get('artist',{}).get('name')),norm(t.get('name'))]).encode()).hexdigest();remote[key]=True
-            if page >= int(data.get('@attr',{}).get('totalPages',0)): break
+                key = hashlib.sha256(json.dumps([norm(t.get('artist', {}).get('name')), norm(t.get('name'))]).encode()).hexdigest()
+                remote[key] = True
+            if page >= int(data.get('@attr', {}).get('totalPages', 0)):
+                break
             page += 1
-            if page>100: raise RuntimeError('Loved-list pagination exceeds safe limit')
-        c = next((c for c in accounts(self.config) if c[0]==uid),None)
-        if not c: return
-        client=Client(self.config.get('nav_url','http://127.0.0.1:4533'),c[1],c[2])
-        prefix='favorites:'+uid+':'
-        with self.db() as db:baseline={r[0]:json.loads(r[1]) for r in db.execute('SELECT key,value FROM kv WHERE key LIKE ?',(prefix+'%',))}
+            if page > 100:
+                raise RuntimeError('Loved-list pagination exceeds safe limit')
+        c = account_for(self.config, uid)
+        if not c:
+            return
+        client = Client(self.config.get('nav_url', 'http://127.0.0.1:4533'), c[1], c[2])
+        prefix = 'favorites:' + uid + ':'
+        with self.db() as db:
+            baseline = {r[0]: json.loads(r[1]) for r in db.execute('SELECT key,value FROM kv WHERE key LIKE ?', (prefix + '%',))}
         # The mutation budget starts after catalog preparation. A slow disk must
         # not repeatedly consume the entire budget before the first favorite.
-        began=time.monotonic()
-        changed=0
-        for key,song in current.items():
-            if time.monotonic()-began>60 or changed>=20:return
-            storage=prefix+key
-            left,right=song['starred'],key in remote
-            before=baseline.get(storage)
-            if before is None and not left and not right:continue
+        began = time.monotonic()
+        changed = 0
+        for key, song in current.items():
+            if time.monotonic() - began > 60 or changed >= 20:
+                return
+            storage = prefix + key
+            left, right = song['starred'], key in remote
+            before = baseline.get(storage)
+            if before is None and not left and not right:
+                continue
             if before and before['remote'] and left and not right:
                 # Last.fm can canonicalize spelling after a love operation. Verify
                 # the individual track before interpreting list absence as unlove.
                 try:
-                    info=self.api('track.getInfo',artist=song['artist'],track=song['track'],username=user['name'],autocorrect=1)['track']
-                    if 'userloved' not in info:continue
-                    right=str(info['userloved'])=='1'
-                except Exception:continue
-            if before is None: target=left or right  # First connection merges; never clears favorites.
-            elif left!=before['local']: target=left
-            elif right!=before['remote']: target=right
-            else: continue
-            if right!=target:self.api('track.love' if target else 'track.unlove',session=self.session(user),artist=song['artist'],track=song['track'])
-            if left!=target:
-                for ident in song['ids']:client.call('star' if target else 'unstar',id=ident)
-            with self.db() as db:db.execute('INSERT OR REPLACE INTO kv VALUES(?,?)',(storage,json.dumps({'local':target,'remote':target})))
-            changed+=1
+                    info = self.api('track.getInfo', artist=song['artist'], track=song['track'], username=user['name'], autocorrect=1)['track']
+                    if 'userloved' not in info:
+                        continue
+                    right = str(info['userloved']) == '1'
+                except Exception:
+                    continue
+            if before is None:
+                target = left or right  # First connection merges; never clears favorites.
+            elif left != before['local']:
+                target = left
+            elif right != before['remote']:
+                target = right
+            else:
+                continue
+            if right != target:
+                self.api('track.love' if target else 'track.unlove', session=self.session(user), artist=song['artist'], track=song['track'])
+            if left != target:
+                for ident in song['ids']:
+                    client.call('star' if target else 'unstar', id=ident)
+            with self.db() as db:
+                db.execute('INSERT OR REPLACE INTO kv VALUES(?,?)', (storage, json.dumps({'local': target, 'remote': target})))
+            changed += 1
 
     def dashboard(self, uid, view='status'):
         user = self.user(uid)
-        if not user: return '尚未绑定 Last.fm。请点“授权绑定”，在 Last.fm 官方网站确认，再点“已授权，检查绑定”。'
-        if view=='profile':
-            data=self.api('user.getInfo',user=user['name'])['user']
-            return 'Last.fm：'+str(data.get('name',''))+'\n累计播放：'+str(data.get('playcount',0))+'\n艺人：'+str(data.get('artist_count',0))+'；专辑：'+str(data.get('album_count',0))+'；歌曲：'+str(data.get('track_count',0))+'\n'+str(data.get('url',''))
-        if view=='status':
-            s=self.status(uid)
-            labels={'pending':'等待提交','uncertain':'等待核实结果','sent':'已提交','already_present':'已存在，避免重复','ignored':'Last.fm 未接受','reauthorize':'需要重新授权'}
-            warning='\n检测到 Navidrome 自带 Last.fm 授权，本桥已暂停重复提交；请只保留一条记录提交路径。' if self.native_linked(uid) else ''
-            return 'Last.fm：'+user['name']+'\n正在播放约30秒检查；听歌记录通过现有 Plex → Navidrome 同步后提交。\n喜欢每15分钟分批双向同步，首次合并。\n提交状态：'+('；'.join(labels.get(k,k)+' '+str(v) for k,v in s['deliveries'].items()) or '等待授权后的新增播放')+'\n只同步授权后的真实新增记录，不按历史播放次数补造记录。'+warning
-        methods={'recent':('user.getRecentTracks','recenttracks','track'), 'tracks':('user.getTopTracks','toptracks','track'),
-                 'artists':('user.getTopArtists','topartists','artist'),'albums':('user.getTopAlbums','topalbums','album'),
-                 'tags':('user.getTopTags','toptags','tag'),'friends':('user.getFriends','friends','user'),
-                 'weekly':('user.getWeeklyTrackChart','weeklytrackchart','track')}
-        if view not in methods: raise ValueError('Unknown Last.fm view')
-        method,container,field=methods[view]
-        parameters={'user':user['name'],'limit':10}
-        if view in ('tracks','artists','albums'):parameters['period']='7day'
-        data=self.api(method,**parameters)
-        lines=['Last.fm · '+user['name']+' · '+{'recent':'最近播放','tracks':'近7天歌曲','artists':'近7天艺人','albums':'近7天专辑','tags':'个人风格','friends':'好友','weekly':'最近完整周榜'}[view]]
-        for i,t in enumerate(items(data.get(container,{}).get(field))[:10],1):
-            artist=t.get('artist',{});artist=artist.get('name') or artist.get('#text') or '' if isinstance(artist,dict) else artist
-            lines.append(str(i)+'. '+str(t.get('name',''))+(' · '+artist if artist else '')+(' · '+str(t.get('playcount'))+'次' if t.get('playcount') else ''))
-        return '\n'.join(lines) if len(lines)>1 else lines[0]+'\n暂无记录。'
+        if not user:
+            return '尚未绑定 Last.fm。请点“授权绑定”，在 Last.fm 官方网站确认，再点“已授权，检查绑定”。'
+        if view == 'profile':
+            data = self.api('user.getInfo', user=user['name'])['user']
+            return 'Last.fm：' + str(data.get('name', '')) + '\n累计播放：' + str(data.get('playcount', 0)) + '\n艺人：' + str(data.get('artist_count', 0)) + '；专辑：' + str(data.get('album_count', 0)) + '；歌曲：' + str(data.get('track_count', 0)) + '\n' + str(data.get('url', ''))
+        if view == 'status':
+            s = self.status(uid)
+            labels = {
+                'pending': '等待提交',
+                'uncertain': '等待核实结果',
+                'sent': '已提交',
+                'already_present': '已存在，避免重复',
+                'ignored': 'Last.fm 未接受',
+                'reauthorize': '需要重新授权',
+                'failed': '重试超限已放弃',
+            }
+            warning = '\n检测到 Navidrome 自带 Last.fm 授权，本桥已暂停重复提交；请只保留一条记录提交路径。' if self.native_linked(uid) else ''
+            return 'Last.fm：' + user['name'] + '\n正在播放约30秒检查；听歌记录通过现有 Plex → Navidrome 同步后提交。\n喜欢每15分钟分批双向同步，首次合并。\n提交状态：' + ('；'.join(labels.get(k, k) + ' ' + str(v) for k, v in s['deliveries'].items()) or '等待授权后的新增播放') + '\n只同步授权后的真实新增记录，不按历史播放次数补造记录。' + warning
+        methods = {
+            'recent': ('user.getRecentTracks', 'recenttracks', 'track'),
+            'tracks': ('user.getTopTracks', 'toptracks', 'track'),
+            'artists': ('user.getTopArtists', 'topartists', 'artist'),
+            'albums': ('user.getTopAlbums', 'topalbums', 'album'),
+            'tags': ('user.getTopTags', 'toptags', 'tag'),
+            'friends': ('user.getFriends', 'friends', 'user'),
+            'weekly': ('user.getWeeklyTrackChart', 'weeklytrackchart', 'track'),
+        }
+        if view not in methods:
+            raise ValueError('Unknown Last.fm view')
+        method, container, field = methods[view]
+        parameters = {'user': user['name'], 'limit': 10}
+        if view in ('tracks', 'artists', 'albums'):
+            parameters['period'] = '7day'
+        data = self.api(method, **parameters)
+        lines = ['Last.fm · ' + user['name'] + ' · ' + {'recent': '最近播放', 'tracks': '近7天歌曲', 'artists': '近7天艺人', 'albums': '近7天专辑', 'tags': '个人风格', 'friends': '好友', 'weekly': '最近完整周榜'}[view]]
+        for i, t in enumerate(items(data.get(container, {}).get(field))[:10], 1):
+            artist = t.get('artist', {})
+            artist = artist.get('name') or artist.get('#text') or '' if isinstance(artist, dict) else artist
+            lines.append(str(i) + '. ' + str(t.get('name', '')) + (' · ' + artist if artist else '') + (' · ' + str(t.get('playcount')) + '次' if t.get('playcount') else ''))
+        return '\n'.join(lines) if len(lines) > 1 else lines[0] + '\n暂无记录。'
 
     def music(self, uid, operation, query):
         import re
-        user=self.user(uid)
-        if not user: return self.dashboard(uid)
-        parts=[p.strip() for p in query.split('|')]
-        if operation=='artist' and len(parts)==1:
-            data=self.api('artist.getInfo',artist=parts[0],username=user['name'],lang='zh',autocorrect=1)['artist']
-            return str(data.get('name',''))+'\n'+re.sub('<[^>]+>','',data.get('bio',{}).get('summary',''))[:2000]
-        if operation=='search':
-            data=self.api('track.search',track=query,limit=10)
-            return '\n'.join(str(t.get('artist',''))+' · '+str(t.get('name','')) for t in items(data.get('results',{}).get('trackmatches',{}).get('track'))) or '没有找到匹配歌曲。'
-        if len(parts)<2 or not all(parts[:2]):return '用法：/lastfm info 歌手 | 歌名；album 歌手 | 专辑；artist 歌手；similar 歌手 | 歌名；search 搜索词；tag 或 untag 歌手 | 歌名 | 标签。'
-        artist,title=parts[:2]
-        if operation in ('tag','untag'):
-            if len(parts)!=3 or not parts[2]:return '需要标签：/lastfm tag 歌手 | 歌名 | 标签1,标签2（最多10个）；untag 每次移除一个标签。'
-            tags=[t.strip() for t in parts[2].split(',') if t.strip()]
-            if len(tags)>10 or any(len(t)>100 for t in tags) or (operation=='untag' and len(tags)!=1):return '添加最多10个标签；移除每次一个，每个标签最多100字。'
-            self.api('track.addTags' if operation=='tag' else 'track.removeTag',session=self.session(user),artist=artist,track=title,**({'tags':','.join(tags)} if operation=='tag' else {'tag':tags[0]}))
+        user = self.user(uid)
+        if not user:
+            return self.dashboard(uid)
+        query = str(query or '').strip()
+        parts = [p.strip() for p in query.split('|')]
+        if operation == 'artist':
+            if not query or '|' in query or not parts[0]:
+                return '用法：/lastfm artist 歌手（直接输入歌手名，无需使用 | 分隔）。'
+            data = self.api('artist.getInfo', artist=parts[0], username=user['name'], lang='zh', autocorrect=1).get('artist')
+            if not isinstance(data, dict):
+                data = {}
+            bio = data.get('bio') if isinstance(data.get('bio'), dict) else {}
+            return str(data.get('name', parts[0])) + '\n' + re.sub('<[^>]+>', '', str(bio.get('summary', '') or ''))[:2000]
+        if operation == 'search':
+            if not query:
+                return '用法：/lastfm search 搜索词。'
+            data = self.api('track.search', track=query, limit=10)
+            results = data.get('results') if isinstance(data.get('results'), dict) else {}
+            trackmatches = results.get('trackmatches') if isinstance(results.get('trackmatches'), dict) else {}
+            return '\n'.join(str(t.get('artist', '')) + ' · ' + str(t.get('name', '')) for t in items(trackmatches.get('track')) if isinstance(t, dict)) or '没有找到匹配歌曲。'
+        if len(parts) < 2 or not all(parts[:2]):
+            return '用法：/lastfm info 歌手 | 歌名；album 歌手 | 专辑；artist 歌手；similar 歌手 | 歌名；search 搜索词；tag 或 untag 歌手 | 歌名 | 标签。'
+        artist, title = parts[:2]
+        if operation in ('tag', 'untag'):
+            if len(parts) != 3 or not parts[2]:
+                return '需要标签：/lastfm tag 歌手 | 歌名 | 标签1,标签2（最多10个）；untag 每次移除一个标签。'
+            tags = [t.strip() for t in parts[2].split(',') if t.strip()]
+            if not tags or len(tags) > 10 or any(len(t) > 100 for t in tags) or (operation == 'untag' and len(tags) != 1):
+                return '添加最多10个标签；移除每次一个，每个标签最多100字。'
+            self.api(
+                'track.addTags' if operation == 'tag' else 'track.removeTag',
+                session=self.session(user),
+                artist=artist,
+                track=title,
+                **({'tags': ','.join(tags)} if operation == 'tag' else {'tag': tags[0]}),
+            )
             return '已更新你在 Last.fm 的歌曲标签。'
-        if operation=='similar':
-            rows=self.api('track.getSimilar',artist=artist,track=title,limit=10,autocorrect=1).get('similartracks',{}).get('track')
-            return '\n'.join(str(t.get('artist',{}).get('name',''))+' · '+str(t.get('name','')) for t in items(rows)) or '暂无相似歌曲。'
-        method='album.getInfo' if operation=='album' else 'track.getInfo'
-        data=self.api(method,artist=artist,**({'album':title} if operation=='album' else {'track':title}),username=user['name'],lang='zh',autocorrect=1)
-        entry=data['album' if operation=='album' else 'track']
-        tags=entry.get('tags',entry.get('toptags',{})).get('tag',[])
-        return '\n'.join([str(entry.get('name',title))+' · '+artist,
-              '听众：'+str(entry.get('listeners',0))+'；播放：'+str(entry.get('playcount',0)),
-              '你的播放：'+str(entry.get('userplaycount',0))+'；喜欢：'+str(entry.get('userloved','0')),
-              '风格：'+'、'.join(str(t.get('name','')) for t in items(tags)),
-              re.sub('<[^>]+>','',entry.get('wiki',{}).get('summary',''))[:1800]])
+        if operation == 'similar':
+            sim = self.api('track.getSimilar', artist=artist, track=title, limit=10, autocorrect=1).get('similartracks')
+            rows = sim.get('track') if isinstance(sim, dict) else []
+            out = []
+            for t in items(rows):
+                if not isinstance(t, dict):
+                    continue
+                art = t.get('artist')
+                art_name = art.get('name', '') if isinstance(art, dict) else str(art or '')
+                out.append(str(art_name) + ' · ' + str(t.get('name', '')))
+            return '\n'.join(out) or '暂无相似歌曲。'
+        method = 'album.getInfo' if operation == 'album' else 'track.getInfo'
+        data = self.api(
+            method,
+            artist=artist,
+            **({'album': title} if operation == 'album' else {'track': title}),
+            username=user['name'],
+            lang='zh',
+            autocorrect=1,
+        )
+        entry = data.get('album' if operation == 'album' else 'track')
+        if not isinstance(entry, dict):
+            entry = {}
+        raw_tags = entry.get('tags')
+        if not isinstance(raw_tags, dict):
+            raw_tags = entry.get('toptags') if isinstance(entry.get('toptags'), dict) else {}
+        tags = raw_tags.get('tag', [])
+        wiki = entry.get('wiki') if isinstance(entry.get('wiki'), dict) else {}
+        return '\n'.join([
+            str(entry.get('name', title)) + ' · ' + artist,
+            '听众：' + str(entry.get('listeners', 0)) + '；播放：' + str(entry.get('playcount', 0)),
+            '你的播放：' + str(entry.get('userplaycount', 0)) + '；喜欢：' + str(entry.get('userloved', '0')),
+            '风格：' + '、'.join(str(t.get('name', '')) for t in items(tags) if isinstance(t, dict)),
+            re.sub('<[^>]+>', '', str(wiki.get('summary', '') or ''))[:1800],
+        ])
 
 
 def run(config):
-    bridge=Bridge(config)
-    try:bridge.now_playing()
-    except Exception as error: print('LASTFM_NOW_PLAYING',type(error).__name__,flush=True)
-    bridge.collect();bridge.deliver()
-    with bridge.db() as db:users=[r[0] for r in db.execute('SELECT uid FROM users')]
-    save_state(Path(config['state_dir'])/'lastfm-status.json',{'time':time.time(),'bound':len(users)})
+    bridge = Bridge(config)
+    try:
+        bridge.now_playing()
+    except Exception as error:
+        print('LASTFM_NOW_PLAYING', type(error).__name__, flush=True)
+    bridge.collect()
+    bridge.deliver()
+    with bridge.db() as db:
+        users = [r[0] for r in db.execute('SELECT uid FROM users')]
+    save_state(Path(config['state_dir']) / 'lastfm-status.json', {'time': time.time(), 'bound': len(users)})
 
 
-if __name__=='__main__':
+if __name__ == '__main__':
     import sys
-    cfg=json.loads(Path(sys.argv[1]).read_text())
-    if len(sys.argv)>2 and sys.argv[2]=='favorites':
-        b=Bridge(cfg)
-        with b.db() as db:uids=[r[0] for r in db.execute('SELECT uid FROM users')]
+    cfg = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+    if len(sys.argv) > 2 and sys.argv[2] == 'favorites':
+        b = Bridge(cfg)
+        with b.db() as db:
+            uids = [r[0] for r in db.execute('SELECT uid FROM users')]
         for uid in uids:
-            try:b.favorites(uid)
-            except Exception as error:print('LASTFM_FAVORITES',type(error).__name__,flush=True)
-    else:run(cfg)
-
+            try:
+                b.favorites(uid)
+            except Exception as error:
+                print('LASTFM_FAVORITES', type(error).__name__, flush=True)
+    else:
+        run(cfg)

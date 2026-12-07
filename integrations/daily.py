@@ -1,19 +1,25 @@
-﻿"""Private daily playlists using each user's own local listening history and Last.fm."""
+"""Private daily playlists using each user's own local listening history and Last.fm."""
 import base64
 import collections
 from contextlib import closing
 import datetime as dt
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import random
 import secrets
 import sqlite3
+import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import unicodedata
+
+
+LOG = logging.getLogger('music-daily')
 
 
 def choose(candidates, history, limit=30):
@@ -97,20 +103,35 @@ class LastFM:
         self.cache = Path(config['state_dir']) / 'lastfm-cache'
         self.cache.mkdir(mode=0o700, exist_ok=True)
         stamp = self.cache / '.cleanup'
-        if not stamp.exists() or time.time() - stamp.stat().st_mtime > 86400:
-            files = sorted(self.cache.glob('*.json'), key=lambda file: file.stat().st_mtime)
-            total = sum(file.stat().st_size for file in files)
-            for file in files:
-                if total <= 100 * 1024 * 1024 and time.time() - file.stat().st_mtime <= 30 * 86400:
+        try:
+            need_cleanup = not stamp.exists() or time.time() - stamp.stat().st_mtime > 86400
+        except FileNotFoundError:
+            need_cleanup = True
+        if need_cleanup:
+            entries = []
+            for file in self.cache.glob('*.json'):
+                try:
+                    st = file.stat()
+                    entries.append((st.st_mtime, st.st_size, file))
+                except FileNotFoundError:
+                    continue
+            entries.sort(key=lambda item: item[0])
+            total = sum(size for _, size, _ in entries)
+            now = time.time()
+            for mtime, size, file in entries:
+                if total <= 100 * 1024 * 1024 and now - mtime <= 30 * 86400:
                     break
-                total -= file.stat().st_size
-                file.unlink(missing_ok=True)
+                total -= size
+                try:
+                    file.unlink(missing_ok=True)
+                except FileNotFoundError:
+                    pass
             stamp.touch()
         projection = Path(config['state_dir']) / 'catalog-map.json'
         if projection.exists():
-            mapped = json.loads(projection.read_text())
-            for nav_id, plex_id in mapped['nav_tracks'].items():
-                song, plex_song = self.by_id.get(nav_id), mapped['items'].get(plex_id, {})
+            mapped = json.loads(projection.read_text(encoding='utf-8'))
+            for nav_id, plex_id in mapped.get('nav_tracks', {}).items():
+                song, plex_song = self.by_id.get(nav_id), mapped.get('items', {}).get(plex_id, {})
                 title, artist = plex_song.get('title'), plex_song.get('artist')
                 if song and title and artist and '\ufffd' not in title + artist:
                     if self.generic_artist(artist):
@@ -134,7 +155,7 @@ class LastFM:
         data = None
         if file.exists():
             try:
-                cached = json.loads(file.read_text())
+                cached = json.loads(file.read_text(encoding='utf-8'))
                 ttl = 3600 if cached.get('_missing') else (86400 if method == 'chart.getTopTracks' else 7 * 86400)
                 if time.time() - file.stat().st_mtime < ttl:
                     data = cached
@@ -148,13 +169,29 @@ class LastFM:
                 with urllib.request.urlopen(request, timeout=25) as response:
                     data = json.load(response)
             except urllib.error.HTTPError as exc:
-                if exc.code in (403, 404, 429):
+                parsed = None
+                try:
+                    raw = exc.read(1024 * 1024)
+                    if raw:
+                        body = json.loads(raw.decode('utf-8', 'replace'))
+                        if isinstance(body, dict) and 'error' in body:
+                            parsed = body
+                except Exception:
+                    parsed = None
+                if parsed is not None:
+                    data = parsed
+                elif exc.code in (403, 404, 429):
                     data = {'_missing': True}
                 else:
                     raise
-            if data.get('error') in (6, 33):
+            err_code = data.get('error')
+            try:
+                err_num = int(err_code) if err_code is not None else None
+            except (ValueError, TypeError):
+                err_num = None
+            if err_num in (6, 7, 33):
                 data = {'_missing': True}
-            elif data.get('error'):
+            elif err_code:
                 raise RuntimeError('Last.fm API unavailable')
             save_state(file, data)
             time.sleep(0.4)
@@ -225,21 +262,40 @@ class LastFM:
         return matches
 
 
+def _decrypt_nav_password(key, encrypted):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    raw = base64.b64decode(encrypted or '')
+    return AESGCM(key).decrypt(raw[:12], raw[12:], None).decode()
+
+
+def account_for(config, user_id):
+    """仅查询并解密单个 Navidrome 用户凭据，减少全表明文暴露面。"""
+    key = hashlib.sha256(config.get('nav_password_key', 'just for obfuscation').encode()).digest()
+    with closing(sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True)) as db:
+        row = db.execute('SELECT id,user_name,password FROM user WHERE id=?', (user_id,)).fetchone()
+    if not row:
+        return None
+    uid, username, encrypted = row
+    try:
+        return (uid, username, _decrypt_nav_password(key, encrypted))
+    except Exception:
+        LOG.warning('Unable to decrypt local credentials for user %s', uid)
+        return None
+
+
 def accounts(config):
     # Navidrome uses reversible encryption for Subsonic authentication. Decrypt only in memory.
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     key = hashlib.sha256(config.get('nav_password_key', 'just for obfuscation').encode()).digest()
     with closing(sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True)) as db:
         rows = db.execute('SELECT id,user_name,password FROM user').fetchall()
     result = []
     for user_id, username, encrypted in rows:
-        raw = base64.b64decode(encrypted)
         try:
-            password = AESGCM(key).decrypt(raw[:12], raw[12:], None).decode()
+            password = _decrypt_nav_password(key, encrypted)
             result.append((user_id, username, password))
         except Exception:
-            # Do not retain passwords, include their values in errors, or skip silently.
-            raise RuntimeError('Unable to authenticate a local user') from None
+            # 单条凭据解密失败仅记告警并跳过，避免连坐全服瘫痪；绝不输出密码内容。
+            LOG.warning('Skipping user %s: unable to decrypt local credentials', user_id)
     return result
 
 
@@ -253,7 +309,7 @@ def seeds_for(config, user_id, day):
             'AND (a.starred=1 OR a.play_count>0) '
             'ORDER BY a.starred DESC,a.play_date DESC,a.play_count DESC LIMIT 80', (user_id,)).fetchall()
         signals_path = Path(config['state_dir']) / 'plex-user-signals.json'
-        plex_signals = json.loads(signals_path.read_text()).get(user_id, {}) if signals_path.exists() else {}
+        plex_signals = json.loads(signals_path.read_text(encoding='utf-8')).get(user_id, {}) if signals_path.exists() else {}
         local_ids = {r[0] for r in rows}
         for song_id, signal in sorted(plex_signals.items(), key=lambda p: p[1].get('time', 0), reverse=True)[:80]:
             history[song_id] = max(history.get(song_id, 0), int(signal.get('count') or 0))
@@ -271,42 +327,67 @@ def seeds_for(config, user_id, day):
     for row in rows:
         if row[1] in seen:
             continue
-        seen.add(row[1]); seeds.append(row[0])
+        seen.add(row[1])
+        seeds.append(row[0])
         if len(seeds) == 6:
             break
     return seeds, history, personalized
 
 
 def save_state(path, state):
-    temp = path.with_suffix('.tmp')
-    temp.write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
-    temp.chmod(0o600)
-    for attempt in range(5):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            dir=str(path.parent),
+            prefix=path.name + '.',
+            suffix='.tmp',
+            delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            json.dump(state, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
         try:
-            os.replace(temp, path)
-            break
-        except PermissionError:
-            if os.name != 'nt' or attempt == 4:
-                raise
-            time.sleep(0.02 * (attempt + 1))
+            os.chmod(temp_path, 0o600)
+        except OSError:
+            pass
+        for attempt in range(5):
+            try:
+                os.replace(temp_path, path)
+                temp_path = None
+                break
+            except PermissionError:
+                if os.name != 'nt' or attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def recommendation_day(now=None):
-    zone=dt.timezone(dt.timedelta(hours=8))
-    now=now.astimezone(zone) if now is not None else dt.datetime.now(zone)
-    return (now.date()-dt.timedelta(days=1) if now.hour<6 else now.date()).isoformat()
+    zone = dt.timezone(dt.timedelta(hours=8))
+    now = now.astimezone(zone) if now is not None else dt.datetime.now(zone)
+    return (now.date() - dt.timedelta(days=1) if now.hour < 6 else now.date()).isoformat()
 
 
 def run(config, force=False, user_filter=None):
     day = recommendation_day()
     path = Path(config['state_dir']) / 'daily-playlists.json'
-    state = json.loads(path.read_text()) if path.exists() else {}
+    state = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
     results = []
     lastfm = None
     bindings_file = Path(config['state_dir']) / 'plex-bindings.json'
-    bound_users = set(json.loads(bindings_file.read_text())) if bindings_file.exists() else set()
+    bound_users = set(json.loads(bindings_file.read_text(encoding='utf-8'))) if bindings_file.exists() else set()
     projection_file = Path(config['state_dir']) / 'catalog-map.json'
-    plex_songs = set(json.loads(projection_file.read_text())['nav_tracks']) if projection_file.exists() else set()
+    plex_songs = set(json.loads(projection_file.read_text(encoding='utf-8')).get('nav_tracks', {})) if projection_file.exists() else set()
     for user_id, username, password in accounts(config):
         if user_filter and username != user_filter:
             continue
@@ -318,36 +399,38 @@ def run(config, force=False, user_filter=None):
             seeds, history, personalized = seeds_for(config, user_id, day)
             if lastfm is None:
                 lastfm = LastFM(config, username, password)
-            lastfm.allowed_ids = plex_songs if user_id in bound_users else None
-            if (Path(config['state_dir'])/'lastfm.sqlite').exists():
+            filter_plex = bool(user_id in bound_users and plex_songs)
+            lastfm.allowed_ids = plex_songs if filter_plex else None
+            if (Path(config['state_dir']) / 'lastfm.sqlite').exists():
                 try:
                     from lastfm_bridge import Bridge
-                    bridge=Bridge(config);profile=bridge.user(user_id)
+                    bridge = Bridge(config)
+                    profile = bridge.user(user_id)
                     if profile:
-                        external=bridge.api('user.getTopTracks',user=profile['name'],period='1month',limit=20)
-                        external_seeds=[song['id'] for song in lastfm.resolve(external.get('toptracks',{}).get('track',[]))]
+                        external = bridge.api('user.getTopTracks', user=profile['name'], period='1month', limit=20)
+                        external_seeds = [song['id'] for song in lastfm.resolve(external.get('toptracks', {}).get('track', []))]
                         if external_seeds:
-                            seeds=list(dict.fromkeys(external_seeds[:5]+seeds))[:10]
-                            personalized=True
+                            seeds = list(dict.fromkeys(external_seeds[:5] + seeds))[:10]
+                            personalized = True
                 except Exception:
                     pass  # Keep local recommendations available during a Last.fm outage.
             candidates = []
             for seed in seeds:
                 candidates.extend(lastfm.similar(seed))
-            if user_id in bound_users:
+            if filter_plex:
                 candidates = [song for song in candidates if song['id'] in plex_songs]
             songs = choose(candidates, history)
             if len(songs) < 30:
                 for seed in seeds:
                     candidates.extend(lastfm.artist_recommendations(seed))
-                    if user_id in bound_users:
+                    if filter_plex:
                         candidates = [song for song in candidates if song['id'] in plex_songs]
                     songs = choose(candidates, history)
                     if len(songs) >= 30:
                         break
             if not songs:
                 candidates = lastfm.cold_start(user_id, day)
-                if user_id in bound_users:
+                if filter_plex:
                     candidates = [song for song in candidates if song['id'] in plex_songs]
                 songs = choose(candidates, history)
                 personalized = False
@@ -405,9 +488,9 @@ def run(config, force=False, user_filter=None):
 def run_current(config, force=False, user_filter=None):
     # A maintenance run started before 06:00 must not swallow the calendar trigger
     # while the oneshot is still active. Catch the date rollover before releasing its lock.
-    report=run(config, force, user_filter)
+    report = run(config, force, user_filter)
     if report['date'] != recommendation_day():
-        report=run(config, False, user_filter)
+        report = run(config, False, user_filter)
     return report
 
 
@@ -419,12 +502,11 @@ if __name__ == '__main__':
     parser.add_argument('--user')
     parser.add_argument('--lock-wait-seconds', type=float, default=0)
     args = parser.parse_args()
-    config = json.loads(Path(args.config).read_text())
-    lockfile = open(Path(config['state_dir']) / 'integration.lock', 'a')
+    config = json.loads(Path(args.config).read_text(encoding='utf-8'))
+    lockfile = open(Path(config['state_dir']) / 'integration.lock', 'a', encoding='utf-8')
     from job_lock import acquire
     if not acquire(lockfile, args.lock_wait_seconds):
         print('Integration job is busy; scheduled daily update will retry.')
         raise SystemExit(1)
     report = run_current(config, args.force, args.user)
     raise SystemExit(1 if any(r['status'] == 'failed' for r in report['results']) else 0)
-

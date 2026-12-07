@@ -1,38 +1,70 @@
-"""外部歌单导入：网易云 / QQ 音乐 → 用户自己的 Navidrome（→ 现有同步引擎带到 Plex）。
+"""外部歌单导入：网易云 / QQ 音乐及 MusicOps 支持平台 → 用户自己的 Navidrome（→ 现有同步引擎带到 Plex）。
 
-分批协议（因为账号服务请求体 16KB、单请求 45 秒）：
-  parse    → 解析歌单存入 session，返回 {key,name,total,platform,complete}
+分批协议（因为账号服务请求体限制、单请求超时保护）：
+  parse    → 解析歌单存入用户独立 session，返回 {key,name,total,platform,complete}
              小歌单（<= BATCH_SIZE）直接匹配完并返回完整预览
   match    → 取 session 的下一批（BATCH_SIZE 首）匹配，累积，返回本批统计
   finalize → 汇总匹配结果写入 _pending，返回供 bot 渲染的预览结构
-  apply    → 按 key 写入 Navidrome（overwrite/new）
+  apply    → 按 key 分批写入 Navidrome（overwrite/new），并异步提交缺失曲目到 MusicOps
 
 设计约束：
   * 只用标准库，不引第三方依赖
   * 所有写入走「用户自己的」Subsonic 凭据
   * Plex 侧不直接写 —— library_sync 每 5 分钟会把用户新歌单同步过去
 """
+from contextlib import contextmanager
+import hashlib
+import ipaddress
 import json
+import logging
 import math
+import os
 import re
+import socket
+import tempfile
+import threading
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36'
-NETEASE_RE = re.compile(r'music\.163\.com/(?:#/)?(?:playlist|my/m|discover/toplist)\D.*?\bid=(\d{3,})', re.I)
-NETEASE_SHORT_RE = re.compile(r'163cn\.tv/([A-Za-z0-9]+)')
-QQ_RE = re.compile(r'y\.qq\.com/n/ryqq/playlist/(\d{3,})', re.I)
-QQ_SHORT_RE = re.compile(r'c\.y\.qq\.com/base/fcgi-bin/u\?__=([A-Za-z0-9]+)', re.I)
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
-MAX_TRACKS = 20000         # 单次导入总上限（约 2 万首，200 批）
+logger = logging.getLogger(__name__)
+
+UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36'
+NETEASE_RE = re.compile(
+    r'(?:[a-z0-9-]+\.)?music\.163\.com/(?:(?:#|m)/)*(?:playlist|my/m(?:/music/playlist)?|discover/toplist)[^#\s]*?[?&]id=(\d{3,})',
+    re.I,
+)
+NETEASE_SHORT_RE = re.compile(r'163cn\.tv/([A-Za-z0-9]+)')
+QQ_RE = re.compile(
+    r'y\.qq\.com/(?:n/(?:ryqq|ryqq_v2)/playlist/|n/m/detail/taoge/index\.html[^#\s]*?[?&](?:id|disstid)=|w/taoge\.html[^#\s]*?[?&](?:id|disstid)=|(?:[^#\s]*/)?playsquare/|[^#\s]*?[?&](?:id|disstid)=)(\d{3,})',
+    re.I,
+)
+QQ_SHORT_RE = re.compile(r'c6?\.y\.qq\.com/(?:base/fcgi-bin/u\?__=|base/fcgi-bin/u\?.*?__=)([A-Za-z0-9]+)', re.I)
+
+MAX_TRACKS = 20000         # 单次导入总上限（约 2 万首）
 BATCH_SIZE = 200           # 每批匹配曲目数（约 10–15 秒，单请求不超时）
-MAX_INGEST = 1000          # 单次提交 MusicOps 的缺失曲目上限
+WRITE_BATCH_SIZE = 200     # 单次写入 Navidrome 歌单的曲目批大小
+MAX_INGEST = 1000          # 手动单次提交 MusicOps 的缺失曲目上限
+AUTO_FILL_LIMIT = 500      # 创建/覆盖歌单后后台自动补齐提交上限（最多 500 首）
+QQ_PAGE_SIZE = 100         # QQ 音乐每页拉取曲目数
+QQ_FETCH_DEADLINE_SEC = 35 # QQ 音乐单歌单分页总超时保护（秒）
 MATCH_WORKERS = 8
 SESSION_TTL = 7200         # 未完成的导入会话保留 2 小时
+
+_CGNAT_NET = ipaddress.ip_network('100.64.0.0/10')
+_STORE_LOCKS_GUARD = threading.Lock()
+_STORE_LOCKS = {}
+_AUTO_FILL_GUARD = threading.Lock()
+_AUTO_FILL_INFLIGHT = set()
 
 
 class AccountError(Exception):
@@ -47,6 +79,22 @@ def norm(value):
     return re.sub(r'[^\w\u4e00-\u9fff]+', '', text)
 
 
+def _artist_tokens(artist: str) -> list:
+    raw = (artist or '').strip()
+    if not raw:
+        return []
+    parts = re.split(r'\s*(?:/|、|,|，|&|feat\.?|ft\.?)\s*', raw, flags=re.I)
+    out = []
+    for p in parts:
+        n = norm(p)
+        if n:
+            out.append(n)
+    whole = norm(raw)
+    if whole and whole not in out:
+        out.insert(0, whole)
+    return out
+
+
 def http_json(url, data=None, headers=None, timeout=25):
     request = urllib.request.Request(url, data=data, headers=headers or {})
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -55,65 +103,195 @@ def http_json(url, data=None, headers=None, timeout=25):
 
 PLATFORM_HOSTS = [
     ('netease', ('music.163.com', '163cn.tv')),
-    ('qqmusic', ('y.qq.com',)),
-    ('qishui', ('qishui.douyin.com', 'music.douyin.com', 'v.douyin.com')),
-    ('kugou', ('kugou.com',)),
+    ('qqmusic', ('y.qq.com', 'c.y.qq.com', 'c6.y.qq.com', 'i.y.qq.com')),
+    ('qishui', ('qishui.douyin.com', 'music.douyin.com', 'v.douyin.com', 'luna.music.douyin.com')),
+    ('kugou', ('kugou.com', 't1.kugou.com', 't2.kugou.com')),
     ('kuwo', ('kuwo.cn',)),
-    ('migu', ('music.migu.cn',)),
+    ('migu', ('music.migu.cn', 'migu.cn')),
     ('bilibili', ('bilibili.com', 'b23.tv')),
     ('applemusic', ('music.apple.com',)),
-    ('spotify', ('open.spotify.com', 'spotify.link')),
+    ('spotify', ('open.spotify.com', 'spotify.com', 'spotify.link')),
     ('youtube', ('music.youtube.com', 'youtube.com', 'youtu.be')),
+    ('deezer', ('deezer.com', 'deezer.page.link', 'link.deezer.com')),
+    ('qobuz', ('qobuz.com', 'open.qobuz.com')),
 ]
 LOCAL_PLATFORMS = ('netease', 'qqmusic')
+ALLOWED_IMPORT_HOSTS = tuple(h for _, hosts in PLATFORM_HOSTS for h in hosts)
+
+
+def _host_matches(host: str, allowed_hosts) -> bool:
+    h = (host or '').strip().lower().rstrip('.')
+    if not h:
+        return False
+    for allowed in allowed_hosts:
+        a = (allowed or '').strip().lower().rstrip('.')
+        if a and (h == a or h.endswith('.' + a)):
+            return True
+    return False
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(str(ip_str).split('%', 1)[0])
+    except ValueError:
+        return False
+    if getattr(ip, 'ipv4_mapped', None) is not None:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    ):
+        return False
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return False
+    return True
+
+
+def _is_safe_public_url(url: str, allowed_hosts=ALLOWED_IMPORT_HOSTS) -> bool:
+    if not isinstance(url, str):
+        return False
+    u = url.strip()
+    if not u or any(ch in u for ch in ('\r', '\n', '\x00')):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(u)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ('http', 'https'):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 80, 443):
+        return False
+    host = (parsed.hostname or '').strip().lower().rstrip('.')
+    if not host or host in ('localhost', 'localhost.localdomain'):
+        return False
+    if allowed_hosts is not None and not _host_matches(host, allowed_hosts):
+        return False
+    try:
+        ipaddress.ip_address(host.split('%', 1)[0])
+        return _is_public_ip(host)
+    except ValueError:
+        pass
+    target_port = port or (443 if parsed.scheme.lower() == 'https' else 80)
+    try:
+        infos = socket.getaddrinfo(host, target_port, type=socket.SOCK_STREAM)
+    except Exception:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr or not _is_public_ip(sockaddr[0]):
+            return False
+    return True
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = 5
+
+    def __init__(self, allowed_hosts=ALLOWED_IMPORT_HOSTS):
+        super().__init__()
+        self.allowed_hosts = allowed_hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_safe_public_url(target, allowed_hosts=self.allowed_hosts):
+            raise urllib.error.URLError('blocked unsafe redirect target')
+        return super().redirect_request(req, fp, code, msg, headers, target)
 
 
 def platform_of(url):
-    """识别链接属于哪个平台（与 MusicOps 的 PLATFORMS 对齐）。"""
-    lowered = (url or '').lower()
+    """识别链接属于哪个平台（严格基于 URL hostname 白名单）。"""
+    u = (url or '').strip()
+    if not u:
+        return None
+    m = re.search(r'https?://[^\s<>"\'\u4e00-\u9fff\uff00-\uffef]+', u)
+    if m:
+        u = m.group(0)
+    host = (urllib.parse.urlparse(u).hostname or '').lower().rstrip('.')
+    if not host:
+        return None
     for platform, hosts in PLATFORM_HOSTS:
-        if any(host in lowered for host in hosts):
+        if _host_matches(host, hosts):
             return platform
     return None
 
 
 def normalize_targets(raw):
-    """MusicOps targets → 统一的 {title, artist, album, target_id, source}。"""
+    """MusicOps targets → 统一的 {title, artist, album, target_id, source}，兼容 artist 单数与 artists 复数。"""
     out = []
     for item in raw or []:
-        title = item.get('raw_title') or item.get('title') or ''
-        artists = item.get('artists') or []
-        if isinstance(artists, str):
-            artists = [artists]
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get('raw_title') or item.get('title') or '').strip()
         if not title:
             continue
-        out.append({'title': title,
-                    'artist': ' / '.join(a for a in artists if a),
-                    'album': item.get('album') or '',
-                    'target_id': item.get('target_id') or '',
-                    'source': item.get('source') or ''})
+        artists = item.get('artists') or ([item['artist']] if item.get('artist') else [])
+        if isinstance(artists, str):
+            artists = [artists]
+        norm_artists = []
+        for a in artists:
+            if isinstance(a, dict):
+                name = str(a.get('name') or '').strip()
+            else:
+                name = str(a or '').strip()
+            if name:
+                norm_artists.append(name)
+        out.append({
+            'title': title,
+            'artist': ' / '.join(norm_artists),
+            'album': str(item.get('album') or '').strip(),
+            'target_id': str(item.get('target_id') or '').strip(),
+            'source': str(item.get('source') or '').strip(),
+        })
     return out
 
 
 def resolve_short(url):
+    """安全展开已知音乐平台短链：白名单 + 非内网 IP 校验 + GET(Range: bytes=0-1023) 防 HEAD 被拒。"""
+    u = (url or '').strip()
+    if not _is_safe_public_url(u, allowed_hosts=ALLOWED_IMPORT_HOSTS):
+        return u
     try:
-        request = urllib.request.Request(url, headers={'User-Agent': UA}, method='HEAD')
-        with urllib.request.urlopen(request, timeout=12) as response:
-            return response.geturl()
-    except Exception:
-        return url
+        request = urllib.request.Request(
+            u,
+            headers={'User-Agent': UA, 'Range': 'bytes=0-1023'},
+            method='GET',
+        )
+        opener = urllib.request.build_opener(_SafeRedirectHandler(allowed_hosts=ALLOWED_IMPORT_HOSTS))
+        with opener.open(request, timeout=12) as response:
+            response.read(1024)
+            final_url = response.geturl() or u
+            if _is_safe_public_url(final_url, allowed_hosts=ALLOWED_IMPORT_HOSTS):
+                return final_url
+            return u
+    except Exception as e:
+        logger.warning('短链展开失败 %s: %s', u, e)
+        return u
 
 
 def fetch_netease(url):
     match = NETEASE_RE.search(url)
     if not match:
-        match = NETEASE_RE.search(resolve_short(url))
+        expanded = resolve_short(url)
+        match = NETEASE_RE.search(expanded)
     if not match:
-        raise AccountError('invalid_link', '这个网易云链接没有解析出歌单 id。请在网页版打开歌单后复制地址。')
+        raise AccountError('invalid_link', '这个网易云链接没有解析出歌单 id。请在网页版或 App 分享歌单链接。')
     playlist_id = match.group(1)
     headers = {'Referer': 'https://music.163.com', 'User-Agent': UA}
     data = http_json(
-        'https://music.163.com/api/v6/playlist/detail?id=%s' % playlist_id, headers=headers)
+        'https://music.163.com/api/v6/playlist/detail?id=%s' % playlist_id,
+        headers=headers,
+    )
     playlist = data.get('playlist') or {}
 
     def parse_track(track):
@@ -121,12 +299,15 @@ def fetch_netease(url):
         if not title:
             return None
         artists = [a.get('name') for a in (track.get('ar') or []) if a.get('name')]
-        return {'title': title, 'artist': ' / '.join(artists),
-                'album': (track.get('al') or {}).get('name') or '',
-                'id': str(track.get('id') or '')}
+        return {
+            'title': title,
+            'artist': ' / '.join(artists),
+            'album': (track.get('al') or {}).get('name') or '',
+            'id': str(track.get('id') or ''),
+        }
 
-    # playlist/detail 的 tracks 只有首屏（实测 4089 首的歌单只返回 6 首），
-    # 完整顺序在 trackIds；缺的用 /api/v3/song/detail?c=[{"id":..}] 分批补（每批 200，超限返回空）。
+    # playlist/detail 的 tracks 只有首屏，完整顺序在 trackIds；
+    # 缺的用 /api/v3/song/detail?c=[{"id":..}] 分批补（每批 200）。
     known = {}
     for track in playlist.get('tracks') or []:
         item = parse_track(track)
@@ -134,17 +315,24 @@ def fetch_netease(url):
             known[item['id']] = item
     ids = [str(x.get('id')) for x in (playlist.get('trackIds') or []) if x.get('id')]
     missing = [i for i in ids if i not in known]
-    # 实测该接口单次最多 200 个 ID，超过返回空数组
+    failed_chunks = 0
     for start in range(0, len(missing), 200):
         chunk = missing[start:start + 200]
         payload = json.dumps([{'id': int(i)} for i in chunk if i.isdigit()])
         try:
             detail = http_json(
-                'https://music.163.com/api/v3/song/detail?c='
-                + urllib.parse.quote(payload), headers=headers)
-        except Exception:
+                'https://music.163.com/api/v3/song/detail?c=' + urllib.parse.quote(payload),
+                headers=headers,
+            )
+        except Exception as e:
+            failed_chunks += 1
+            logger.warning('网易云歌单 %s 第 %d 批详情拉取失败: %s', playlist_id, start // 200 + 1, e)
             continue
-        for song in detail.get('songs') or []:
+        songs = detail.get('songs') or []
+        if not songs and chunk:
+            failed_chunks += 1
+            continue
+        for song in songs:
             item = parse_track(song)
             if item and item['id']:
                 known[item['id']] = item
@@ -152,31 +340,88 @@ def fetch_netease(url):
     tracks = [known[i] for i in ids if i in known] or list(known.values())
     if not tracks:
         raise AccountError('empty', '歌单是空的，或网易云拒绝了这次请求（可稍后重试）。')
-    return {'platform': 'netease', 'source_id': str(playlist_id),
-            'name': playlist.get('name') or ('网易云歌单 ' + str(playlist_id)),
-            'tracks': tracks, 'declared': playlist.get('trackCount') or len(tracks)}
+    declared = playlist.get('trackCount') or len(tracks)
+    incomplete = failed_chunks > 0
+    reason = f'网易云有 {failed_chunks} 批曲目详情拉取失败，结果可能不完整' if incomplete else ''
+    return {
+        'platform': 'netease',
+        'source_id': str(playlist_id),
+        'name': playlist.get('name') or ('网易云歌单 ' + str(playlist_id)),
+        'tracks': tracks,
+        'declared': declared,
+        'complete': not incomplete,
+        'incomplete': incomplete,
+        'reason': reason,
+    }
+
+
+def _extract_qq_playlist_id(url: str) -> str:
+    m = QQ_RE.search(url or '')
+    if m:
+        return m.group(1)
+    parsed = urllib.parse.urlparse(url or '')
+    if _host_matches(parsed.hostname or '', ('y.qq.com', 'c.y.qq.com', 'i.y.qq.com')):
+        qs = urllib.parse.parse_qs(parsed.query)
+        for k in ('id', 'disstid', 'tid'):
+            vals = qs.get(k)
+            if vals and re.fullmatch(r'\d{3,}', vals[0]):
+                return vals[0]
+    return ''
 
 
 def fetch_qq(url):
-    match = QQ_RE.search(url)
-    if not match:
-        match = QQ_RE.search(resolve_short(url))
-    if not match:
-        raise AccountError('invalid_link', '这个 QQ 音乐链接没有解析出歌单 id。请用 y.qq.com 歌单页地址。')
-    playlist_id = match.group(1)
+    playlist_id = _extract_qq_playlist_id(url)
+    if not playlist_id:
+        expanded = resolve_short(url)
+        playlist_id = _extract_qq_playlist_id(expanded)
+    if not playlist_id:
+        raise AccountError('invalid_link', '这个 QQ 音乐链接没有解析出歌单 id。请用 QQ 音乐歌单分享链接或 y.qq.com 地址。')
     tracks, declared, begin, title = [], 0, 0, ''
+    incomplete = False
+    reason = ''
+    deadline = time.monotonic() + QQ_FETCH_DEADLINE_SEC
     while begin < MAX_TRACKS:
-        body = json.dumps({'req_0': {'module': 'music.srfDissInfo.aiDissInfo',
-                                     'method': 'uniform_get_Dissinfo',
-                                     'param': {'disstid': int(playlist_id), 'enc_host_uin': '', 'tag': 1,
-                                               'userinfo': 1, 'song_begin': begin, 'song_num': 30}}}).encode()
-        data = http_json('https://u.y.qq.com/cgi-bin/musicu.fcg', data=body,
-                         headers={'Referer': 'https://y.qq.com/', 'User-Agent': UA,
-                                  'Content-Type': 'application/json'})
+        if time.monotonic() >= deadline:
+            incomplete = True
+            reason = f'QQ 音乐歌单分页拉取达到超时保护（已获取 {len(tracks)} 首）'
+            break
+        body = json.dumps({
+            'req_0': {
+                'module': 'music.srfDissInfo.aiDissInfo',
+                'method': 'uniform_get_Dissinfo',
+                'param': {
+                    'disstid': int(playlist_id),
+                    'enc_host_uin': '',
+                    'tag': 1,
+                    'userinfo': 1,
+                    'song_begin': begin,
+                    'song_num': QQ_PAGE_SIZE,
+                },
+            }
+        }).encode('utf-8')
+        try:
+            data = http_json(
+                'https://u.y.qq.com/cgi-bin/musicu.fcg',
+                data=body,
+                headers={
+                    'Referer': 'https://y.qq.com/',
+                    'User-Agent': UA,
+                    'Content-Type': 'application/json',
+                },
+                timeout=15,
+            )
+        except Exception as e:
+            if begin == 0:
+                raise AccountError('platform_error', f'QQ 音乐请求失败：{e}')
+            incomplete = True
+            reason = f'QQ 音乐后续分页拉取失败（已获取 {len(tracks)} 首）'
+            break
         result = ((data.get('req_0') or {}).get('data') or {})
         if result.get('code') not in (0, None):
             if begin == 0:
                 raise AccountError('platform_error', 'QQ 音乐没有返回这个歌单（可能已删除或需要登录）。')
+            incomplete = True
+            reason = f'QQ 音乐后续分页返回错误（已获取 {len(tracks)} 首）'
             break
         info = result.get('dirinfo') or {}
         declared = info.get('songnum') or declared
@@ -195,31 +440,51 @@ def fetch_qq(url):
             break
     if not tracks:
         raise AccountError('empty', '歌单是空的，或 QQ 音乐拒绝了这次请求。')
-    return {'platform': 'qq', 'source_id': str(playlist_id),
-            'name': title or ('QQ 歌单 ' + str(playlist_id)),
-            'tracks': tracks, 'declared': declared or len(tracks)}
+    return {
+        'platform': 'qqmusic',
+        'source_id': str(playlist_id),
+        'name': title or ('QQ 歌单 ' + str(playlist_id)),
+        'tracks': tracks,
+        'declared': declared or len(tracks),
+        'complete': not incomplete,
+        'incomplete': incomplete,
+        'reason': reason,
+    }
 
 
 def pick(songs, title, artist):
-    """标题精确 + 歌手互相包含 > 标题精确。"""
-    want_title, want_artist = norm(title), norm(artist)
+    """标题精确 + 歌手匹配；若原曲明确有歌手名，禁止盲目命中完全不同歌手的同名歌。"""
+    want_title = norm(title)
+    if not want_title:
+        return None
+    want_artist = norm(artist)
+    want_tokens = _artist_tokens(artist)
     titles = [norm(s.get('title')) for s in songs]
-    artists = [norm(s.get('artist')) for s in songs]
+    artist_lists = [_artist_tokens(s.get('artist') or '') for s in songs]
+
+    # 1. 标题精确 + 歌手互相包含（支持多歌手部分重合）
     for index, value in enumerate(titles):
-        if value and value == want_title:
-            other = artists[index]
-            if not want_artist or not other or want_artist in other or other in want_artist:
-                return songs[index]
-    for index, value in enumerate(titles):
-        if value and value == want_title:
+        if value != want_title:
+            continue
+        other_tokens = artist_lists[index]
+        if not want_artist or not other_tokens:
             return songs[index]
+        if any((wt in ot or ot in wt) for wt in want_tokens for ot in other_tokens):
+            return songs[index]
+
+    # 2. 兜底仅在原曲未提供歌手名时允许按标题命中，避免不同歌手同名歌张冠李戴
+    if not want_artist:
+        for index, value in enumerate(titles):
+            if value == want_title:
+                return songs[index]
     return None
 
 
 def search_one(client, track):
     title, artist = track['title'], track.get('artist', '')
     first = artist.split(' / ')[0].strip()
-    for query in ('%s %s' % (title, first), title):
+    queries = ('%s %s' % (title, first), title) if first else (title,)
+    for query in queries:
         try:
             result = client.call('search3', query=query, songCount=10, artistCount=0, albumCount=0)
         except Exception:
@@ -240,25 +505,155 @@ def client_for(service, uid):
     return Client(service.config.get('nav_url', 'http://127.0.0.1:4533'), user[1], user[2])
 
 
-def store_path(service):
+def _get_store_lock(path: Path) -> threading.RLock:
+    key = str(Path(path).resolve())
+    with _STORE_LOCKS_GUARD:
+        lock = _STORE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _STORE_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _locked_store(path: Path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rlock = _get_store_lock(path)
+    lock_file = path.with_name(path.name + '.lock')
+    with rlock:
+        lock_fp = None
+        try:
+            if fcntl is not None:
+                lock_fp = open(lock_file, 'a+', encoding='utf-8')
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            if lock_fp is not None:
+                try:
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    lock_fp.close()
+                except Exception:
+                    pass
+
+
+def legacy_store_path(service):
     return Path(service.config['state_dir']) / 'playlist-imports.json'
 
 
-def load_store(service):
-    path = store_path(service)
-    return path, (json.loads(path.read_text()) if path.exists() else {})
+def store_path(service, uid=None):
+    base = Path(service.config['state_dir'])
+    if uid is None or str(uid) == '':
+        return base / 'playlist-imports.json'
+    digest = hashlib.sha256(str(uid).encode('utf-8')).hexdigest()[:16]
+    return base / f'playlist-imports-{digest}.json'
+
+
+def _read_store_unlocked(path: Path):
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        logger.warning('读取导入状态文件失败 %s: %s', path, e)
+        return {}
+
+
+def _write_store_atomic_unlocked(path: Path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            dir=str(path.parent),
+            prefix=path.name + '.',
+            suffix='.tmp',
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            json.dump(data, tf, ensure_ascii=False)
+            tf.flush()
+            try:
+                os.fsync(tf.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, str(path))
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _migrate_from_legacy(service, uid, user_path: Path):
+    legacy = legacy_store_path(service)
+    if not legacy.exists() or legacy == user_path:
+        return {}
+    with _locked_store(legacy):
+        raw = _read_store_unlocked(legacy)
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    uid_str = str(uid)
+    prefix = uid_str + ':'
+    migrated = {}
+    if isinstance(raw.get(uid_str), dict):
+        migrated[uid_str] = dict(raw[uid_str])
+    sessions = {
+        k: v for k, v in (raw.get('_sessions') or {}).items()
+        if isinstance(k, str) and k.startswith(prefix)
+    }
+    pending = {
+        k: v for k, v in (raw.get('_pending') or {}).items()
+        if isinstance(k, str) and k.startswith(prefix)
+    }
+    if sessions:
+        migrated['_sessions'] = sessions
+    if pending:
+        migrated['_pending'] = pending
+    if migrated:
+        _write_store_atomic_unlocked(user_path, migrated)
+    return migrated
+
+
+def load_store(service, uid=None):
+    path = store_path(service, uid=uid)
+    with _locked_store(path):
+        if path.exists():
+            return path, _read_store_unlocked(path)
+        if uid is not None and str(uid) != '':
+            return path, _migrate_from_legacy(service, uid, path)
+        return path, {}
 
 
 def save_store(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix('.tmp')
-    temp.write_text(json.dumps(data, ensure_ascii=False))
-    temp.chmod(0o600)
-    temp.replace(path)
+    path = Path(path)
+    with _locked_store(path):
+        _write_store_atomic_unlocked(path, data)
 
 
 def session_key(uid, key):
     return str(uid) + ':' + key
+
+
+def _make_import_key(platform: str, source_id) -> str:
+    sid = str(source_id or int(time.time()))
+    key = f'{platform}:{sid}'
+    # 确保回调 acct:pl|ingest|<key> 永远不超过 Telegram 64 字节上限
+    if len(key.encode('utf-8')) > 36:
+        short_hash = hashlib.sha1(sid.encode('utf-8')).hexdigest()[:16]
+        key = f'{platform}:{short_hash}'
+    return key
 
 
 def prune(data):
@@ -274,7 +669,7 @@ def prune(data):
 
 
 def parse_via_musicops(url, platform):
-    """让 MusicOps 解析（它原生支持 10 个平台）。失败返回 None 交给本地兜底。"""
+    """让 MusicOps 解析（它原生支持多平台）。失败返回 None 交给本地兜底。"""
     try:
         import musicops_bridge
         result = musicops_bridge.resolve_playlist(url, platform='auto')
@@ -289,24 +684,26 @@ def parse_via_musicops(url, platform):
             source_id = str(item.get('source_song_id') or item.get('target_id') or '')
             if source_id:
                 break
-    return {'name': result.get('name') or None, 'tracks': tracks,
-            'declared': result.get('track_count'), 'complete': result.get('complete'),
-            'state': result.get('state'),
-            'reason': result.get('reason') or '',
-            'source_id': source_id or str(int(time.time()))}
+    return {
+        'name': result.get('name') or None,
+        'tracks': tracks,
+        'declared': result.get('track_count'),
+        'complete': result.get('complete'),
+        'state': result.get('state'),
+        'reason': result.get('reason') or '',
+        'source_id': source_id or str(int(time.time())),
+    }
 
 
 def parse_stage(service, uid, url):
-    """解析歌单并建立会话；小歌单直接一次算完。
-
-    解析优先级：MusicOps（10 平台）→ 本地（网易云 / QQ）。
-    MusicOps 返回 blocked 时仍保留已拿到的曲目，并标记 incomplete 提示用户。
-    """
+    """解析歌单并建立会话；小歌单直接一次算完。"""
     platform = platform_of(url)
     if not platform:
-        raise AccountError('unsupported',
-                           '暂不支持这个平台的链接。支持：网易云、QQ 音乐、酷狗、酷我、汽水、咪咕、'
-                           'bilibili、Apple Music、Spotify、YouTube Music。')
+        raise AccountError(
+            'unsupported',
+            '暂不支持这个平台的链接。支持：网易云、QQ 音乐、酷狗、酷我、汽水、咪咕、'
+            'bilibili、Apple Music、Spotify、YouTube Music、Deezer、Qobuz。',
+        )
 
     # 网易云 / QQ 本地解析（秒级，不占 MusicOps 串行队列）；其余平台走 MusicOps。
     playlist = None
@@ -314,121 +711,191 @@ def parse_stage(service, uid, url):
     if platform == 'netease':
         try:
             playlist = fetch_netease(url)
-        except Exception:
+        except Exception as e:
+            logger.warning('本地解析网易云歌单失败，回退 MusicOps: %s', e)
             playlist = None
     elif platform == 'qqmusic':
         try:
             playlist = fetch_qq(url)
-        except Exception:
+        except Exception as e:
+            logger.warning('本地解析 QQ 音乐歌单失败，回退 MusicOps: %s', e)
             playlist = None
     if not playlist:
         playlist = parse_via_musicops(url, platform)
         origin = 'musicops'
     if not playlist:
         import musicops_bridge
-        if platform in musicops_bridge.ENGINE_SOURCE:
-            raise AccountError('need_login:' + platform,
-                               '这个歌单需要先登录平台账号，登录后可继续解析。')
-        raise AccountError('parse_failed',
-                           'MusicOps 暂时没能解析这个歌单（可能正在处理入库任务，队列被占用）。'
-                           '请稍后重试。')
+        engine_source = getattr(musicops_bridge, 'ENGINE_SOURCE', {}) or {}
+        if platform in engine_source:
+            raise AccountError(
+                'need_login:' + platform,
+                '这个歌单需要先登录平台账号，登录后可继续解析。',
+            )
+        raise AccountError(
+            'parse_failed',
+            'MusicOps 暂时没能解析这个歌单（可能正在处理入库任务，队列被占用，或歌单未公开）。请稍后重试。',
+        )
     tracks = playlist['tracks'][:MAX_TRACKS]
     if not playlist.get('name'):
-        # MusicOps 的 targets 不含歌单名，用 ID 兜底
         playlist['name'] = ('%s 歌单 %s' % (platform, playlist.get('source_id', ''))).strip()
-    key = platform + ':' + str(playlist.get('source_id') or int(time.time()))
-    path, data = load_store(service)
-    session = {
-        'name': playlist['name'], 'platform': platform, 'source_id': playlist.get('source_id'),
-        'tracks': tracks, 'matched': [], 'missing_targets': [], 'cursor': 0,
-        'at': time.time(), 'origin': origin,
-    }
-    data.setdefault('_sessions', {})[session_key(uid, key)] = session
-    prune(data)
-    save_store(path, data)
+    key = _make_import_key(platform, playlist.get('source_id'))
+    path = store_path(service, uid=uid)
+    with _locked_store(path):
+        data = _read_store_unlocked(path) if path.exists() else _migrate_from_legacy(service, uid, path)
+        session = {
+            'name': playlist['name'],
+            'platform': platform,
+            'source_id': playlist.get('source_id'),
+            'tracks': tracks,
+            'matched': [],
+            'missing_targets': [],
+            'missing_all': [],
+            'cursor': 0,
+            'at': time.time(),
+            'origin': origin,
+            'incomplete': bool(playlist.get('complete') is False or playlist.get('incomplete')),
+            'reason': playlist.get('reason') or '',
+        }
+        data.setdefault('_sessions', {})[session_key(uid, key)] = session
+        prune(data)
+        _write_store_atomic_unlocked(path, data)
 
-    info = {'key': key, 'name': playlist['name'], 'platform': platform,
-            'total': len(tracks), 'declared': playlist.get('declared'),
-            'truncated': len(playlist['tracks']) > MAX_TRACKS,
-            'incomplete': bool(playlist.get('complete') is False),
-            'reason': playlist.get('reason') or '', 'origin': origin,
-            'batches': max(1, math.ceil(len(tracks) / BATCH_SIZE)), 'complete': False}
+    info = {
+        'key': key,
+        'name': playlist['name'],
+        'platform': platform,
+        'total': len(tracks),
+        'declared': playlist.get('declared'),
+        'truncated': len(playlist['tracks']) > MAX_TRACKS,
+        'incomplete': bool(playlist.get('complete') is False or playlist.get('incomplete')),
+        'reason': playlist.get('reason') or '',
+        'origin': origin,
+        'batches': max(1, math.ceil(len(tracks) / BATCH_SIZE)),
+        'complete': False,
+    }
     if len(tracks) <= BATCH_SIZE:
         batch = match_stage(service, uid, key)
         result = finalize_stage(service, uid, key, info)
-        result['missing'] = batch.get('missing') or []
+        if batch.get('missing'):
+            result['missing'] = (batch.get('missing') or [])[:20]
         return result
     return info
 
 
 def match_stage(service, uid, key, batch=BATCH_SIZE):
-    """匹配下一批，累积到会话，返回本批统计。"""
-    path, data = load_store(service)
-    session = (data.get('_sessions') or {}).get(session_key(uid, key))
+    """匹配下一批，累积到会话，返回本批统计。采用短临界区读/合并写避免覆盖并发更新。"""
+    skey = session_key(uid, key)
+    path, data = load_store(service, uid=uid)
+    session = (data.get('_sessions') or {}).get(skey)
     if not session:
         raise AccountError('expired', '这次导入已过期，请重新发送歌单链接。')
-    tracks = session['tracks']
-    start, end = session['cursor'], min(session['cursor'] + batch, len(tracks))
-    client = client_for(service, uid)
+    tracks = list(session.get('tracks') or [])
+    start = int(session.get('cursor') or 0)
+    end = min(start + batch, len(tracks))
     chunk = tracks[start:end]
+
+    client = client_for(service, uid)
     with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
         results = list(pool.map(lambda t: search_one(client, t), chunk))
+
     matched, missing = [], []
     for track, hit in zip(chunk, results):
         if hit:
-            matched.append({'id': hit['id'], 'title': hit.get('title', ''),
-                            'artist': hit.get('artist', ''), 'album': hit.get('album', '')})
+            matched.append({
+                'id': hit['id'],
+                'title': hit.get('title', ''),
+                'artist': hit.get('artist', ''),
+                'album': hit.get('album', ''),
+            })
         else:
             missing.append(track)
-    session['matched'].extend(matched)
-    session.setdefault('missing_targets', []).extend(
-        [t for t in missing if t.get('target_id')])
-    session.setdefault('missing_all', []).extend(missing)
-    session['cursor'] = end
-    session['at'] = time.time()
-    save_store(path, data)
-    index = int(math.ceil(end / float(batch)))
-    return {'key': key, 'index': index, 'batches': max(1, math.ceil(len(tracks) / float(batch))),
-            'processed': len(chunk), 'matched': len(matched), 'missing': missing,
-            'cursor': end, 'total': len(tracks),
-            'cumulative_matched': len(session['matched'])}
+
+    # 耗时匹配结束后重新持锁读取最新状态再合并保存，绝不拿旧快照覆盖并发写入
+    with _locked_store(path):
+        latest = _read_store_unlocked(path)
+        cur_session = (latest.get('_sessions') or {}).get(skey)
+        if not cur_session:
+            raise AccountError('expired', '这次导入已过期，请重新发送歌单链接。')
+        cur_session.setdefault('matched', []).extend(matched)
+        cur_session.setdefault('missing_targets', []).extend(
+            [t for t in missing if t.get('target_id')]
+        )
+        cur_session.setdefault('missing_all', []).extend(missing)
+        cur_session['cursor'] = max(int(cur_session.get('cursor') or 0), end)
+        cur_session['at'] = time.time()
+        cumulative_matched = len(cur_session['matched'])
+        final_cursor = cur_session['cursor']
+        _write_store_atomic_unlocked(path, latest)
+
+    index = int(math.ceil(final_cursor / float(batch))) if batch else 1
+    return {
+        'key': key,
+        'index': index,
+        'batches': max(1, math.ceil(len(tracks) / float(batch))),
+        'processed': len(chunk),
+        'matched': len(matched),
+        'missing': missing,
+        'cursor': final_cursor,
+        'total': len(tracks),
+        'cumulative_matched': cumulative_matched,
+    }
 
 
 def finalize_stage(service, uid, key, info=None):
-    """把会话里的匹配结果落到 pending，返回给 bot 渲染的预览。"""
-    path, data = load_store(service)
-    sessions = data.get('_sessions') or {}
-    session = sessions.get(session_key(uid, key))
-    if not session:
-        raise AccountError('expired', '这次导入已过期，请重新发送歌单链接。')
-    matched = session['matched']
-    missing_targets = session.get('missing_targets') or []
-    data.setdefault('_pending', {})[session_key(uid, key)] = {
-        'name': session['name'], 'matched': [m['id'] for m in matched],
-        'missing_targets': [t.get('target_id') for t in missing_targets if t.get('target_id')],
-        'missing_tracks': missing_targets[:200],
-        'missing_all': (session.get('missing_all') or [])[:500],
-        'total': len(session['tracks']), 'at': time.time()}
-    sessions.pop(session_key(uid, key), None)
-    mine = data.get(uid) or {}
-    previous = mine.get(key)
-    total = len(session['tracks'])
+    """把会话里的匹配结果落到 pending，返回给 bot 渲染的预览（始终保留前 20 首缺失示例）。"""
+    skey = session_key(uid, key)
+    uid_str = str(uid)
+    path = store_path(service, uid=uid)
+    with _locked_store(path):
+        data = _read_store_unlocked(path) if path.exists() else _migrate_from_legacy(service, uid, path)
+        sessions = data.get('_sessions') or {}
+        session = sessions.get(skey)
+        if not session:
+            raise AccountError('expired', '这次导入已过期，请重新发送歌单链接。')
+        matched = session.get('matched') or []
+        missing_targets = session.get('missing_targets') or []
+        missing_all_list = (session.get('missing_all') or [])[:MAX_INGEST]
+        total = len(session.get('tracks') or [])
+        data.setdefault('_pending', {})[skey] = {
+            'name': session['name'],
+            'matched': [m['id'] for m in matched],
+            'missing_targets': [t.get('target_id') for t in missing_targets if t.get('target_id')],
+            'missing_tracks': missing_targets[:200],
+            'missing_all': missing_all_list,
+            'total': total,
+            'at': time.time(),
+        }
+        sessions.pop(skey, None)
+        mine = data.get(uid_str) or {}
+        previous = mine.get(key)
+        prune(data)
+        _write_store_atomic_unlocked(path, data)
+
     missing_total = max(0, total - len(matched))
-    prune(data)
-    save_store(path, data)
-    missing_all_list = (session.get('missing_all') or [])[:500]
     target_id_count = len([x for x in missing_targets if x.get('target_id')])
-    result = {'key': key, 'name': session['name'], 'platform': session['platform'],
-              'origin': session.get('origin') or '',
-              'total': total, 'matched_count': len(matched), 'missing_count': missing_total,
-              'missing': [], 'complete': True,
-              'ingestible': min(MAX_INGEST, target_id_count or len(missing_all_list)),
-              'existing': ({'name': previous.get('name'), 'count': previous.get('count'),
-                            'at': previous.get('at')} if previous else None)}
+    result = {
+        'key': key,
+        'name': session['name'],
+        'platform': session['platform'],
+        'origin': session.get('origin') or '',
+        'total': total,
+        'matched_count': len(matched),
+        'missing_count': missing_total,
+        'missing': missing_all_list[:20],
+        'complete': True,
+        'ingestible': min(MAX_INGEST, len(missing_all_list) or target_id_count),
+        'existing': (
+            {'name': previous.get('name'), 'count': previous.get('count'), 'at': previous.get('at')}
+            if previous else None
+        ),
+    }
     if info:
         result['truncated'] = info.get('truncated', False)
         result['incomplete'] = info.get('incomplete', False)
         result['reason'] = info.get('reason', '')
+    elif session.get('incomplete'):
+        result['incomplete'] = True
+        result['reason'] = session.get('reason') or ''
     return result
 
 
@@ -438,7 +905,7 @@ def dedupe_by_plex(config, song_ids):
     if not path.exists():
         return song_ids, 0
     try:
-        projection = json.loads(path.read_text())
+        projection = json.loads(path.read_text(encoding='utf-8'))
     except Exception:
         return song_ids, 0
     nav_tracks = projection.get('nav_tracks') or {}
@@ -457,11 +924,25 @@ def dedupe_by_plex(config, song_ids):
     return out, len(song_ids) - len(out)
 
 
+def _tracks_to_lines(tracks) -> list:
+    lines = []
+    for tr in tracks or []:
+        if not isinstance(tr, dict):
+            continue
+        art = str(tr.get('artist') or '').strip()
+        ttl = str(tr.get('title') or '').strip()
+        if ttl:
+            lines.append(f'{art} - {ttl}' if art else ttl)
+    return lines
+
+
 def apply_stage(service, uid, key, mode):
-    """按用户选择写入。mode=overwrite 覆盖原歌单，mode=new 新建。"""
+    """按用户选择写入。mode=overwrite 覆盖原歌单，mode=new 新建。超过 200 首分批写入避免超时。"""
     key = str(key or '')
-    path, data = load_store(service)
-    pending = (data.get('_pending') or {}).get(session_key(uid, key))
+    uid_str = str(uid)
+    skey = session_key(uid, key)
+    path, data = load_store(service, uid=uid)
+    pending = (data.get('_pending') or {}).get(skey)
     if not pending:
         raise AccountError('expired', '这次匹配结果已过期，请重新发送歌单链接。')
     songs = [str(x) for x in (pending.get('matched') or []) if x]
@@ -471,10 +952,14 @@ def apply_stage(service, uid, key, mode):
     songs, removed = dedupe_by_plex(service.config, songs)
     if not songs:
         raise AccountError('empty', '去重后没有可写入的歌曲。')
-    mine = data.get(uid) or {}
+
+    mine = data.get(uid_str) or {}
     previous = mine.get(key) or {}
     client = client_for(service, uid)
-    args = {'name': name, 'songId': songs, 'public': 'false'}
+
+    # 分批写入 Navidrome：首批最多 WRITE_BATCH_SIZE(200) 首 createPlaylist，后续分批 updatePlaylist 追加
+    first_chunk = songs[:WRITE_BATCH_SIZE]
+    args = {'name': name, 'songId': first_chunk, 'public': 'false'}
     playlist_id = previous.get('nav_id') if mode == 'overwrite' else None
     if playlist_id:
         args['playlistId'] = playlist_id
@@ -483,6 +968,12 @@ def apply_stage(service, uid, key, mode):
     new_id = playlist.get('id')
     if not new_id:
         raise AccountError('write_failed', 'Navidrome 没有确认歌单写入，请稍后重试。')
+
+    for offset in range(WRITE_BATCH_SIZE, len(songs), WRITE_BATCH_SIZE):
+        chunk = songs[offset:offset + WRITE_BATCH_SIZE]
+        if chunk:
+            client.call('updatePlaylist', playlistId=new_id, songIdToAdd=chunk)
+
     # 显式锁定为「仅创建者可见」：既符合用户预期，也是 library_sync 同步到 Plex 的前提。
     try:
         client.call('updatePlaylist', playlistId=new_id, public='false')
@@ -490,105 +981,162 @@ def apply_stage(service, uid, key, mode):
         pass
     actual = client.call('getPlaylist', id=new_id).get('playlist') or {}
     entries = [x.get('id') for x in (actual.get('entry') or [])]
-    mine[key] = {'nav_id': new_id, 'name': actual.get('name') or name, 'count': len(entries),
-                 'source_name': name, 'at': time.time(), 'mode': mode, 'deduped': removed}
-    data[uid] = mine
-    save_store(path, data)
-    # 若该迁移歌单有缺失曲目，自动在后台提交给 MusicOps 下载补齐（Qobuz 优先 → 流媒体回退 → 全量刮削）
+
+    with _locked_store(path):
+        latest = _read_store_unlocked(path)
+        latest_mine = latest.get(uid_str) or {}
+        latest_mine[key] = {
+            'nav_id': new_id,
+            'name': actual.get('name') or name,
+            'count': len(entries),
+            'source_name': name,
+            'at': time.time(),
+            'mode': mode,
+            'deduped': removed,
+        }
+        latest[uid_str] = latest_mine
+        latest_pending = (latest.get('_pending') or {}).get(skey) or pending
+        _write_store_atomic_unlocked(path, latest)
+
+    # 若该迁移歌单有缺失曲目，异步提交给 MusicOps 补齐（上限 AUTO_FILL_LIMIT=500 首）；
+    # 仅在后台真正提交成功后再持锁更新 auto_enqueued=True，失败记日志且保留下次重试能力。
     auto_queued = 0
-    miss_all = (pending.get('missing_all') or [])[:200]
-    if miss_all and not pending.get('auto_enqueued') and not pending.get('ingested'):
-        lines = []
-        for tr in miss_all:
-            art = str(tr.get('artist') or '').strip()
-            ttl = str(tr.get('title') or '').strip()
-            if ttl:
-                lines.append(f'{art} - {ttl}' if art else ttl)
+    miss_all = (latest_pending.get('missing_all') or latest_pending.get('missing_tracks') or [])[:AUTO_FILL_LIMIT]
+    if miss_all and not latest_pending.get('auto_enqueued') and not latest_pending.get('ingested'):
+        lines = _tracks_to_lines(miss_all)
         if lines:
-            pending['auto_enqueued'] = True
-            save_store(path, data)
-            auto_queued = len(lines)
-            def _bg_fill(pl_name=name, track_lines=lines):
-                try:
-                    import musicops_bridge
-                    musicops_bridge._save_and_enqueue_lines(f'[补齐]{pl_name}', track_lines, 'import', subscribe=False, interval_hours=24)
-                except Exception:
-                    pass
-            import threading
-            threading.Thread(target=_bg_fill, daemon=True).start()
-    return {'nav_id': new_id, 'name': actual.get('name') or name, 'count': len(entries),
-            'mode': mode, 'deduped': removed, 'verified': entries[:5] == songs[:5],
-            'auto_queued_missing': auto_queued}
+            should_launch = False
+            with _AUTO_FILL_GUARD:
+                if skey not in _AUTO_FILL_INFLIGHT:
+                    _AUTO_FILL_INFLIGHT.add(skey)
+                    should_launch = True
+            if should_launch:
+                auto_queued = len(lines)
+
+                def _bg_fill(pl_name=name, track_lines=lines, store_p=path, pending_key=skey):
+                    try:
+                        import musicops_bridge
+                        musicops_bridge._save_and_enqueue_lines(
+                            f'[补齐]{pl_name}',
+                            track_lines,
+                            'import',
+                            subscribe=False,
+                            interval_hours=24,
+                            complete_album=False,
+                        )
+                        with _locked_store(store_p):
+                            cur = _read_store_unlocked(store_p)
+                            p_item = (cur.get('_pending') or {}).get(pending_key)
+                            if isinstance(p_item, dict):
+                                p_item['auto_enqueued'] = True
+                                p_item['auto_enqueued_at'] = time.time()
+                                p_item['auto_enqueued_count'] = len(track_lines)
+                                _write_store_atomic_unlocked(store_p, cur)
+                    except Exception as err:
+                        logger.warning('后台自动补齐缺失曲目失败 %s: %s', pending_key, err)
+                    finally:
+                        with _AUTO_FILL_GUARD:
+                            _AUTO_FILL_INFLIGHT.discard(pending_key)
+
+                threading.Thread(target=_bg_fill, daemon=True).start()
+
+    return {
+        'nav_id': new_id,
+        'name': actual.get('name') or name,
+        'count': len(entries),
+        'mode': mode,
+        'deduped': removed,
+        'verified': entries[:5] == songs[:5],
+        'auto_queued_missing': auto_queued,
+        'auto_fill_limit': AUTO_FILL_LIMIT,
+    }
 
 
 def ingest_stage(service, uid, key):
-    """把本次缺失的曲目提交到 MusicOps 的 playlist 入库流程。"""
+    """把本次缺失的曲目统一通过 musicops_bridge._save_and_enqueue_lines 提交到 MusicOps 入库流程。"""
     import musicops_bridge
-    path, data = load_store(service)
-    pending = (data.get('_pending') or {}).get(session_key(uid, key))
+    skey = session_key(uid, key)
+    path, data = load_store(service, uid=uid)
+    pending = (data.get('_pending') or {}).get(skey)
     if not pending:
         raise AccountError('expired', '这次导入已过期，请重新发送歌单链接。')
-    ids = [x for x in (pending.get('missing_targets') or []) if x]
-    if ids:
-        if len(ids) > MAX_INGEST:
-            ids = ids[:MAX_INGEST]
-        try:
-            result = musicops_bridge.submit_workflow(ids)
-        except Exception as error:
-            raise AccountError('musicops', '提交 MusicOps 失败：%s' % str(error)[:160])
-        submitted_count = len(ids)
-    else:
-        miss_all = (pending.get('missing_all') or [])[:MAX_INGEST]
-        lines = []
-        for tr in miss_all:
-            art = str(tr.get('artist') or '').strip()
-            ttl = str(tr.get('title') or '').strip()
-            if ttl:
-                lines.append(f'{art} - {ttl}' if art else ttl)
-        if not lines:
-            raise AccountError('empty', '这次没有可提交的缺失曲目。')
-        pl_name = str(pending.get('name') or '导入歌单')[:120]
-        try:
-            result = musicops_bridge._save_and_enqueue_lines(f'[补齐]{pl_name}', lines, 'import', subscribe=False, interval_hours=24)
-        except Exception as error:
-            raise AccountError('musicops', '提交 MusicOps 失败：%s' % str(error)[:160])
-        submitted_count = len(lines)
-    pending['ingested'] = {'count': submitted_count, 'at': time.time()}
-    save_store(path, data)
-    return {'submitted': submitted_count,
-            'scene': 'playlist',
-            'detail': str(result)[:300]}
+
+    miss_items = (pending.get('missing_all') or pending.get('missing_tracks') or [])[:MAX_INGEST]
+    lines = _tracks_to_lines(miss_items)
+    if not lines:
+        raise AccountError('empty', '这次没有可提交的缺失曲目。')
+    pl_name = str(pending.get('name') or '导入歌单')[:120]
+    try:
+        result = musicops_bridge._save_and_enqueue_lines(
+            f'[补齐]{pl_name}',
+            lines,
+            'import',
+            subscribe=False,
+            interval_hours=24,
+            complete_album=False,
+        )
+    except Exception as error:
+        raise AccountError('musicops', '提交 MusicOps 失败：%s' % str(error)[:160])
+
+    submitted_count = len(lines)
+    with _locked_store(path):
+        latest = _read_store_unlocked(path)
+        cur_pending = (latest.get('_pending') or {}).get(skey)
+        if isinstance(cur_pending, dict):
+            cur_pending['ingested'] = {'count': submitted_count, 'at': time.time()}
+            _write_store_atomic_unlocked(path, latest)
+    return {
+        'submitted': submitted_count,
+        'scene': 'playlist',
+        'detail': str(result)[:300],
+    }
 
 
 def qr_create_stage(platform):
-    """转发生成平台登录二维码。"""
+    """转发生成平台登录二维码（若底层 bridge 未实现则友好提示在网页端登录）。"""
     import musicops_bridge
+    fn = getattr(musicops_bridge, 'engine_qr_create', None)
+    if not callable(fn):
+        raise AccountError('unsupported', '当前版本暂不支持聊天内扫码/Cookie 登录，请直接在 MusicOps 网页端完成登录。')
     try:
-        result = musicops_bridge.engine_qr_create(platform)
+        result = fn(platform)
     except Exception as error:
         raise AccountError('qr_failed', str(error)[:160])
-    return {'image': result.get('image') or '', 'session_id': result.get('session_id') or '',
-            'url': result.get('url') or '', 'platform': platform}
+    return {
+        'image': result.get('image') or '',
+        'session_id': result.get('session_id') or '',
+        'url': result.get('url') or '',
+        'platform': platform,
+    }
 
 
 def qr_poll_stage(platform, session_id):
-    """转发扫码状态查询。"""
+    """转发扫码状态查询（若底层 bridge 未实现则友好提示在网页端登录）。"""
     import musicops_bridge
+    fn = getattr(musicops_bridge, 'engine_qr_poll', None)
+    if not callable(fn):
+        raise AccountError('unsupported', '当前版本暂不支持聊天内扫码/Cookie 登录，请直接在 MusicOps 网页端完成登录。')
     try:
-        result = musicops_bridge.engine_qr_poll(platform, session_id)
+        result = fn(platform, session_id)
     except Exception as error:
         raise AccountError('poll_failed', str(error)[:160])
-    return {'status': result.get('status') or '', 'saved': bool(result.get('saved')),
-            'message': result.get('message') or ''}
+    return {
+        'status': result.get('status') or '',
+        'saved': bool(result.get('saved')),
+        'message': result.get('message') or '',
+    }
 
 
 def cookie_stage(platform, cookie):
-    """粘贴 Cookie 登录（仅扫码不可用的平台，如 Apple Music）。"""
+    """粘贴 Cookie 登录（若底层 bridge 未实现则友好提示在网页端登录）。"""
     import musicops_bridge
+    fn = getattr(musicops_bridge, 'engine_save_cookie', None)
+    if not callable(fn):
+        raise AccountError('unsupported', '当前版本暂不支持聊天内扫码/Cookie 登录，请直接在 MusicOps 网页端完成登录。')
     if not cookie or len(cookie) > 50000:
         raise AccountError('invalid', 'Cookie 内容为空或过长。')
     try:
-        result = musicops_bridge.engine_save_cookie(platform, cookie)
+        result = fn(platform, cookie)
     except Exception as error:
         raise AccountError('cookie_failed', str(error)[:160])
     return {'saved': bool(result.get('saved')), 'message': result.get('message') or '已保存'}
@@ -597,7 +1145,7 @@ def cookie_stage(platform, cookie):
 def handle(service, tg, data):
     stage = str(data.get('stage') or 'parse')
     row = service.row(tg)
-    uid, username = row['nav_id'], row['nav_username']
+    uid = row['nav_id']
     if stage == 'parse':
         return parse_stage(service, uid, str(data.get('url', '')))
     if stage == 'match':
@@ -616,7 +1164,7 @@ def handle(service, tg, data):
     if stage == 'save_cookie':
         return cookie_stage(str(data.get('platform', '')), str(data.get('cookie', '')))
     if stage == 'history':
-        _, store = load_store(service)
-        items = sorted((store.get(uid) or {}).values(), key=lambda x: -x.get('at', 0))[:10]
+        _, store = load_store(service, uid=uid)
+        items = sorted((store.get(str(uid)) or {}).values(), key=lambda x: -x.get('at', 0))[:10]
         return {'items': [{'name': i.get('name'), 'count': i.get('count'), 'at': i.get('at')} for i in items]}
     raise AccountError('invalid', '未知的导入操作。')

@@ -1,4 +1,4 @@
-﻿"""Private, loopback-only Telegram account gateway. No Navidrome passwords are stored."""
+"""Private, loopback-only Telegram account gateway. No Navidrome passwords are stored."""
 from __future__ import annotations
 import contextlib
 import hashlib
@@ -25,11 +25,23 @@ from daily import accounts as nav_credentials, save_state
 LOG = logging.getLogger('music-account')
 USERNAME = re.compile(r'^[A-Za-z0-9_.-]{3,32}$')
 EMAIL = re.compile(r'^[^\s@<>]{1,64}@[^\s@<>]+\.[^\s@<>]+$')
+MIN_SECRET_LENGTH = 8
+MAX_REQUEST_BODY_BYTES = 65536
+
 
 class AccountError(Exception):
     def __init__(self, code, message):
         self.code, self.message = code, message
         super().__init__(code)
+
+
+def validate_secret(config):
+    """校验 account_api_secret 非空且长度不低于 8 字符，避免空密钥裸奔。"""
+    secret = str((config or {}).get('account_api_secret') or '').strip()
+    if len(secret) < MIN_SECRET_LENGTH:
+        raise ValueError(f'account_api_secret 不能为空且长度至少为 {MIN_SECRET_LENGTH} 个字符')
+    return secret
+
 
 def request_json(url, method='GET', data=None, headers=None, form=False):
     h = dict(headers or {})
@@ -41,6 +53,7 @@ def request_json(url, method='GET', data=None, headers=None, form=False):
     with urllib.request.urlopen(req, timeout=25) as response:
         raw = response.read(4 * 1024 * 1024)
     return json.loads(raw) if raw.strip() else {}
+
 
 def join_link(document):
     """Use only the invitation URL/token Plex actually returned, never an access token."""
@@ -56,6 +69,7 @@ def join_link(document):
             return 'https://plex.tv/servers/shared_servers/accept?' + urllib.parse.urlencode({'invite_token': token}), True
     return 'https://app.plex.tv/desktop/#!/settings/manage-library-access', False
 
+
 class Gateway:
     def __init__(self, config):
         self.config = config
@@ -70,9 +84,9 @@ class Gateway:
             row = db.execute('SELECT id,user_name,is_admin,token_epoch FROM user WHERE ' +
                              ('id=?' if user_id else 'user_name=? COLLATE NOCASE'), (user_id or username,)).fetchone()
         if row:
-            user=dict(row)
+            user = dict(row)
             with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True)) as db:
-                user['library_access']=bool(user['is_admin'] or db.execute('SELECT 1 FROM user_library WHERE user_id=? LIMIT 1',(user['id'],)).fetchone())
+                user['library_access'] = bool(user['is_admin'] or db.execute('SELECT 1 FROM user_library WHERE user_id=? LIMIT 1', (user['id'],)).fetchone())
             return user
         return None
 
@@ -106,8 +120,17 @@ class Gateway:
             return self._admin
 
     def native_admin(self, path, method='GET', data=None):
-        return request_json(self.config.get('nav_url', 'http://127.0.0.1:4533') + '/api/' + path,
-                            method, data, {'X-ND-Authorization': 'Bearer ' + self.admin_token()})
+        url = self.config.get('nav_url', 'http://127.0.0.1:4533') + '/api/' + path
+        try:
+            return request_json(url, method, data, {'X-ND-Authorization': 'Bearer ' + self.admin_token()})
+        except urllib.error.HTTPError as error:
+            if error.code != 401:
+                raise
+            # Navidrome 重启或令牌失效时清空缓存并自动重登重试一次
+            with self._lock:
+                self._admin = None
+                self._admin_at = 0
+            return request_json(url, method, data, {'X-ND-Authorization': 'Bearer ' + self.admin_token()})
 
     def native_create(self, username, password):
         result = self.native_admin('user', 'POST', {'userName': username, 'name': username,
@@ -181,10 +204,10 @@ class Gateway:
         existing = next((n for n in shares.iter() if (n.get('userID') or n.get('userId') or n.get('user_id')) == str(plex_id)
                          or (n.get('email') or n.get('invitedEmail') or '').casefold() == email.casefold()), None)
         # Reuse a pending invitation. No repeated email after a lost response or button double-click.
-        has_music = existing is not None and ((existing.get('allLibraries') or '').lower() in ('1','true') or any(n.get('key') == str(self.config.get('section',1)) and n.get('shared') in ('1','true') for n in existing))
+        has_music = existing is not None and ((existing.get('allLibraries') or '').lower() in ('1', 'true') or any(n.get('key') == str(self.config.get('section', 1)) and n.get('shared') in ('1', 'true') for n in existing))
         if existing is not None and has_music:
             url, specific = join_link(existing)
-            return {'join_url': url, 'specific_join_url': specific, 'email_sent': False, 'existing_invitation': True,'access_already_granted':bool((existing.get('acceptedAt') or '').strip())}
+            return {'join_url': url, 'specific_join_url': specific, 'email_sent': False, 'existing_invitation': True, 'access_already_granted': bool((existing.get('acceptedAt') or '').strip())}
         cloud = self.plex_xml('https://plex.tv/api/servers/' + machine, owner)
         wanted = {str(self.config.get('section', 1))}
         section_ids = {int(n.get('id')) for n in cloud.iter() if n.tag.lower() == 'section' and n.get('key') in wanted and n.get('id')}
@@ -205,19 +228,24 @@ class Gateway:
         except urllib.error.HTTPError as error:
             if error.code == 429:
                 raise AccountError('plex_rate_limit', 'Plex 暂时限制邀请频率，请稍后再试；不会自动重复发送邮件。') from None
-            if error.code in (400,403,409,422):
-                LOG.warning('Plex sharing rejected: HTTP %s method %s; authorized identity retained',error.code,method)
-                message='Plex 已核对你的注册账号，但暂未接受音乐库共享请求。授权进度已保留，请先检查是否已有邀请，再重试。'
-                if error.code==403:message='Plex 已核对你的账号，但服务器的共享请求被拒绝。请联系管理员检查服务器共享权限或邀请额度，无需重新注册账号。'
-                if error.code==409:message='Plex 提示已有共享或邀请记录，请先检查官方邀请页面并接受，再检查绑定；不会重复发送邮件。'
-                raise AccountError('plex_invite_rejected',message) from None
+            if error.code in (400, 403, 409, 422):
+                LOG.warning('Plex sharing rejected: HTTP %s method %s; authorized identity retained', error.code, method)
+                message = 'Plex 已核对你的注册账号，但暂未接受音乐库共享请求。授权进度已保留，请先检查是否已有邀请，再重试。'
+                if error.code == 403:
+                    message = 'Plex 已核对你的账号，但服务器的共享请求被拒绝。请联系管理员检查服务器共享权限或邀请额度，无需重新注册账号。'
+                if error.code == 409:
+                    message = 'Plex 提示已有共享或邀请记录，请先检查官方邀请页面并接受，再检查绑定；不会重复发送邮件。'
+                raise AccountError('plex_invite_rejected', message) from None
             raise
         url, specific = join_link(response)
-        return {'join_url': url, 'specific_join_url': specific, 'email_sent': method=='POST', 'existing_invitation': existing is not None, 'updated_share': method=='PUT'}
+        return {'join_url': url, 'specific_join_url': specific, 'email_sent': method == 'POST', 'existing_invitation': existing is not None, 'updated_share': method == 'PUT'}
+
 
 class AccountService:
-    def __init__(self, config, gateway=None):
+    def __init__(self, config, gateway=None, require_secret=False):
         self.config = config
+        if require_secret and not config.get('allow_insecure_secret'):
+            validate_secret(config)
         self.db_path = Path(config['account_db'])
         self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.gateway = gateway or Gateway(config)
@@ -229,19 +257,26 @@ class AccountService:
                 plex_id TEXT UNIQUE, plex_username TEXT, plex_email TEXT, plex_auth_enc TEXT,
                 server_token_enc TEXT, plex_verified_at REAL, pair_state TEXT, pair_error TEXT);
               CREATE TABLE IF NOT EXISTS pins (tg_id INTEGER PRIMARY KEY, email TEXT, client TEXT,
-                pin_id TEXT, code TEXT, expires REAL, auth_enc TEXT, invite_json TEXT, invite_at REAL, checked_at REAL DEFAULT 0);
+                pin_id TEXT, code TEXT, expires REAL, auth_enc TEXT, invite_json TEXT, invite_at REAL,
+                checked_at REAL DEFAULT 0, rejected TEXT);
               CREATE TABLE IF NOT EXISTS registrations (tg_id INTEGER PRIMARY KEY, username TEXT UNIQUE COLLATE NOCASE, created_at REAL, completed INTEGER DEFAULT 0);
               CREATE TABLE IF NOT EXISTS failures (tg_id INTEGER PRIMARY KEY, window REAL, attempts INTEGER);
               CREATE TABLE IF NOT EXISTS jobs (key TEXT PRIMARY KEY,value REAL);
               CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT,tg_id INTEGER,kind TEXT,delivered INTEGER DEFAULT 0,
                 UNIQUE(tg_id,kind));
             ''')
-            if 'checked_at' not in {r[1] for r in db.execute('PRAGMA table_info(pins)')}:
+            pin_cols = {r[1] for r in db.execute('PRAGMA table_info(pins)')}
+            if 'checked_at' not in pin_cols:
                 db.execute('ALTER TABLE pins ADD COLUMN checked_at REAL DEFAULT 0')
+            if 'rejected' not in pin_cols:
+                db.execute('ALTER TABLE pins ADD COLUMN rejected TEXT')
             if 'completed' not in {r[1] for r in db.execute('PRAGMA table_info(registrations)')}:
                 db.execute('ALTER TABLE registrations ADD COLUMN completed INTEGER DEFAULT 0')
                 db.execute('UPDATE registrations SET completed=1 WHERE tg_id IN (SELECT tg_id FROM accounts WHERE nav_id IS NOT NULL)')
-        self.db_path.chmod(0o600)
+        try:
+            self.db_path.chmod(0o600)
+        except OSError:
+            pass
 
     def db(self):
         db = sqlite3.connect(self.db_path, timeout=10)
@@ -263,16 +298,31 @@ class AccountService:
             except sqlite3.IntegrityError:
                 raise AccountError('claimed', '这个账号已绑定到另一个 Telegram 用户，请联系管理员核对。') from None
 
-    def throttle(self, tg_id):
+    def check_throttle(self, tg_id):
         now = time.time()
         with self.db() as db:
             row = db.execute('SELECT * FROM failures WHERE tg_id=?', (tg_id,)).fetchone()
             if row and now - row['window'] < 600 and row['attempts'] >= 6:
                 raise AccountError('rate_limit', '验证尝试过多，请 10 分钟后再试。')
+
+    def record_failure(self, tg_id):
+        now = time.time()
+        with self.db() as db:
+            row = db.execute('SELECT * FROM failures WHERE tg_id=?', (tg_id,)).fetchone()
             if row and now - row['window'] < 600:
                 db.execute('UPDATE failures SET attempts=attempts+1 WHERE tg_id=?', (tg_id,))
             else:
                 db.execute('INSERT OR REPLACE INTO failures VALUES (?,?,1)', (tg_id, now))
+
+    def clear_throttle(self, tg_id):
+        with self.db() as db:
+            db.execute('DELETE FROM failures WHERE tg_id=?', (tg_id,))
+
+    def throttle(self, tg_id, record=True):
+        """区分检查与计次：record=False 仅检查限流，record=True 同时记录一次尝试。"""
+        self.check_throttle(tg_id)
+        if record:
+            self.record_failure(tg_id)
 
     def signup(self, tg_id, username, password):
         if not USERNAME.fullmatch(username) or not 8 <= len(password) <= 128:
@@ -280,54 +330,78 @@ class AccountService:
         row = self.row(tg_id)
         if row.get('nav_id'):
             raise AccountError('already_bound', '已经绑定 Navidrome，无需重复注册；/status 查看。')
-        self.throttle(tg_id)
-        with self.db() as db:
-            journal = db.execute('SELECT username FROM registrations WHERE tg_id=?', (tg_id,)).fetchone()
-            if journal and journal[0].casefold() != username.casefold():
-                raise AccountError('signup_pending', '上次注册尚未确认，请用 /login 登录之前填写的用户名，或联系管理员。')
-            existed = self.gateway.native_user(username=username)
-            if existed and not journal:
-                raise AccountError('name_taken', '该用户名已存在。已有账号请 /login，或换一个用户名注册。')
-            try:
-                db.execute('INSERT OR IGNORE INTO registrations(tg_id,username,created_at) VALUES (?,?,?)', (tg_id, username, time.time()))
-                owned = db.execute('SELECT username FROM registrations WHERE tg_id=?', (tg_id,)).fetchone()
-                if owned is None or owned[0].casefold() != username.casefold():
-                    raise AccountError('name_taken', '该用户名正在注册，请换一个用户名。')
-            except sqlite3.IntegrityError:
-                raise AccountError('name_taken', '该用户名正在注册，请换一个用户名。') from None
-        if not existed:
-            self.gateway.native_create(username, password)
-        user = self.gateway.native_login(username, password)
-        if user.get('is_admin'):
-            raise AccountError('signup_role', '注册权限校验未通过，请联系管理员。')
-        self.gateway.native_libraries(user['id'])
-        user=self.gateway.native_user(user_id=user['id'])
-        if not user.get('library_access',True):
-            raise AccountError('library_permission','账号已创建，但音乐库授权未完成，请稍后 /login navi 恢复。')
-        with self.db() as db:db.execute('UPDATE registrations SET completed=1 WHERE tg_id=?',(tg_id,))
-        self.patch(tg_id, nav_id=user['id'], nav_username=user['user_name'], nav_epoch=user.get('token_epoch', 0), pair_state='pending', pair_error=None)
-        self.trigger_daily()
-        self.commit_pair(tg_id)
-        return self.status(tg_id)
+        self.throttle(tg_id, record=False)
+        try:
+            with self.db() as db:
+                journal = db.execute('SELECT username FROM registrations WHERE tg_id=?', (tg_id,)).fetchone()
+                if journal and journal[0].casefold() != username.casefold():
+                    raise AccountError('signup_pending', '上次注册尚未确认，请用 /login 登录之前填写的用户名，或联系管理员。')
+                existed = self.gateway.native_user(username=username)
+                if existed and not journal:
+                    raise AccountError('name_taken', '该用户名已存在。已有账号请 /login，或换一个用户名注册。')
+                try:
+                    db.execute('INSERT OR IGNORE INTO registrations(tg_id,username,created_at) VALUES (?,?,?)', (tg_id, username, time.time()))
+                    owned = db.execute('SELECT username FROM registrations WHERE tg_id=?', (tg_id,)).fetchone()
+                    if owned is None or owned[0].casefold() != username.casefold():
+                        raise AccountError('name_taken', '该用户名正在注册，请换一个用户名。')
+                except sqlite3.IntegrityError:
+                    raise AccountError('name_taken', '该用户名正在注册，请换一个用户名。') from None
+            if not existed:
+                try:
+                    self.gateway.native_create(username, password)
+                except Exception:
+                    # 建号失败时二次确认远端未落库，则回滚 registrations 占位记录，避免锁死重试
+                    created = None
+                    try:
+                        created = self.gateway.native_user(username=username)
+                    except Exception:
+                        created = None
+                    if not created:
+                        with self.db() as db:
+                            db.execute('DELETE FROM registrations WHERE tg_id=? AND completed=0', (tg_id,))
+                    raise
+            user = self.gateway.native_login(username, password)
+            if user.get('is_admin'):
+                raise AccountError('signup_role', '注册权限校验未通过，请联系管理员。')
+            self.gateway.native_libraries(user['id'])
+            user = self.gateway.native_user(user_id=user['id'])
+            if not user.get('library_access', True):
+                raise AccountError('library_permission', '账号已创建，但音乐库授权未完成，请稍后 /login navi 恢复。')
+            with self.db() as db:
+                db.execute('UPDATE registrations SET completed=1 WHERE tg_id=?', (tg_id,))
+            self.patch(tg_id, nav_id=user['id'], nav_username=user['user_name'], nav_epoch=user.get('token_epoch', 0), pair_state='pending', pair_error=None)
+            self.clear_throttle(tg_id)
+            self.trigger_daily()
+            self.commit_pair(tg_id)
+            return self.status(tg_id)
+        except Exception:
+            self.record_failure(tg_id)
+            raise
 
     def login(self, tg_id, username, password):
-        self.throttle(tg_id)
-        user = self.gateway.native_login(username, password)
-        old = self.row(tg_id)
-        if old.get('nav_id') and old['nav_id'] != user['id']:
-            raise AccountError('already_bound', '已绑定另一个 Navidrome 账号。为避免串号，请联系管理员处理改绑。')
-        with self.db() as db:
-            registered = db.execute('SELECT username,completed FROM registrations WHERE tg_id=?', (tg_id,)).fetchone()
-        if registered and not registered['completed'] and registered[0].casefold() == username.casefold() and not user.get('is_admin'):
-            self.gateway.native_libraries(user['id'])
-            user=self.gateway.native_user(user_id=user['id'])
-            with self.db() as db:db.execute('UPDATE registrations SET completed=1 WHERE tg_id=?',(tg_id,))
-        if not user.get('library_access',True):
-            raise AccountError('library_permission','该 Navidrome 账号没有音乐库权限，请联系管理员恢复；重新登录不会擅自开通权限。')
-        self.patch(tg_id, nav_id=user['id'], nav_username=user['user_name'], nav_epoch=user.get('token_epoch', 0), pair_state='pending', pair_error=None)
-        self.trigger_daily()
-        self.commit_pair(tg_id)
-        return self.status(tg_id)
+        self.throttle(tg_id, record=False)
+        try:
+            user = self.gateway.native_login(username, password)
+            old = self.row(tg_id)
+            if old.get('nav_id') and old['nav_id'] != user['id']:
+                raise AccountError('already_bound', '已绑定另一个 Navidrome 账号。为避免串号，请联系管理员处理改绑。')
+            with self.db() as db:
+                registered = db.execute('SELECT username,completed FROM registrations WHERE tg_id=?', (tg_id,)).fetchone()
+            if registered and not registered['completed'] and registered[0].casefold() == username.casefold() and not user.get('is_admin'):
+                self.gateway.native_libraries(user['id'])
+                user = self.gateway.native_user(user_id=user['id'])
+                with self.db() as db:
+                    db.execute('UPDATE registrations SET completed=1 WHERE tg_id=?', (tg_id,))
+            if not user.get('library_access', True):
+                raise AccountError('library_permission', '该 Navidrome 账号没有音乐库权限，请联系管理员恢复；重新登录不会擅自开通权限。')
+            self.patch(tg_id, nav_id=user['id'], nav_username=user['user_name'], nav_epoch=user.get('token_epoch', 0), pair_state='pending', pair_error=None)
+            self.clear_throttle(tg_id)
+            self.trigger_daily()
+            self.commit_pair(tg_id)
+            return self.status(tg_id)
+        except Exception:
+            self.record_failure(tg_id)
+            raise
 
     def plex_start(self, tg_id, email, restart=False):
         email = email.strip()
@@ -336,29 +410,46 @@ class AccountService:
         if self.row(tg_id).get('plex_id') and (self.row(tg_id).get('plex_verified_at') or 0) >= 0:
             raise AccountError('already_bound', 'Plex 已绑定。/status 查看当前账号。')
         if not restart:
-            with self.db() as db:existing=db.execute('SELECT * FROM pins WHERE tg_id=?',(tg_id,)).fetchone()
-            if existing and existing['email'].casefold()==email.casefold() and existing['expires']>time.time():
-                pin=dict(existing)
-                if pin.get('auth_enc'):return self.plex_confirm(tg_id,confirm=False)
-                return {'email':pin['email'],'oauth_url':self.pin_url(pin),'expires_in':int(pin['expires']-time.time()),'state':'authorize_plex','reused':True}
-        self.throttle(tg_id)
-        client = 'MusicOps-TG-' + str(uuid.uuid4())
-        pin = self.gateway.pin_start(client)
-        expires = time.time() + min(int(pin.get('expiresIn') or 900), 1800)
-        with self.db() as db:
-            db.execute('INSERT OR REPLACE INTO pins(tg_id,email,client,pin_id,code,expires) VALUES (?,?,?,?,?,?)',
-                       (tg_id, email, client, str(pin['id']), pin['code'], expires))
-            db.execute("DELETE FROM events WHERE tg_id=? AND kind IN ('plex_authorized','plex_bound')",(tg_id,))
-        url = 'https://app.plex.tv/auth#?' + urllib.parse.urlencode({
-            'clientID': client, 'code': pin['code'], 'context[device][product]': 'MusicOps Telegram',
-            'forwardUrl': 'https://t.me/' + self.config.get('bot_username', 'your_musicops_bot')})
-        return {'email': email, 'oauth_url': url, 'expires_in': int(expires - time.time()), 'state': 'authorize_plex'}
+            with self.db() as db:
+                existing = db.execute('SELECT * FROM pins WHERE tg_id=?', (tg_id,)).fetchone()
+            if existing and not existing['rejected'] and existing['email'].casefold() == email.casefold() and existing['expires'] > time.time():
+                pin = dict(existing)
+                if pin.get('auth_enc'):
+                    return self.plex_confirm(tg_id, confirm=False)
+                return {'email': pin['email'], 'oauth_url': self.pin_url(pin), 'expires_in': int(pin['expires'] - time.time()), 'state': 'authorize_plex', 'reused': True}
+        self.throttle(tg_id, record=False)
+        try:
+            client = 'MusicOps-TG-' + str(uuid.uuid4())
+            pin = self.gateway.pin_start(client)
+            expires = time.time() + min(int(pin.get('expiresIn') or 900), 1800)
+            with self.db() as db:
+                db.execute('INSERT OR REPLACE INTO pins(tg_id,email,client,pin_id,code,expires,rejected) VALUES (?,?,?,?,?,?,NULL)',
+                           (tg_id, email, client, str(pin['id']), pin['code'], expires))
+                db.execute("DELETE FROM events WHERE tg_id=? AND kind IN ('plex_authorized','plex_bound')", (tg_id,))
+            self.clear_throttle(tg_id)
+            url = 'https://app.plex.tv/auth#?' + urllib.parse.urlencode({
+                'clientID': client, 'code': pin['code'], 'context[device][product]': 'MusicOps Telegram',
+                'forwardUrl': 'https://t.me/' + self.config.get('bot_username', 'your_musicops_bot')})
+            return {'email': email, 'oauth_url': url, 'expires_in': int(expires - time.time()), 'state': 'authorize_plex'}
+        except Exception:
+            self.record_failure(tg_id)
+            raise
+
+    @staticmethod
+    def _rejected_pin_error(reason):
+        if reason == 'plex_email_mismatch':
+            return AccountError('plex_email_mismatch', '授权的 Plex 账号邮箱与填写的不同。请先在浏览器退出错误的 Plex 账号，再点「重开官方授权链接」登录正确账号，或更改填写的邮箱。旧链接不能切换到另一个账号。')
+        if reason == 'claimed':
+            return AccountError('claimed', '该 Plex 账号已经绑定其他 Telegram 用户，请联系管理员核对。')
+        return AccountError(str(reason or 'plex_rejected'), '当前 Plex 授权已终止，请点「重开官方授权链接」重新开始。')
 
     def pin(self, tg_id):
         with self.db() as db:
             row = db.execute('SELECT * FROM pins WHERE tg_id=?', (tg_id,)).fetchone()
         if not row:
             raise AccountError('no_plex_flow', '请先 /login 选择 Plex 并填写邮箱。')
+        if row['rejected']:
+            raise self._rejected_pin_error(row['rejected'])
         if row['expires'] < time.time() and not row['auth_enc']:
             raise AccountError('plex_expired', 'Plex 授权链接已过期，请 /login plex 重新开始。')
         return dict(row)
@@ -372,16 +463,21 @@ class AccountService:
             return None, None
         user = self.gateway.plex_user(token)
         if (user.get('email') or '').casefold() != pin['email'].casefold():
-            raise AccountError('plex_email_mismatch', '授权的 Plex 账号邮箱与填写的不同。请先在浏览器退出错误的 Plex 账号，再点「重开官方授权链接」登录正确账号，或更改填写的邮箱。旧链接不能切换到另一个账号。')
+            # 标记该 PIN 已拒绝，终止后台每 20 秒的无效轮询
+            with self.db() as db:
+                db.execute("UPDATE pins SET rejected='plex_email_mismatch' WHERE tg_id=?", (tg_id,))
+            raise self._rejected_pin_error('plex_email_mismatch')
         if user.get('confirmed') is False:
             raise AccountError('plex_email_unverified', '请先完成 Plex 的邮箱验证，然后返回重试。')
         with self.db() as db:
             claimed = db.execute('SELECT tg_id FROM accounts WHERE plex_id=? AND tg_id<>?', (str(user['id']), tg_id)).fetchone()
         if claimed:
-            raise AccountError('claimed', '该 Plex 账号已经绑定其他 Telegram 用户，请联系管理员核对。')
+            with self.db() as db:
+                db.execute("UPDATE pins SET rejected='claimed' WHERE tg_id=?", (tg_id,))
+            raise self._rejected_pin_error('claimed')
         encrypted = encrypt_token(self.config, 'tg:' + str(tg_id), token)
         with self.db() as db:
-            db.execute('UPDATE pins SET auth_enc=?,expires=? WHERE tg_id=?', (encrypted, time.time() + 86400, tg_id))
+            db.execute('UPDATE pins SET auth_enc=?,expires=?,rejected=NULL WHERE tg_id=?', (encrypted, time.time() + 86400, tg_id))
         return user, token
 
     def plex_confirm(self, tg_id, confirm=False):
@@ -392,7 +488,7 @@ class AccountService:
         user, token = self.authorize_plex(tg_id, pin)
         if not token:
             return {'state': 'authorization_pending', 'message': '暂未收到这条链接对应的 Plex 授权。请重新打开当前授权链接，使用填写邮箱对应的账号登录；官网若直接返回，不一定会再弹确认框，后台会继续检查。',
-                    'oauth_url':self.pin_url(pin),'email':pin['email']}
+                    'oauth_url': self.pin_url(pin), 'email': pin['email']}
         access = self.gateway.server_token(token)
         if access:
             self.patch(tg_id, plex_id=str(user['id']), plex_username=user.get('username') or user.get('title') or user['email'],
@@ -401,6 +497,7 @@ class AccountService:
                        pair_state='pending', pair_error=None)
             with self.db() as db:
                 db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,))
+            self.clear_throttle(tg_id)
             self.commit_pair(tg_id)
             return self.status(tg_id)
         if pin.get('invite_json'):
@@ -417,8 +514,8 @@ class AccountService:
             db.execute('UPDATE pins SET invite_json=? WHERE tg_id=?', (json.dumps(invitation), tg_id))
         return {'state': 'invitation_pending', 'email': pin['email'], **invitation}
 
-    def pin_url(self,pin):
-        return 'https://app.plex.tv/auth#?' + urllib.parse.urlencode({'clientID':pin['client'],'code':pin['code'],'context[device][product]':'MusicOps Telegram','forwardUrl':'https://t.me/'+self.config.get('bot_username','your_musicops_bot')})
+    def pin_url(self, pin):
+        return 'https://app.plex.tv/auth#?' + urllib.parse.urlencode({'clientID': pin['client'], 'code': pin['code'], 'context[device][product]': 'MusicOps Telegram', 'forwardUrl': 'https://t.me/' + self.config.get('bot_username', 'your_musicops_bot')})
 
     def unbind(self, tg_id, target='all'):
         target = str(target or 'all').strip().lower()
@@ -440,12 +537,13 @@ class AccountService:
             raise AccountError('not_bound', '当前没有可解绑的对应账号。')
         if old_nav_id:
             with self.integration_lock() as held:
-                if held:
-                    stored = load_bindings(self.config)
-                    entry = stored.get(old_nav_id)
-                    if entry and (not old_plex_id or str(entry.get('plex_id')) == str(old_plex_id) or entry.get('provenance') == 'telegram_oauth_verified'):
-                        stored.pop(old_nav_id, None)
-                        save_bindings(self.config, stored)
+                if not held:
+                    raise AccountError('busy', '后台同步正在运行，请几秒后再重试解绑。')
+                stored = load_bindings(self.config)
+                entry = stored.get(old_nav_id)
+                if entry and (not old_plex_id or str(entry.get('plex_id')) == str(old_plex_id) or entry.get('provenance') == 'telegram_oauth_verified'):
+                    stored.pop(old_nav_id, None)
+                    save_bindings(self.config, stored)
         with self.db() as db:
             if target == 'navi':
                 db.execute(
@@ -473,9 +571,10 @@ class AccountService:
     def status(self, tg_id, validate=False):
         row = self.row(tg_id)
         native = self.gateway.native_user(user_id=row['nav_id']) if row.get('nav_id') else None
-        if native and native['user_name']!=row.get('nav_username'):
-            self.patch(tg_id,nav_username=native['user_name']);row['nav_username']=native['user_name']
-        nav_ok = bool(native and native.get('library_access',True) and native.get('token_epoch', 0) == (row.get('nav_epoch') or 0))
+        if native and native['user_name'] != row.get('nav_username'):
+            self.patch(tg_id, nav_username=native['user_name'])
+            row['nav_username'] = native['user_name']
+        nav_ok = bool(native and native.get('library_access', True) and native.get('token_epoch', 0) == (row.get('nav_epoch') or 0))
         plex_ok = bool(row.get('plex_id') and row.get('server_token_enc') and (row.get('plex_verified_at') or 0) >= 0)
         if plex_ok and nav_ok and validate and time.time() - (row.get('plex_verified_at') or 0) > 300:
             access = decrypt_token(self.config, 'tg:' + str(tg_id), row['server_token_enc'])
@@ -484,7 +583,7 @@ class AccountService:
                 self.patch(tg_id, plex_verified_at=time.time())
             else:
                 self.patch(tg_id, plex_verified_at=-1)
-        return {'state': 'accounts', 'navi': {'bound': nav_ok, 'username': row.get('nav_username'), 'access_removed': bool(native and not native.get('library_access',True))},
+        return {'state': 'accounts', 'navi': {'bound': nav_ok, 'username': row.get('nav_username'), 'access_removed': bool(native and not native.get('library_access', True))},
                 'plex': {'bound': plex_ok, 'username': row.get('plex_username'), 'email': row.get('plex_email')},
                 'ready': bool(nav_ok and plex_ok and row.get('pair_state') != 'conflict'),
                 'pair_pending': bool(nav_ok and plex_ok and row.get('pair_state') != 'linked'),
@@ -494,29 +593,30 @@ class AccountService:
         row = self.row(tg_id)
         if not row.get('nav_id') or not row.get('plex_id') or not row.get('server_token_enc'):
             return False
-        stored=load_bindings(self.config)
-        if (stored.get(row['nav_id']) and str(stored[row['nav_id']]['plex_id'])!=row['plex_id']) or any(k!=row['nav_id'] and str(v['plex_id'])==row['plex_id'] for k,v in stored.items()):
-            self.patch(tg_id,pair_state='conflict',pair_error='现有两端关联与本次账号不同，请联系管理员核对；不会覆盖已有关联。')
+        stored = load_bindings(self.config)
+        if (stored.get(row['nav_id']) and str(stored[row['nav_id']]['plex_id']) != str(row['plex_id'])) or any(k != row['nav_id'] and str(v['plex_id']) == str(row['plex_id']) for k, v in stored.items()):
+            self.patch(tg_id, pair_state='conflict', pair_error='现有两端关联与本次账号不同，请联系管理员核对；不会覆盖已有关联。')
             return False
         with self.integration_lock() as held:
             if not held:
                 # Identity verification and song access do not wait for recommendation I/O.
                 if self.status(tg_id)['ready']:
-                    with self.db() as db:db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'binding_complete')",(tg_id,))
+                    with self.db() as db:
+                        db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'binding_complete')", (tg_id,))
                 return False
             stored = load_bindings(self.config)
             old = stored.get(row['nav_id'])
-            if (old and str(old['plex_id']) != row['plex_id']) or any(
-                    key != row['nav_id'] and str(value['plex_id']) == row['plex_id'] for key, value in stored.items()):
+            if (old and str(old['plex_id']) != str(row['plex_id'])) or any(
+                    key != row['nav_id'] and str(value['plex_id']) == str(row['plex_id']) for key, value in stored.items()):
                 self.patch(tg_id, pair_state='conflict', pair_error='现有两端关联与本次账号不同，请联系管理员核对；不会覆盖已有关联。')
                 return False
             token = decrypt_token(self.config, 'tg:' + str(tg_id), row['server_token_enc'])
-            stored[row['nav_id']] = {'plex_id': row['plex_id'], 'plex_name': row['plex_username'],
+            stored[row['nav_id']] = {'plex_id': str(row['plex_id']), 'plex_name': row['plex_username'],
                 'token_enc': encrypt_token(self.config, row['nav_id'], token), 'provenance': 'telegram_oauth_verified'}
             save_bindings(self.config, stored)
             if old is None:
                 path = Path(self.config['state_dir']) / 'daily-playlists.json'
-                state = json.loads(path.read_text()) if path.exists() else {}
+                state = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
                 if row['nav_id'] in state:
                     state[row['nav_id']]['needs_regeneration'] = True
                     save_state(path, state)
@@ -529,7 +629,7 @@ class AccountService:
     @contextlib.contextmanager
     def integration_lock(self):
         import fcntl
-        with open(Path(self.config['state_dir']) / 'integration.lock', 'a') as handle:
+        with open(Path(self.config['state_dir']) / 'integration.lock', 'a', encoding='utf-8') as handle:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -546,18 +646,21 @@ class AccountService:
                 db.execute("INSERT OR REPLACE INTO jobs VALUES ('daily_requested',?)", (time.time(),))
 
     def start_requested_daily(self):
-        if not self.config.get('trigger_daily', True): return
+        if not self.config.get('trigger_daily', True):
+            return
         with self.db() as db:
-            row=db.execute("SELECT value FROM jobs WHERE key='daily_requested'").fetchone()
-            previous=db.execute("SELECT value FROM jobs WHERE key='daily_last_start'").fetchone()
-        if row is None or (previous and time.time()-previous[0]<120):return
-        state=subprocess.run(['systemctl','show','navidrome-daily.service','-p','ActiveState','--value'],capture_output=True,text=True,timeout=5)
-        if state.returncode or state.stdout.strip() in ('active','activating','deactivating'):return
-        result=subprocess.run(['systemctl','start','--no-block','navidrome-daily.service'],capture_output=True,timeout=5)
-        if result.returncode==0:
+            row = db.execute("SELECT value FROM jobs WHERE key='daily_requested'").fetchone()
+            previous = db.execute("SELECT value FROM jobs WHERE key='daily_last_start'").fetchone()
+        if row is None or (previous and time.time() - previous[0] < 120):
+            return
+        state = subprocess.run(['systemctl', 'show', 'navidrome-daily.service', '-p', 'ActiveState', '--value'], capture_output=True, text=True, timeout=5)
+        if state.returncode or state.stdout.strip() in ('active', 'activating', 'deactivating'):
+            return
+        result = subprocess.run(['systemctl', 'start', '--no-block', 'navidrome-daily.service'], capture_output=True, timeout=5)
+        if result.returncode == 0:
             with self.db() as db:
-                db.execute("DELETE FROM jobs WHERE key='daily_requested' AND value=?",(row[0],))
-                db.execute("INSERT OR REPLACE INTO jobs VALUES ('daily_last_start',?)",(time.time(),))
+                db.execute("DELETE FROM jobs WHERE key='daily_requested' AND value=?", (row[0],))
+                db.execute("INSERT OR REPLACE INTO jobs VALUES ('daily_last_start',?)", (time.time(),))
 
     def action(self, tg_id, action, data):
         if action == 'events':
@@ -571,45 +674,60 @@ class AccountService:
         with self.locks[tg_id % len(self.locks)]:
             from account_extras import ACTIONS, dispatch
             if action in ACTIONS:
-                return dispatch(self,tg_id,action,data)
+                return dispatch(self, tg_id, action, data)
             if action == 'cancel':
-                with self.db() as db: db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,))
+                with self.db() as db:
+                    db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,))
                 return {'cancelled': True}
             if action == 'daily':
                 status = self.status(tg_id)
                 if not status['navi']['bound']:
                     raise AccountError('binding_required', '先注册或登录 Navidrome，才能查看自己的每日推荐。')
-                row = self.row(tg_id);path = Path(self.config['state_dir']) / 'daily-playlists.json'
-                state = json.loads(path.read_text()) if path.exists() else {}
+                row = self.row(tg_id)
+                path = Path(self.config['state_dir']) / 'daily-playlists.json'
+                state = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
                 record = state.get(row['nav_id'], {})
-                return {'name': '每日推荐 · '+row['nav_username'], 'date': record.get('date'),
-                        'count': record.get('count',0), 'plex_ready': record.get('plex') == 'published_private'}
-            if action == 'signup': return self.signup(tg_id, str(data.get('username', '')).strip(), str(data.get('password', '')))
-            if action == 'login': return self.login(tg_id, str(data.get('username', '')).strip(), str(data.get('password', '')))
-            if action == 'unbind': return self.unbind(tg_id, data.get('target', 'all'))
-            if action == 'plex_start': return self.plex_start(tg_id, str(data.get('email', '')))
+                return {'name': '每日推荐 · ' + row['nav_username'], 'date': record.get('date'),
+                        'count': record.get('count', 0), 'plex_ready': record.get('plex') == 'published_private'}
+            if action == 'signup':
+                return self.signup(tg_id, str(data.get('username', '')).strip(), str(data.get('password', '')))
+            if action == 'login':
+                return self.login(tg_id, str(data.get('username', '')).strip(), str(data.get('password', '')))
+            if action == 'unbind':
+                return self.unbind(tg_id, data.get('target', 'all'))
+            if action == 'plex_start':
+                return self.plex_start(tg_id, str(data.get('email', '')))
             if action == 'plex_restart':
-                with self.db() as db:pin=db.execute('SELECT email FROM pins WHERE tg_id=?',(tg_id,)).fetchone()
-                if not pin:raise AccountError('no_plex_flow','请 /login plex 重新填写邮箱。')
-                return self.plex_start(tg_id,pin['email'],restart=True)
+                with self.db() as db:
+                    pin = db.execute('SELECT email FROM pins WHERE tg_id=?', (tg_id,)).fetchone()
+                if not pin:
+                    raise AccountError('no_plex_flow', '请 /login plex 重新填写邮箱。')
+                return self.plex_start(tg_id, pin['email'], restart=True)
             if action == 'plex_confirm':
-                result=self.plex_confirm(tg_id, data.get('confirm') is True)
+                result = self.plex_confirm(tg_id, data.get('confirm') is True)
                 if result.get('state') not in ('authorization_pending',):
-                    with self.db() as db:db.execute("INSERT INTO events(tg_id,kind,delivered) VALUES (?,'plex_authorized',1) ON CONFLICT(tg_id,kind) DO UPDATE SET delivered=1",(tg_id,))
+                    with self.db() as db:
+                        db.execute("INSERT INTO events(tg_id,kind,delivered) VALUES (?,'plex_authorized',1) ON CONFLICT(tg_id,kind) DO UPDATE SET delivered=1", (tg_id,))
                 return result
             if action == 'status':
                 row = self.row(tg_id)
-                if row.get('pair_state') == 'pending': self.commit_pair(tg_id)
+                if row.get('pair_state') == 'pending':
+                    self.commit_pair(tg_id)
                 return self.status(tg_id)
             if action == 'gate':
-                if self.row(tg_id).get('pair_state')=='pending':self.commit_pair(tg_id)
+                if self.row(tg_id).get('pair_state') == 'pending':
+                    self.commit_pair(tg_id)
                 result = self.status(tg_id, validate=True)
                 if not result['ready']:
-                    message=result.get('pair_error')
-                    if not message and result['navi'].get('access_removed'):message='Navidrome 音乐库权限已被撤回，请联系管理员恢复。'
-                    if not message and not result['navi']['bound'] and result['navi'].get('username'):message='Navidrome 登录验证已失效，请 /login navi 重新登录。'
-                    if not message and not result['plex']['bound'] and result['plex'].get('username'):message='Plex 音乐库授权已失效，请 /login plex 重新授权或接收邀请。'
-                    if not message and result.get('pair_pending'):message='两端已验证，正在建立同步关联，完成后会自动通知。/status 可查看进度。'
+                    message = result.get('pair_error')
+                    if not message and result['navi'].get('access_removed'):
+                        message = 'Navidrome 音乐库权限已被撤回，请联系管理员恢复。'
+                    if not message and not result['navi']['bound'] and result['navi'].get('username'):
+                        message = 'Navidrome 登录验证已失效，请 /login navi 重新登录。'
+                    if not message and not result['plex']['bound'] and result['plex'].get('username'):
+                        message = 'Plex 音乐库授权已失效，请 /login plex 重新授权或接收邀请。'
+                    if not message and result.get('pair_pending'):
+                        message = '两端已验证，正在建立同步关联，完成后会自动通知。/status 可查看进度。'
                     raise AccountError('binding_required', message or '点歌前请先完成 Navidrome 和 Plex 两端绑定。/login 可分别绑定，/signup 可注册 Navidrome。')
                 return result
             if action == 'services':
@@ -622,46 +740,74 @@ class AccountService:
     def work_pending(self):
         # Only already-confirmed invitations are checked automatically; never send an invitation here.
         with self.db() as db:
-            pins=[r[0] for r in db.execute('SELECT tg_id FROM pins WHERE expires>? AND coalesce(checked_at,0)<? ORDER BY checked_at LIMIT 4',(time.time(),time.time()-20))]
+            pins = [r[0] for r in db.execute(
+                'SELECT tg_id FROM pins WHERE expires>? AND coalesce(checked_at,0)<? AND rejected IS NULL ORDER BY checked_at LIMIT 4',
+                (time.time(), time.time() - 20),
+            )]
         for tg_id in pins:
             try:
-                with self.locks[tg_id%len(self.locks)]:
-                    with self.db() as db:db.execute('UPDATE pins SET checked_at=? WHERE tg_id=?',(time.time(),tg_id))
-                    result=self.plex_confirm(tg_id,confirm=False)
-                    if result.get('state')=='confirm_invitation':
-                        with self.db() as db:db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'plex_authorized')",(tg_id,))
-                    elif result.get('state')=='accounts' and result.get('plex',{}).get('bound') and not result.get('ready'):
-                        with self.db() as db:db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'plex_bound')",(tg_id,))
-            except Exception as error:LOG.warning('Invitation acceptance check deferred: %s',type(error).__name__)
+                with self.locks[tg_id % len(self.locks)]:
+                    with self.db() as db:
+                        db.execute('UPDATE pins SET checked_at=? WHERE tg_id=?', (time.time(), tg_id))
+                    result = self.plex_confirm(tg_id, confirm=False)
+                    if result.get('state') == 'confirm_invitation':
+                        with self.db() as db:
+                            db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'plex_authorized')", (tg_id,))
+                    elif result.get('state') == 'accounts' and result.get('plex', {}).get('bound') and not result.get('ready'):
+                        with self.db() as db:
+                            db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'plex_bound')", (tg_id,))
+            except Exception as error:
+                LOG.warning('Invitation acceptance check deferred: %s', type(error).__name__)
         with self.db() as db:
             ids = [r[0] for r in db.execute("SELECT tg_id FROM accounts WHERE pair_state='pending' AND nav_id IS NOT NULL AND plex_id IS NOT NULL")]
         for tg_id in ids:
             try:
-                with self.locks[tg_id % len(self.locks)]: self.commit_pair(tg_id)
+                with self.locks[tg_id % len(self.locks)]:
+                    self.commit_pair(tg_id)
             except Exception as error:
                 LOG.warning('Deferred account link: %s', type(error).__name__)
         self.start_requested_daily()
 
+
 class DatabaseContext:
-    def __init__(self, db): self.db = db
-    def __enter__(self): return self.db
+    def __init__(self, db):
+        self.db = db
+
+    def __enter__(self):
+        return self.db
+
     def __exit__(self, kind, value, trace):
         try:
-            if kind: self.db.rollback()
-            else: self.db.commit()
-        finally: self.db.close()
+            if kind:
+                self.db.rollback()
+            else:
+                self.db.commit()
+        finally:
+            self.db.close()
+
 
 class Handler(BaseHTTPRequestHandler):
     service: AccountService
-    def log_message(self, *args): pass
+
+    def log_message(self, *args):
+        pass
+
     def do_POST(self):
-        if self.path != '/account' or not hmac.compare_digest(self.headers.get('Authorization', '').encode(), ('Bearer ' + self.service.config['account_api_secret']).encode()):
+        secret = str(self.service.config.get('account_api_secret') or '').strip()
+        if (
+            self.path != '/account'
+            or len(secret) < MIN_SECRET_LENGTH
+            or not hmac.compare_digest(self.headers.get('Authorization', '').encode(), ('Bearer ' + secret).encode())
+        ):
             return self.reply(401, {'ok': False, 'message': 'Unauthorized'})
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if not 0 < length <= 16384: return self.reply(413, {'ok': False, 'message': 'Request too large'})
-            data = json.loads(self.rfile.read(length));tg_id = int(data.get('tg_id', 0))
-            if not 0 < tg_id < 2**53: raise AccountError('identity', '无法确认 Telegram 身份。')
+            if not 0 < length <= MAX_REQUEST_BODY_BYTES:
+                return self.reply(413, {'ok': False, 'message': 'Request too large'})
+            data = json.loads(self.rfile.read(length))
+            tg_id = int(data.get('tg_id', 0))
+            if not 0 < tg_id < 2**53:
+                raise AccountError('identity', '无法确认 Telegram 身份。')
             result = self.service.action(tg_id, data.get('action'), data)
             self.reply(200, {'ok': True, **result})
         except AccountError as error:
@@ -678,27 +824,39 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(502, {'ok': False, 'code': 'upstream_http', 'message': f'上游接口返回 HTTP {error.code}（{getattr(error, "reason", "请求失败")}），请稍后重试或换用其他链接/关键词。'})
                 return
             self.reply(503, {'ok': False, 'code': 'temporary', 'message': f'账号服务暂时未完成（{type(error).__name__}），请稍后重试或 /status 查看进度。'})
+
     def reply(self, code, payload):
         body = json.dumps(payload, ensure_ascii=False).encode()
         try:
-            self.send_response(code);self.send_header('Content-Type', 'application/json; charset=utf-8')
-            self.send_header('Content-Length', str(len(body)));self.end_headers();self.wfile.write(body)
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         except BrokenPipeError:
             pass
 
+
 def main():
     import sys
-    config = json.loads(Path(sys.argv[1]).read_text())
-    service = AccountService(config)
+    config = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+    validate_secret(config)
+    service = AccountService(config, require_secret=True)
     Handler.service = service
+
     def maintain():
         while True:
-            try: service.work_pending()
-            except Exception as error: LOG.warning('Account maintenance deferred: %s', type(error).__name__)
+            try:
+                service.work_pending()
+            except Exception as error:
+                LOG.warning('Account maintenance deferred: %s', type(error).__name__)
             time.sleep(20)
+
     threading.Thread(target=maintain, daemon=True).start()
     server = ThreadingHTTPServer(('127.0.0.1', int(config.get('account_port', 4538))), Handler)
     server.daemon_threads = True
     server.serve_forever()
-if __name__ == '__main__': main()
 
+
+if __name__ == '__main__':
+    main()

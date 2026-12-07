@@ -56,7 +56,7 @@ class Client:
         self.secret = os.environ.get('ACCOUNT_API_KEY', '')
     def call(self, uid, action, **data):
         try:
-            tmo = 180 if action in ('musicops_sub', 'playlist_import') else 45
+            tmo = 300 if action in ('musicops_sub', 'playlist_import') else 45
             r = requests.post(self.url, json={'tg_id': uid, 'action': action, **data},
                               headers={'Authorization': 'Bearer '+self.secret}, timeout=tmo)
             return r.json()
@@ -473,13 +473,47 @@ class AccountUI:
             saved = self.state.get('pl-scope:' + pkey)
             if not saved:
                 self.send(uid, '该选择已过期，请重新在 /sub 中发送歌单链接。')
-            elif not self.state.claim_once('pl-scope-used:' + pkey, ttl=3600):
-                self.send(uid, '⚠️ 该选择已提交处理，请勿重复点击。')
+            else:
+                saved['scope'] = 'album' if scope == 'album' else 'single'
+                self.state.put('pl-scope:' + pkey, saved, ttl=3600)
+                mode_txt = '周期订阅歌单' if saved.get('subscribe') else '单次入库歌单'
+                scope_txt = '下载每首歌所属的整张专辑' if saved['scope'] == 'album' else '仅下载歌单里的单曲'
+                txt = (
+                    f'📂 <b>{mode_txt} — 第 2/2 步：是否导入到你的个人歌单？</b>\n'
+                    f'已选范围：<b>{scope_txt}</b>\n\n'
+                    '选择「是」会在提交 MusicOps 后，自动导入到你绑定的 <b>Navidrome</b> 账号歌单（<b>Plex</b> 约 2 分钟自动同步）。'
+                )
+                kb = [
+                    [{'text': '✅ 是，同时导入到我的 Navidrome / Plex 歌单', 'callback_data': f'acct:sub:pl_sync:yes:{pkey}'}],
+                    [{'text': '⏭ 否，仅 MusicOps 下载入库曲库', 'callback_data': f'acct:sub:pl_sync:no:{pkey}'}],
+                    [{'text': '取消', 'callback_data': 'acct:cancel'}],
+                ]
+                message_id = (cq.get('message') or {}).get('message_id')
+                if message_id and chat.get('id'):
+                    self.tg('editMessageText', chat_id=chat['id'], message_id=message_id, text=txt, parse_mode='HTML', reply_markup={'inline_keyboard': kb})
+                else:
+                    self.send(uid, txt, keyboard=kb)
+        elif action.startswith('sub:pl_sync:'):
+            parts = action.split(':')
+            sync_choice = parts[2] if len(parts) > 2 else 'no'
+            pkey = parts[3] if len(parts) > 3 else ''
+            saved = self.state.get('pl-scope:' + pkey)
+            if not saved:
+                self.send(uid, '该选择已过期，请重新在 /sub 中发送歌单链接。')
+            elif not self.state.claim_once('pl-sync-used:' + pkey, ttl=3600):
+                self.send(uid, '⚠️ 该歌单已提交处理，请勿重复点击。')
             else:
                 message_id = (cq.get('message') or {}).get('message_id')
                 if message_id and chat.get('id'):
                     self.tg('editMessageReplyMarkup', chat_id=chat['id'], message_id=message_id, reply_markup={'inline_keyboard': []})
-                self.do_sub_add(uid, 'playlist', saved['target'], subscribe=saved['subscribe'], complete_album=(scope == 'album'))
+                self.do_sub_add(
+                    uid,
+                    'playlist',
+                    saved['target'],
+                    subscribe=saved.get('subscribe', True),
+                    complete_album=(saved.get('scope') == 'album'),
+                    auto_import_playlist=(sync_choice == 'yes'),
+                )
         elif action=='sub:manage':
             self.render_sub_manage(uid)
         elif action in ('sub:add_playlist','sub:once_playlist'):
@@ -985,10 +1019,11 @@ class AccountUI:
         kb = [
             [{'text': '🎵 仅下载歌单里的单曲（推荐）', 'callback_data': f'acct:sub:pl_scope:single:{pkey}'}],
             [{'text': '💿 下载每首歌所属的整张专辑', 'callback_data': f'acct:sub:pl_scope:album:{pkey}'}],
+            [{'text': '取消', 'callback_data': 'acct:cancel'}],
         ]
-        self.send(uid, f'📋 <b>{mode_txt} — 请选择下载范围：</b>\n• <b>仅单曲</b>：只补齐歌单内包含的歌曲\n• <b>整张专辑</b>：把歌单里每首歌所在的完整专辑全部下载入库', keyboard=kb)
+        self.send(uid, f'📋 <b>{mode_txt} — 第 1/2 步：选择下载范围</b>\n• <b>仅单曲</b>：只补齐歌单内包含的歌曲\n• <b>整张专辑</b>：把歌单里每首歌所在的完整专辑全部下载入库', keyboard=kb)
 
-    def do_sub_add(self, uid, kind, target, subscribe=True, display_name='', complete_album=False):
+    def do_sub_add(self, uid, kind, target, subscribe=True, display_name='', complete_album=False, auto_import_playlist=False):
         label = '歌单' if kind == 'playlist' else '歌手'
         mode_txt = '周期订阅并入库' if subscribe else '单次入库（不订阅）'
         self.send(uid, f'⏳ 正在向 MusicOps 提交{label}{mode_txt}（Qobuz 优先 → 流媒体回退）…')
@@ -1008,19 +1043,27 @@ class AccountUI:
             lines.append(f'ID：<code>{self.esc(pid)}</code>')
         if added.get('track_count'):
             lines.append(f'解析曲目：{self.esc(added.get("track_count"))} 首')
-        lines.append(f'已进入 MusicOps 下载入库队列（本次入队：{self.esc(queued)} 项），将按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。')
+        if added.get('async_enqueue'):
+            lines.append('大歌单已保存并转入后台全量比对曲库与入队（Qobuz 优先 → 流媒体回退，自动无损下载、刮削并入库）。')
+        else:
+            lines.append(f'已进入 MusicOps 下载入库队列（本次入队：{self.esc(queued)} 项），将按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。')
         kb = [[{'text': '📡 查看我的/全部订阅', 'callback_data': 'acct:sub:list'}]]
         if subscribe and pid:
             kb.insert(0, [{'text': '🔄 立即再次检查入库', 'callback_data': 'acct:sub:check:' + pid[:48]}])
-        if kind == 'playlist' and added.get('media_kind', 'playlist') == 'playlist':
+        is_playlist_media = (kind == 'playlist' and added.get('media_kind', 'playlist') == 'playlist')
+        if is_playlist_media and not auto_import_playlist:
             import hashlib, time as _t
             ikey = hashlib.sha1(f'{uid}:{target}:{_t.time()}'.encode()).hexdigest()[:10]
             self.state.put('sub-import:' + ikey, target, ttl=86400)
-            lines.append('\n💡 是否顺便在你自己的 <b>Navidrome & Plex</b> 中创建这个歌单？')
+            lines.append('\n💡 如需同步到你自己的 <b>Navidrome & Plex</b> 歌单，可点击下方按钮：')
             kb.insert(0, [
                 {'text': '📂 同步创建到我的 Navidrome / Plex 歌单', 'callback_data': 'acct:sub:import_pl:' + ikey},
             ])
         self.send(uid, '\n'.join(lines), keyboard=kb)
+        if is_playlist_media and auto_import_playlist:
+            url = self.playlist_link(target) or target
+            self.send(uid, '📂 正在自动导入到你绑定的 <b>Navidrome</b> 歌单（<b>Plex</b> 将随后自动同步）…')
+            self.start_import(uid, url)
 
     def render_subscriptions(self, uid):
         res = self.client.call(uid, 'musicops_sub', op='list')
@@ -1040,18 +1083,22 @@ class AccountUI:
         ]
         kb = [
             [
-                {'text': '📥 单次歌单/链接', 'callback_data': 'acct:sub:once_playlist'},
-                {'text': '📥 单次歌手', 'callback_data': 'acct:sub:once_artist'},
-                {'text': '💿 单次专辑', 'callback_data': 'acct:sub:once_album'},
-                {'text': '🎵 单曲搜索', 'callback_data': 'acct:sub:once_track'},
+                {'text': '📥 单次入库歌单', 'callback_data': 'acct:sub:once_playlist'},
+                {'text': '📡 周期订阅歌单', 'callback_data': 'acct:sub:add_playlist'},
             ],
             [
-                {'text': '📡 订阅歌单/链接', 'callback_data': 'acct:sub:add_playlist'},
-                {'text': '🎤 订阅歌手', 'callback_data': 'acct:sub:add_artist'},
-                {'text': '📀 订阅专辑', 'callback_data': 'acct:sub:add_album'},
+                {'text': '📥 单次入库歌手', 'callback_data': 'acct:sub:once_artist'},
+                {'text': '🎤 周期订阅歌手', 'callback_data': 'acct:sub:add_artist'},
             ],
             [
+                {'text': '💿 单次入库专辑', 'callback_data': 'acct:sub:once_album'},
+                {'text': '📀 周期订阅专辑', 'callback_data': 'acct:sub:add_album'},
+            ],
+            [
+                {'text': '🎵 单曲搜索入库', 'callback_data': 'acct:sub:once_track'},
                 {'text': '⬇️ Qobuz直下文件', 'callback_data': 'acct:sub:direct_dl'},
+            ],
+            [
                 {'text': f'📋 管理{scope_txt} ({len(items)})', 'callback_data': 'acct:sub:manage'},
             ],
         ]
@@ -1089,8 +1136,8 @@ class AccountUI:
                         {'text': f'🔄 检查 {short}', 'callback_data': f'acct:sub:check:{pid}'},
                         {'text': f'🗑 取消 {short}', 'callback_data': f'acct:sub:del:{pid}'},
                     ])
+        kb.append([{'text': '⚡ 一键刷新全部订阅', 'callback_data': 'acct:sub:checkall'}])
         kb.append([
-            {'text': '⚡ 一键刷新全部订阅', 'callback_data': 'acct:sub:checkall'},
             {'text': '🔄 刷新列表', 'callback_data': 'acct:sub:manage'},
             {'text': '⬅️ 返回主菜单', 'callback_data': 'acct:sub:list'},
         ])

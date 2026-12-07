@@ -812,38 +812,40 @@ def _save_and_enqueue_lines(
     pl = saved.get('playlist') or {}
     pid = pl.get('id') or ''
     enq = {}
-    if pid:
+    async_enq = False
+
+    def _run_enqueue(target_pid):
         try:
-            enq = _v1(
+            return _v1(
                 '/v1/playlists/enqueue',
-                {'job_id': pid, 'album_completion': bool(complete_album)},
-                timeout=120,
+                {'job_id': target_pid, 'album_completion': bool(complete_album)},
+                timeout=600,
             )
         except MusicOpsError as e:
             # 兼容 MusicOps v1.0.66：若 /v1/playlists/enqueue 仅识别 incoming/playlist-<job_id>.m3u，
             # 先通过 /v1/search(scene='playlist', playlist_id=pid) 挂载任务清单再入队。
             if 'PLAYLIST_NOT_FOUND' in str(e) or '没有找到这份歌单的曲目文件' in str(e):
-                job_id = 'tg-pl-' + hashlib.sha1(f'{pid}:{time.time()}'.encode('utf-8')).hexdigest()[:10]
+                job_id = 'tg-pl-' + hashlib.sha1(f'{target_pid}:{time.time()}'.encode('utf-8')).hexdigest()[:10]
                 _v1(
                     '/v1/search',
                     {
                         'job_id': job_id,
                         'batch_id': job_id,
                         'scene': 'playlist',
-                        'playlist_id': pid,
+                        'playlist_id': target_pid,
                         'query': name,
                         'expected_title': name,
                         'synthetic': False,
                     },
                     timeout=60,
                 )
-                enq = _v1(
+                return _v1(
                     '/v1/playlists/enqueue',
                     {'job_id': job_id, 'album_completion': bool(complete_album)},
-                    timeout=120,
+                    timeout=600,
                 )
-            else:
-                raise
+            raise
+
     if subscribe and pid:
         try:
             _v1(
@@ -857,12 +859,26 @@ def _save_and_enqueue_lines(
             )
         except MusicOpsError as e:
             logger.warning('创建歌单订阅失败 %s: %s', pid, e)
+    if pid:
+        if len(lines) > 100:
+            async_enq = True
+
+            def _bg_enq(target_pid=pid):
+                try:
+                    _run_enqueue(target_pid)
+                except Exception as exc:
+                    logger.warning('后台大歌单入队失败 %s: %s', target_pid, exc)
+
+            threading.Thread(target=_bg_enq, daemon=True).start()
+        else:
+            enq = _run_enqueue(pid)
     return {
         'playlist_id': pid,
         'platform': plat,
         'name': pl.get('name') or name,
         'track_count': len(lines),
-        'queued': _extract_queued_count(enq, fallback=len(lines)),
+        'queued': _extract_queued_count(enq, fallback=0 if async_enq else len(lines)),
+        'async_enqueue': async_enq,
         'subscribed': bool(subscribe),
         'complete_album': bool(complete_album),
     }
@@ -903,7 +919,7 @@ def process_playlist(
                 'enqueue': True,
                 'mode': 'all',
             },
-            timeout=120,
+            timeout=240,
         )
     except MusicOpsError:
         if plat != 'qishui':
@@ -918,20 +934,7 @@ def process_playlist(
     if not playlist_id and isinstance(body.get('playlist'), dict):
         playlist_id = body['playlist'].get('id') or ''
     job_id = body.get('job_id') or ''
-    enq = {}
-    enqueue_target = job_id or playlist_id
-    if enqueue_target:
-        try:
-            enq = _v1(
-                '/v1/playlists/enqueue',
-                {'job_id': enqueue_target, 'album_completion': bool(complete_album)},
-                timeout=120,
-            )
-        except MusicOpsError as e:
-            if not job_id and ('PLAYLIST_NOT_FOUND' in str(e) or '没有找到这份歌单的曲目文件' in str(e)):
-                logger.warning('歌单 %s 未生成可入队清单，跳过额外 enqueue: %s', playlist_id, e)
-            else:
-                raise
+    track_count = int(body.get('track_count') or body.get('count') or 0)
     if subscribe and playlist_id:
         try:
             _v1(
@@ -945,13 +948,54 @@ def process_playlist(
             )
         except MusicOpsError as e:
             logger.warning('同步订阅周期 interval_hours 失败 %s: %s', playlist_id, e)
+    enq = {}
+    async_enq = False
+    enqueue_target = job_id or playlist_id
+    if enqueue_target:
+        if track_count > 100 or track_count == 0:
+            # 大歌单（数百/数千首）逐首比对十万曲库并批量建任务耗时较长，
+            # 放入后台守护线程异步执行（600s 超时），防止前端同步等待触发 timed out。
+            async_enq = True
+
+            def _bg_enqueue(target=enqueue_target, sub_pid=playlist_id, do_sub=bool(subscribe)):
+                try:
+                    _v1(
+                        '/v1/playlists/enqueue',
+                        {'job_id': target, 'album_completion': bool(complete_album)},
+                        timeout=600,
+                    )
+                except MusicOpsError as exc:
+                    if not job_id and ('PLAYLIST_NOT_FOUND' in str(exc) or '没有找到这份歌单的曲目文件' in str(exc)):
+                        logger.warning('歌单 %s 未生成可入队清单，跳过额外 enqueue: %s', sub_pid, exc)
+                    else:
+                        logger.warning('后台大歌单 enqueue 失败 %s: %s', target, exc)
+                if do_sub and sub_pid:
+                    _safe_check(sub_pid)
+
+            threading.Thread(target=_bg_enqueue, daemon=True).start()
+        else:
+            try:
+                enq = _v1(
+                    '/v1/playlists/enqueue',
+                    {'job_id': enqueue_target, 'album_completion': bool(complete_album)},
+                    timeout=120,
+                )
+            except MusicOpsError as e:
+                if not job_id and ('PLAYLIST_NOT_FOUND' in str(e) or '没有找到这份歌单的曲目文件' in str(e)):
+                    logger.warning('歌单 %s 未生成可入队清单，跳过额外 enqueue: %s', playlist_id, e)
+                else:
+                    raise
+            if subscribe and playlist_id:
+                threading.Thread(target=lambda pid=playlist_id: _safe_check(pid), daemon=True).start()
+    elif subscribe and playlist_id:
         threading.Thread(target=lambda pid=playlist_id: _safe_check(pid), daemon=True).start()
     return {
         'playlist_id': playlist_id,
         'platform': plat,
         'name': body.get('name') or (body.get('playlist') or {}).get('name') or playlist_id or raw,
-        'track_count': body.get('track_count') or body.get('count') or 0,
+        'track_count': track_count,
         'queued': _extract_queued_count(enq, fallback=int(body.get('queued') or 0)),
+        'async_enqueue': async_enq,
         'subscribed': bool(subscribe),
         'complete_album': bool(complete_album),
     }

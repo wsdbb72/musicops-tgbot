@@ -12,7 +12,7 @@
   * 所有写入走「用户自己的」Subsonic 凭据
   * Plex 侧不直接写 —— library_sync 每 5 分钟会把用户新歌单同步过去
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import ipaddress
 import json
@@ -21,6 +21,7 @@ import math
 import os
 import re
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
@@ -65,6 +66,9 @@ _STORE_LOCKS_GUARD = threading.Lock()
 _STORE_LOCKS = {}
 _AUTO_FILL_GUARD = threading.Lock()
 _AUTO_FILL_INFLIGHT = set()
+_NAV_DB_INDEX_GUARD = threading.Lock()
+_NAV_DB_INDEX_CACHE = {}  # (nav_db, uid) -> (expire_monotonic, index)
+_NAV_DB_INDEX_TTL = 30.0
 
 
 class AccountError(Exception):
@@ -496,6 +500,71 @@ def search_one(client, track):
     return None
 
 
+def _load_nav_db_index(service, uid):
+    """若本机可只读访问 nav_db，按用户权限构建内存标题索引（30 秒缓存），4000 首匹配从数分钟降至 <1 秒。"""
+    nav_db = (getattr(service, 'config', None) or {}).get('nav_db')
+    if not nav_db or not Path(nav_db).exists():
+        return None
+    cache_key = (str(nav_db), str(uid))
+    now_mono = time.monotonic()
+    with _NAV_DB_INDEX_GUARD:
+        cached = _NAV_DB_INDEX_CACHE.get(cache_key)
+        if cached and cached[0] > now_mono:
+            return cached[1]
+    try:
+        with closing(sqlite3.connect(f'file:{nav_db}?mode=ro', uri=True, timeout=5)) as db:
+            row = db.execute('SELECT is_admin FROM user WHERE id=?', (str(uid),)).fetchone()
+            if row is None:
+                return None
+            is_admin = bool(row[0])
+            if is_admin:
+                rows = db.execute(
+                    'SELECT id, title, artist, album FROM media_file WHERE missing=0'
+                ).fetchall()
+            else:
+                libs = [r[0] for r in db.execute(
+                    'SELECT library_id FROM user_library WHERE user_id=?', (str(uid),)
+                ).fetchall()]
+                if not libs:
+                    return None
+                placeholders = ','.join('?' for _ in libs)
+                rows = db.execute(
+                    f'SELECT id, title, artist, album FROM media_file WHERE missing=0 AND library_id IN ({placeholders})',
+                    libs,
+                ).fetchall()
+        index = {}
+        for sid, title, artist, album in rows:
+            t_norm = norm(title)
+            if not t_norm:
+                continue
+            index.setdefault(t_norm, []).append({
+                'id': str(sid),
+                'title': title or '',
+                'artist': artist or '',
+                'album': album or '',
+            })
+        if not index:
+            return None
+        with _NAV_DB_INDEX_GUARD:
+            if len(_NAV_DB_INDEX_CACHE) > 32:
+                _NAV_DB_INDEX_CACHE.clear()
+            _NAV_DB_INDEX_CACHE[cache_key] = (time.monotonic() + _NAV_DB_INDEX_TTL, index)
+        return index
+    except Exception as err:
+        logger.warning('只读加载 nav_db 内存索引失败，回退 Subsonic search3: %s', err)
+        return None
+
+
+def _search_in_index(index, track):
+    t_norm = norm(track.get('title'))
+    if not t_norm:
+        return None
+    songs = index.get(t_norm)
+    if not songs:
+        return None
+    return pick(songs, track.get('title') or '', track.get('artist') or '')
+
+
 def client_for(service, uid):
     """用该用户自己的 Navidrome 凭据建 Subsonic 客户端（密码在库内可逆加密，仅内存解密）。"""
     from daily import Client, accounts
@@ -695,34 +764,333 @@ def parse_via_musicops(url, platform):
     }
 
 
-def parse_stage(service, uid, url):
-    """解析歌单并建立会话；小歌单直接一次算完。"""
-    platform = platform_of(url)
+def sub_sync_store_path(service):
+    return Path(service.config['state_dir']) / 'sub-playlist-sync.json'
+
+
+def _sub_sync_key(tg, playlist_id='', url=''):
+    pid = str(playlist_id or '').strip()
+    if pid:
+        return f'{int(tg)}:{pid}'
+    digest = hashlib.sha1(str(url or '').strip().encode('utf-8')).hexdigest()[:12]
+    return f'{int(tg)}:url:{digest}'
+
+
+def _fetch_remote_playlist(url):
+    """拉取远端歌单最新曲目（网易云/QQ 走本地接口，其余走 MusicOps）。"""
+    u = str(url or '').strip()
+    platform = platform_of(u)
     if not platform:
         raise AccountError(
             'unsupported',
             '暂不支持这个平台的链接。支持：网易云、QQ 音乐、酷狗、酷我、汽水、咪咕、'
             'bilibili、Apple Music、Spotify、YouTube Music、Deezer、Qobuz。',
         )
-
-    # 网易云 / QQ 本地解析（秒级，不占 MusicOps 串行队列）；其余平台走 MusicOps。
     playlist = None
     origin = 'local'
     if platform == 'netease':
         try:
-            playlist = fetch_netease(url)
+            playlist = fetch_netease(u)
         except Exception as e:
             logger.warning('本地解析网易云歌单失败，回退 MusicOps: %s', e)
             playlist = None
     elif platform == 'qqmusic':
         try:
-            playlist = fetch_qq(url)
+            playlist = fetch_qq(u)
         except Exception as e:
             logger.warning('本地解析 QQ 音乐歌单失败，回退 MusicOps: %s', e)
             playlist = None
     if not playlist:
-        playlist = parse_via_musicops(url, platform)
+        playlist = parse_via_musicops(u, platform)
         origin = 'musicops'
+    return platform, origin, playlist
+
+
+def _build_entry_index(entries):
+    """构建已有 Navidrome 歌单曲目的标题→歌手 token 索引，避免重复 search3。"""
+    index = {}
+    for entry in entries or []:
+        t_norm = norm(entry.get('title'))
+        if not t_norm:
+            continue
+        index.setdefault(t_norm, []).append(_artist_tokens(entry.get('artist') or ''))
+    return index
+
+
+def _track_already_in_playlist(track, entry_index):
+    t_norm = norm(track.get('title'))
+    if not t_norm or t_norm not in entry_index:
+        return False
+    want_artist = norm(track.get('artist') or '')
+    want_tokens = _artist_tokens(track.get('artist') or '')
+    for other_tokens in entry_index[t_norm]:
+        if not want_artist or not other_tokens:
+            return True
+        if any((wt in ot or ot in wt) for wt in want_tokens for ot in other_tokens):
+            return True
+    return False
+
+
+def register_sync_stage(service, tg, uid, url, playlist_id='', name='', nav_pl_id=''):
+    """登记一条订阅歌单与用户私有歌单的长期增量同步关系。"""
+    u = str(url or '').strip()
+    pid = str(playlist_id or '').strip()
+    if not u and not pid:
+        raise AccountError('invalid', '缺少歌单链接或订阅 ID，无法登记自动同步。')
+    nav_pl_id = str(nav_pl_id or '').strip()
+    clean_name = str(name or '').strip()[:120]
+
+    # 若未显式传入 nav_pl_id，尝试从该用户最近导入记录里关联同名或同来源歌单
+    if not nav_pl_id:
+        _, user_store = load_store(service, uid=uid)
+        mine = user_store.get(str(uid)) or {}
+        if isinstance(mine, dict):
+            candidates = sorted(mine.values(), key=lambda x: -float((x or {}).get('at') or 0))
+            for rec in candidates:
+                if not isinstance(rec, dict) or not rec.get('nav_id'):
+                    continue
+                rec_name = str(rec.get('name') or rec.get('source_name') or '').strip()
+                if clean_name and rec_name == clean_name:
+                    nav_pl_id = str(rec['nav_id'])
+                    break
+
+    sync_path = sub_sync_store_path(service)
+    skey = _sub_sync_key(tg, playlist_id=pid, url=u)
+    now = time.time()
+    with _locked_store(sync_path):
+        store = _read_store_unlocked(sync_path)
+        items = store.get('items')
+        if not isinstance(items, dict):
+            items = {}
+        existing = items.get(skey) if isinstance(items.get(skey), dict) else {}
+        record = {
+            'tg_id': int(tg),
+            'nav_uid': str(uid),
+            'playlist_id': pid or existing.get('playlist_id', ''),
+            'url': u or existing.get('url', ''),
+            'name': clean_name or existing.get('name', ''),
+            'nav_pl_id': nav_pl_id or existing.get('nav_pl_id', ''),
+            'created_at': existing.get('created_at') or now,
+            'updated_at': now,
+            'last_sync_at': existing.get('last_sync_at') or 0,
+            'last_remote_count': existing.get('last_remote_count') or 0,
+            'last_nav_count': existing.get('last_nav_count') or 0,
+            'last_added': existing.get('last_added') or 0,
+        }
+        items[skey] = record
+        store['items'] = items
+        _write_store_atomic_unlocked(sync_path, store)
+    return {'registered': True, 'key': skey, 'item': record}
+
+
+def unregister_sync_stage(service, tg, playlist_id='', url=''):
+    """取消订阅时移除对应的用户歌单自动同步绑定。"""
+    pid = str(playlist_id or '').strip()
+    u = str(url or '').strip()
+    sync_path = sub_sync_store_path(service)
+    removed = 0
+    with _locked_store(sync_path):
+        store = _read_store_unlocked(sync_path)
+        items = store.get('items')
+        if isinstance(items, dict):
+            to_del = []
+            for k, v in items.items():
+                if not isinstance(v, dict):
+                    continue
+                if tg is not None and int(v.get('tg_id') or 0) != int(tg):
+                    continue
+                if pid and str(v.get('playlist_id') or '').strip() == pid:
+                    to_del.append(k)
+                elif u and str(v.get('url') or '').strip() == u:
+                    to_del.append(k)
+            for k in to_del:
+                items.pop(k, None)
+                removed += 1
+            if removed:
+                store['items'] = items
+                _write_store_atomic_unlocked(sync_path, store)
+    return {'unregistered': removed}
+
+
+def list_sync_stage(service, tg):
+    sync_path = sub_sync_store_path(service)
+    with _locked_store(sync_path):
+        store = _read_store_unlocked(sync_path)
+    items = store.get('items') if isinstance(store.get('items'), dict) else {}
+    mine = [
+        v for v in items.values()
+        if isinstance(v, dict) and int(v.get('tg_id') or 0) == int(tg)
+    ]
+    mine.sort(key=lambda x: -float(x.get('updated_at') or x.get('created_at') or 0))
+    return {'items': mine, 'count': len(mine)}
+
+
+def _sync_single_subscription(service, record):
+    """增量同步单个已登记的订阅歌单到该用户的 Navidrome 私有歌单。"""
+    nav_uid = str(record.get('nav_uid') or '').strip()
+    url = str(record.get('url') or '').strip()
+    if not nav_uid or not url:
+        return {'status': 'skipped', 'reason': 'missing_uid_or_url', 'added': 0}
+
+    _, _, playlist = _fetch_remote_playlist(url)
+    if not playlist or not playlist.get('tracks'):
+        return {'status': 'fetch_failed', 'reason': 'empty_remote', 'added': 0}
+
+    remote_tracks = playlist['tracks'][:MAX_TRACKS]
+    pl_name = str(record.get('name') or playlist.get('name') or '订阅歌单').strip()[:120]
+
+    client = client_for(service, nav_uid)
+    nav_pl_id = str(record.get('nav_pl_id') or '').strip()
+    existing_entries = []
+    playlist_exists = False
+
+    # 1. 查找已有私有歌单（优先按 nav_pl_id，其次按 owner+私有+同名兜底）
+    if nav_pl_id:
+        try:
+            pl_obj = (client.call('getPlaylist', id=nav_pl_id) or {}).get('playlist') or {}
+            if pl_obj.get('id') and not pl_obj.get('public'):
+                playlist_exists = True
+                existing_entries = pl_obj.get('entry') or []
+                pl_name = str(pl_obj.get('name') or pl_name)[:120]
+        except Exception:
+            playlist_exists = False
+
+    if not playlist_exists:
+        try:
+            all_pls = ((client.call('getPlaylists') or {}).get('playlists') or {}).get('playlist') or []
+            for row in all_pls:
+                if row.get('public') or row.get('readonly') or row.get('isSmart'):
+                    continue
+                if str(row.get('name') or '').strip() == pl_name:
+                    nav_pl_id = str(row.get('id') or '')
+                    if nav_pl_id:
+                        pl_obj = (client.call('getPlaylist', id=nav_pl_id) or {}).get('playlist') or {}
+                        existing_entries = pl_obj.get('entry') or []
+                        playlist_exists = True
+                        break
+        except Exception as e:
+            logger.warning('枚举用户 %s Navidrome 歌单失败: %s', nav_uid, e)
+
+    existing_ids = [str(x.get('id')) for x in existing_entries if x.get('id')]
+    existing_id_set = set(existing_ids)
+    entry_index = _build_entry_index(existing_entries)
+
+    # 2. 跳过已在歌单里的曲目，仅对新增或此前缺失曲目在库中检索（优先本地只读 SQLite 内存索引）
+    candidates = [t for t in remote_tracks if not _track_already_in_playlist(t, entry_index)]
+    new_raw_ids = []
+    if candidates:
+        local_index = _load_nav_db_index(service, nav_uid)
+        if local_index is not None:
+            hits = [_search_in_index(local_index, t) for t in candidates]
+        else:
+            with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
+                hits = list(pool.map(lambda t: search_one(client, t), candidates))
+        for hit in hits:
+            if hit and hit.get('id'):
+                sid = str(hit['id'])
+                if sid not in existing_id_set:
+                    new_raw_ids.append(sid)
+
+    # 3. 结合已有歌单按 Plex guid 去重，仅保留真正需要追加的新曲目
+    to_add = []
+    if new_raw_ids:
+        combined, _ = dedupe_by_plex(service.config, existing_ids + new_raw_ids)
+        combined_new = combined[len(existing_ids):]
+        to_add = [sid for sid in combined_new if sid not in existing_id_set]
+
+    # 4. 增量写入 Navidrome 私有歌单（不覆盖用户已有内容）
+    added_count = 0
+    if to_add:
+        if not playlist_exists:
+            first_chunk = to_add[:WRITE_BATCH_SIZE]
+            res = client.call('createPlaylist', name=pl_name, songId=first_chunk, public='false')
+            created_pl = (res or {}).get('playlist') or {}
+            nav_pl_id = str(created_pl.get('id') or '')
+            if not nav_pl_id:
+                raise AccountError('write_failed', 'Navidrome 未确认新歌单创建。')
+            for offset in range(WRITE_BATCH_SIZE, len(to_add), WRITE_BATCH_SIZE):
+                chunk = to_add[offset:offset + WRITE_BATCH_SIZE]
+                if chunk:
+                    client.call('updatePlaylist', playlistId=nav_pl_id, songIdToAdd=chunk)
+            try:
+                client.call('updatePlaylist', playlistId=nav_pl_id, public='false')
+            except Exception:
+                pass
+            playlist_exists = True
+        else:
+            for offset in range(0, len(to_add), WRITE_BATCH_SIZE):
+                chunk = to_add[offset:offset + WRITE_BATCH_SIZE]
+                if chunk:
+                    client.call('updatePlaylist', playlistId=nav_pl_id, songIdToAdd=chunk)
+        added_count = len(to_add)
+
+    final_nav_count = len(existing_ids) + added_count
+    return {
+        'status': 'ok',
+        'nav_pl_id': nav_pl_id,
+        'name': pl_name,
+        'remote_count': len(remote_tracks),
+        'checked_candidates': len(candidates),
+        'added': added_count,
+        'nav_count': final_nav_count,
+    }
+
+
+def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None):
+    """同步所有（或指定用户/订阅 ID 的）已登记订阅歌单到对应用户的 Navidrome 私有歌单。"""
+    sync_path = sub_sync_store_path(service)
+    with _locked_store(sync_path):
+        store = _read_store_unlocked(sync_path)
+    items = store.get('items') if isinstance(store.get('items'), dict) else {}
+    targets = []
+    for key, rec in items.items():
+        if not isinstance(rec, dict):
+            continue
+        if only_tg_id is not None and int(rec.get('tg_id') or 0) != int(only_tg_id):
+            continue
+        if only_playlist_id and str(rec.get('playlist_id') or '').strip() != str(only_playlist_id).strip():
+            continue
+        targets.append((key, dict(rec)))
+
+    summary = {'checked': 0, 'updated': 0, 'total_added': 0, 'errors': 0, 'details': []}
+    for key, rec in targets:
+        summary['checked'] += 1
+        try:
+            res = _sync_single_subscription(service, rec)
+        except Exception as err:
+            logger.warning('订阅歌单增量同步失败 %s: %s', key, err)
+            summary['errors'] += 1
+            summary['details'].append({'key': key, 'status': 'error', 'error': str(err)[:160]})
+            continue
+
+        now = time.time()
+        with _locked_store(sync_path):
+            latest = _read_store_unlocked(sync_path)
+            latest_items = latest.get('items')
+            if isinstance(latest_items, dict) and isinstance(latest_items.get(key), dict):
+                cur = latest_items[key]
+                cur['last_sync_at'] = now
+                if res.get('nav_pl_id'):
+                    cur['nav_pl_id'] = res['nav_pl_id']
+                if res.get('name'):
+                    cur['name'] = res['name']
+                if res.get('status') == 'ok':
+                    cur['last_remote_count'] = res.get('remote_count', 0)
+                    cur['last_nav_count'] = res.get('nav_count', 0)
+                    cur['last_added'] = res.get('added', 0)
+                _write_store_atomic_unlocked(sync_path, latest)
+
+        added = int(res.get('added') or 0)
+        if added > 0:
+            summary['updated'] += 1
+            summary['total_added'] += added
+        summary['details'].append({'key': key, **res})
+    return summary
+
+
+def parse_stage(service, uid, url):
+    """解析歌单并建立会话；小歌单直接一次算完。"""
+    platform, origin, playlist = _fetch_remote_playlist(url)
     if not playlist:
         import musicops_bridge
         engine_source = getattr(musicops_bridge, 'ENGINE_SOURCE', {}) or {}
@@ -794,9 +1162,13 @@ def match_stage(service, uid, key, batch=BATCH_SIZE):
     end = min(start + batch, len(tracks))
     chunk = tracks[start:end]
 
-    client = client_for(service, uid)
-    with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
-        results = list(pool.map(lambda t: search_one(client, t), chunk))
+    local_index = _load_nav_db_index(service, uid)
+    if local_index is not None:
+        results = [_search_in_index(local_index, t) for t in chunk]
+    else:
+        client = client_for(service, uid)
+        with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
+            results = list(pool.map(lambda t: search_one(client, t), chunk))
 
     matched, missing = [], []
     for track, hit in zip(chunk, results):
@@ -1167,4 +1539,57 @@ def handle(service, tg, data):
         _, store = load_store(service, uid=uid)
         items = sorted((store.get(str(uid)) or {}).values(), key=lambda x: -x.get('at', 0))[:10]
         return {'items': [{'name': i.get('name'), 'count': i.get('count'), 'at': i.get('at')} for i in items]}
+    if stage == 'register_sync':
+        return register_sync_stage(
+            service,
+            tg,
+            uid,
+            str(data.get('url', '')),
+            playlist_id=str(data.get('playlist_id', '')),
+            name=str(data.get('name', '')),
+            nav_pl_id=str(data.get('nav_pl_id', '')),
+        )
+    if stage == 'unregister_sync':
+        return unregister_sync_stage(
+            service,
+            tg,
+            playlist_id=str(data.get('playlist_id', '')),
+            url=str(data.get('url', '')),
+        )
+    if stage == 'list_sync':
+        return list_sync_stage(service, tg)
+    if stage == 'sync_subscribed':
+        pid = str(data.get('playlist_id', '')).strip() or None
+        return sync_subscribed_playlists(service, only_tg_id=tg, only_playlist_id=pid)
     raise AccountError('invalid', '未知的导入操作。')
+
+
+def _cli_main(argv=None):
+    """CLI 入口：供 systemd timer 定期执行订阅歌单增量同步。"""
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description='订阅歌单增量同步到用户 Navidrome 私有歌单')
+    parser.add_argument('--sync-subscribed', required=True, help='account-config.json 路径')
+    parser.add_argument('--tg-id', type=int, default=None, help='仅同步指定 Telegram UID')
+    parser.add_argument('--playlist-id', default=None, help='仅同步指定订阅 playlist_id')
+    args = parser.parse_args(argv)
+
+    cfg_path = Path(args.sync_subscribed)
+    cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+
+    class _CfgService:
+        def __init__(self, config):
+            self.config = config
+
+    result = sync_subscribed_playlists(
+        _CfgService(cfg),
+        only_tg_id=args.tg_id,
+        only_playlist_id=args.playlist_id,
+    )
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(_cli_main())

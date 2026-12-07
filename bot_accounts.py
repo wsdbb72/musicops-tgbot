@@ -421,6 +421,7 @@ class AccountUI:
                 return True
             cnt = int(res.get('count') or 0)
             self.send(uid, f'⚡ 已触发后台一键刷新 {cnt} 个订阅，发现的新专辑/曲目会自动入队去重、保留最高音质并完成全量刮削。')
+            self._async_sync_user_sub_playlists(uid)
         elif action=='sub:once_track':
             self.flow(uid, 'once_track')
             self.send(uid, '🎵 <b>单曲搜索入库</b>\n请发送歌名（推荐格式：<code>歌手 歌名</code>），搜出后可任选专辑版本仅入库单曲或入库整张专辑。')
@@ -442,15 +443,32 @@ class AccountUI:
                 self.send(uid, '⚠️ 该选曲列表已过期，请重新发送歌名检索。')
         elif action.startswith('sub:import_pl:'):
             ikey = action.split(':', 2)[2]
-            raw_url = self.state.get('sub-import:' + ikey)
-            if not raw_url:
+            raw_item = self.state.get('sub-import:' + ikey)
+            if not raw_item:
                 self.send(uid, '该歌单同步按钮已过期，请重新发送歌单链接。')
             elif not self.state.claim_once('sub-import-used:' + ikey, ttl=300):
                 self.send(uid, '⏳ 正在处理该歌单同步，请勿重复点击。')
             else:
+                if isinstance(raw_item, dict):
+                    raw_url = str(raw_item.get('url') or '')
+                    sub_pid = str(raw_item.get('playlist_id') or '')
+                    is_sub = bool(raw_item.get('subscribe'))
+                    sub_name = str(raw_item.get('name') or '')
+                else:
+                    raw_url = str(raw_item)
+                    sub_pid, is_sub, sub_name = '', False, ''
                 url = self.playlist_link(raw_url) or raw_url
-                self.send(uid, '📂 正在为你创建个人 Navidrome 歌单（Plex 将随后自动同步）…')
-                self.start_import(uid, url)
+                self.send(uid, '📂 正在为你创建个人 Navidrome 私有歌单（Plex 将随后自动同步）…')
+                applied = self.start_import(uid, url, auto_apply=True, skip_auto_fill=True)
+                if is_sub:
+                    reg = self.client.call(
+                        uid, 'playlist_import', stage='register_sync',
+                        url=url, playlist_id=sub_pid,
+                        name=(applied or {}).get('name') or sub_name,
+                        nav_pl_id=(applied or {}).get('nav_id') or '',
+                    )
+                    if reg.get('ok'):
+                        self.send(uid, '🔄 已开启该订阅歌单的个人歌单长期自动同步：后续歌单新增及 MusicOps 新入库曲目都将自动增量同步到你的 Navidrome & Plex 私有歌单。')
         elif action=='sub:direct_dl':
             self.flow(uid, 'direct_dl')
             self.send(uid, '⬇️ <b>Qobuz 直下无损音频（不入库）</b>\n请发送歌名或 <code>歌手 歌名</code>，我将直接从 Qobuz 拉取无损 FLAC 文件发送给你。\n\n/cancel 可取消。')
@@ -478,10 +496,15 @@ class AccountUI:
                 self.state.put('pl-scope:' + pkey, saved, ttl=3600)
                 mode_txt = '周期订阅歌单' if saved.get('subscribe') else '单次入库歌单'
                 scope_txt = '下载每首歌所属的整张专辑' if saved['scope'] == 'album' else '仅下载歌单里的单曲'
+                sync_desc = (
+                    '选择「是」会在提交 MusicOps 后，自动导入到你绑定的 <b>Navidrome</b> 私有歌单（<b>Plex</b> 约 5 分钟自动同步），且<b>后续歌单新增及新入库补齐的曲目都会自动增量同步</b>到你的双端个人歌单。'
+                    if saved.get('subscribe') else
+                    '选择「是」会在提交 MusicOps 后，自动导入到你绑定的 <b>Navidrome</b> 私有歌单（<b>Plex</b> 约 5 分钟自动同步）。'
+                )
                 txt = (
                     f'📂 <b>{mode_txt} — 第 2/2 步：是否导入到你的个人歌单？</b>\n'
                     f'已选范围：<b>{scope_txt}</b>\n\n'
-                    '选择「是」会在提交 MusicOps 后，自动导入到你绑定的 <b>Navidrome</b> 账号歌单（<b>Plex</b> 约 2 分钟自动同步）。'
+                    + sync_desc
                 )
                 kb = [
                     [{'text': '✅ 是，同时导入到我的 Navidrome / Plex 歌单', 'callback_data': f'acct:sub:pl_sync:yes:{pkey}'}],
@@ -542,12 +565,14 @@ class AccountUI:
             if res.get('ok'):
                 checked=res.get('checked') or {}
                 self.send(uid,'✅ 订阅检查已触发：<code>'+self.esc(pid)+'</code>\n新增入队：'+str(checked.get('queued',0))+' 项')
+                self._async_sync_user_sub_playlists(uid, playlist_id=pid)
             else:
                 self.error(uid,res)
         elif action.startswith('sub:del:'):
             pid=action.split(':',2)[2]
             res=self.client.call(uid,'musicops_sub',op='delete',playlist_id=pid)
             if res.get('ok'):
+                self.client.call(uid,'playlist_import',stage='unregister_sync',playlist_id=pid)
                 self.send(uid,'🗑 已取消订阅：<code>'+self.esc(pid)+'</code>')
                 self.render_subscriptions(uid)
             else:
@@ -667,7 +692,8 @@ class AccountUI:
             if auto_apply and result.get('matched_count'):
                 mode='overwrite' if result.get('existing') else 'new'
                 return self.apply_import(uid,result.get('key') or '',mode,skip_auto_fill=skip_auto_fill)
-            return self.render_import(uid,result)
+            self.render_import(uid,result)
+            return None
         key=result.get('key') or ''
         total=result.get('total') or 0
         batches=result.get('batches') or 1
@@ -702,6 +728,7 @@ class AccountUI:
             mode='overwrite' if final.get('existing') else 'new'
             return self.apply_import(uid,key,mode,skip_auto_fill=skip_auto_fill)
         self.render_import(uid,final)
+        return None
     def render_import(self,uid,result,message_id=None):
         key=result.get('key') or ''
         names={'netease':'网易云','qqmusic':'QQ 音乐','qishui':'汽水音乐','kugou':'酷狗音乐',
@@ -770,8 +797,9 @@ class AccountUI:
             extra+='\n📥 已自动将缺失的 <b>%d</b> 首提交至 MusicOps 后台补齐入库（入库完成后重新导入即可补全进歌单）' % auto_q
         text=('✅ 已'+verb+'歌单\n<b>'+self.esc(result.get('name'))+'</b>\n'
               +str(result.get('count',0))+' 首'+extra+'\n\n'
-              'Navidrome 已生效；Plex 会在约 2 分钟内由同步任务自动生成同一歌单。')
+              'Navidrome 已生效；Plex 会在约 5 分钟内由同步任务自动生成同一歌单。')
         self.send(uid,text,keyboard=[[{'text':'查看同步状态','callback_data':'acct:sync'}]])
+        return result
     def gate(self,uid,chat_id):
         result=self.client.call(uid,'gate')
         if result.get('ok'):return True
@@ -879,6 +907,7 @@ class AccountUI:
         if head in ('del', 'delete', 'rm', 'remove', '取消') and rest:
             res = self.client.call(uid, 'musicops_sub', op='delete', playlist_id=rest)
             if res.get('ok'):
+                self.client.call(uid, 'playlist_import', stage='unregister_sync', playlist_id=rest)
                 self.send(uid, '🗑 已取消订阅：<code>' + self.esc(rest) + '</code>')
                 return self.render_subscriptions(uid)
             return self.error(uid, res)
@@ -886,7 +915,9 @@ class AccountUI:
             self.send(uid, '⏳ 正在触发 MusicOps 检查订阅…')
             res = self.client.call(uid, 'musicops_sub', op='check', playlist_id=rest)
             if res.get('ok'):
-                return self.send(uid, '✅ 已触发检查：<code>' + self.esc(rest) + '</code>')
+                self.send(uid, '✅ 已触发检查：<code>' + self.esc(rest) + '</code>')
+                self._async_sync_user_sub_playlists(uid, playlist_id=rest)
+                return
             return self.error(uid, res)
         subscribe = True
         if head in ('once', 'import', '单次', '入库') and rest:
@@ -1030,6 +1061,26 @@ class AccountUI:
         ]
         self.send(uid, f'📋 <b>{mode_txt} — 第 1/2 步：选择下载范围</b>\n• <b>仅单曲</b>：只补齐歌单内包含的歌曲\n• <b>整张专辑</b>：把歌单里每首歌所在的完整专辑全部下载入库', keyboard=kb)
 
+    def _async_sync_user_sub_playlists(self, uid, playlist_id=''):
+        """后台增量同步该用户已开启跟随的订阅歌单，有新增曲目时主动发回执。"""
+        def _worker():
+            try:
+                res = self.client.call(uid, 'playlist_import', stage='sync_subscribed', playlist_id=playlist_id)
+                if not res.get('ok'):
+                    return
+                total_added = int(res.get('total_added') or 0)
+                if total_added > 0:
+                    names = [
+                        f"《{self.esc(d.get('name'))}》+{int(d.get('added') or 0)} 首"
+                        for d in (res.get('details') or [])
+                        if int(d.get('added') or 0) > 0
+                    ]
+                    detail_txt = ('：' + '、'.join(names[:5])) if names else ''
+                    self.send(uid, f'🔄 已为你同步新增 <b>{total_added}</b> 首曲目到 Navidrome 私有歌单{detail_txt}（Plex 约 5 分钟自动同步）。')
+            except Exception:
+                pass
+        threading.Thread(target=_worker, daemon=True).start()
+
     def do_sub_add(self, uid, kind, target, subscribe=True, display_name='', complete_album=False, auto_import_playlist=False):
         label = '歌单' if kind == 'playlist' else '歌手'
         mode_txt = '周期订阅并入库' if subscribe else '单次入库（不订阅）'
@@ -1062,7 +1113,7 @@ class AccountUI:
         if is_playlist_media and not auto_import_playlist:
             import hashlib, time as _t
             ikey = hashlib.sha1(f'{uid}:{target}:{_t.time()}'.encode()).hexdigest()[:10]
-            self.state.put('sub-import:' + ikey, target, ttl=86400)
+            self.state.put('sub-import:' + ikey, {'url': target, 'playlist_id': pid, 'subscribe': bool(subscribe), 'name': name}, ttl=86400)
             lines.append('\n💡 如需同步到你自己的 <b>Navidrome & Plex</b> 歌单，可点击下方按钮：')
             kb.insert(0, [
                 {'text': '📂 同步创建到我的 Navidrome / Plex 歌单', 'callback_data': 'acct:sub:import_pl:' + ikey},
@@ -1070,8 +1121,17 @@ class AccountUI:
         self.send(uid, '\n'.join(lines), keyboard=kb)
         if is_playlist_media and auto_import_playlist:
             url = self.playlist_link(target) or target
-            self.send(uid, '📂 正在自动匹配并为你自己绑定的 <b>Navidrome</b> 账号创建/更新私有歌单（仅你可见，<b>Plex</b> 约 2 分钟自动同步）…')
-            self.start_import(uid, url, auto_apply=True, skip_auto_fill=True)
+            self.send(uid, '📂 正在自动匹配并为你自己绑定的 <b>Navidrome</b> 账号创建/更新私有歌单（仅你可见，<b>Plex</b> 约 5 分钟自动同步）…')
+            applied = self.start_import(uid, url, auto_apply=True, skip_auto_fill=True)
+            if subscribe:
+                reg = self.client.call(
+                    uid, 'playlist_import', stage='register_sync',
+                    url=url, playlist_id=pid,
+                    name=(applied or {}).get('name') or name,
+                    nav_pl_id=(applied or {}).get('nav_id') or '',
+                )
+                if reg.get('ok'):
+                    self.send(uid, '🔄 已开启该订阅歌单的个人歌单长期自动同步：后续歌单新增及 MusicOps 新入库补齐的曲目，都会自动增量同步到你的 Navidrome & Plex 私有歌单。')
 
     def render_subscriptions(self, uid):
         res = self.client.call(uid, 'musicops_sub', op='list')

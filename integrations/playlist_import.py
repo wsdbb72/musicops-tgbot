@@ -936,7 +936,7 @@ def _tracks_to_lines(tracks) -> list:
     return lines
 
 
-def apply_stage(service, uid, key, mode):
+def apply_stage(service, uid, key, mode, skip_auto_fill=False):
     """按用户选择写入。mode=overwrite 覆盖原歌单，mode=new 新建。超过 200 首分批写入避免超时。"""
     key = str(key or '')
     uid_str = str(uid)
@@ -1001,7 +1001,7 @@ def apply_stage(service, uid, key, mode):
     # 若该迁移歌单有缺失曲目，异步提交给 MusicOps 补齐（上限 AUTO_FILL_LIMIT=500 首）；
     # 仅在后台真正提交成功后再持锁更新 auto_enqueued=True，失败记日志且保留下次重试能力。
     auto_queued = 0
-    miss_all = (latest_pending.get('missing_all') or latest_pending.get('missing_tracks') or [])[:AUTO_FILL_LIMIT]
+    miss_all = [] if skip_auto_fill else (latest_pending.get('missing_all') or latest_pending.get('missing_tracks') or [])[:AUTO_FILL_LIMIT]
     if miss_all and not latest_pending.get('auto_enqueued') and not latest_pending.get('ingested'):
         lines = _tracks_to_lines(miss_all)
         if lines:
@@ -1154,7 +1154,7 @@ def handle(service, tg, data):
         return finalize_stage(service, uid, str(data.get('key', '')))
     if stage == 'apply':
         mode = 'overwrite' if str(data.get('mode')) in ('over', 'overwrite') else 'new'
-        return apply_stage(service, uid, str(data.get('key', '')), mode)
+        return apply_stage(service, uid, str(data.get('key', '')), mode, skip_auto_fill=bool(data.get('skip_auto_fill')))
     if stage == 'ingest':
         return ingest_stage(service, uid, str(data.get('key', '')))
     if stage == 'qr_create':

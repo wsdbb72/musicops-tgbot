@@ -655,7 +655,7 @@ class AccountUI:
             finally:
                 self.state.remove(poll_key)
         threading.Thread(target=poll,daemon=True).start()
-    def start_import(self,uid,url):
+    def start_import(self,uid,url,auto_apply=False,skip_auto_fill=False):
         self.send(uid,'🎧 正在解析歌单…')
         result=self.client.call(uid,'playlist_import',stage='parse',url=url)
         if not result.get('ok'):
@@ -663,7 +663,11 @@ class AccountUI:
             if code.startswith('need_login:'):
                 return self.offer_login(uid,url,code.split(':',1)[1])
             return self.error(uid,result)
-        if result.get('complete'):return self.render_import(uid,result)
+        if result.get('complete'):
+            if auto_apply and result.get('matched_count'):
+                mode='overwrite' if result.get('existing') else 'new'
+                return self.apply_import(uid,result.get('key') or '',mode,skip_auto_fill=skip_auto_fill)
+            return self.render_import(uid,result)
         key=result.get('key') or ''
         total=result.get('total') or 0
         batches=result.get('batches') or 1
@@ -694,6 +698,9 @@ class AccountUI:
             if cursor>=total:break
         final=self.client.call(uid,'playlist_import',stage='finalize',key=key)
         if not final.get('ok'):return self.error(uid,final)
+        if auto_apply and final.get('matched_count'):
+            mode='overwrite' if final.get('existing') else 'new'
+            return self.apply_import(uid,key,mode,skip_auto_fill=skip_auto_fill)
         self.render_import(uid,final)
     def render_import(self,uid,result,message_id=None):
         key=result.get('key') or ''
@@ -739,7 +746,7 @@ class AccountUI:
         if message_id:
             return self.tg('editMessageText',chat_id=uid,message_id=message_id,text=text,parse_mode='HTML',reply_markup={'inline_keyboard':keyboard})
         return self.send(uid,text,keyboard=keyboard)
-    def apply_import(self,uid,key,mode):
+    def apply_import(self,uid,key,mode,skip_auto_fill=False):
         if mode=='cancel':return self.send(uid,'已取消，这次歌单没有改动。')
         if mode=='ingest':
             self.send(uid,'正在把缺失曲目提交到 MusicOps 入库…')
@@ -750,9 +757,9 @@ class AccountUI:
                           '入库完成后重新发一次歌单链接，就能把这几首也放进歌单。',
                       keyboard=[[{'text':'查看我的歌单同步','callback_data':'acct:sync'}]])
             return
-        self.send(uid,'正在写入 Navidrome…')
+        self.send(uid,'正在写入你绑定的 Navidrome 私有歌单…')
         apply_mode='overwrite' if mode in ('over','overwrite') else 'new'
-        result=self.client.call(uid,'playlist_import',stage='apply',mode=apply_mode,key=key)
+        result=self.client.call(uid,'playlist_import',stage='apply',mode=apply_mode,key=key,skip_auto_fill=bool(skip_auto_fill))
         if not result.get('ok'):return self.error(uid,result)
         verb='覆盖' if result.get('mode')=='overwrite' else '创建'
         extra=''
@@ -1044,7 +1051,8 @@ class AccountUI:
         if added.get('track_count'):
             lines.append(f'解析曲目：{self.esc(added.get("track_count"))} 首')
         if added.get('async_enqueue'):
-            lines.append('大歌单已保存并转入后台全量比对曲库与入队（Qobuz 优先 → 流媒体回退，自动无损下载、刮削并入库）。')
+            scope_lbl = '全专辑入库' if complete_album else '仅单曲入库'
+            lines.append(f'大歌单已保存并转入后台分批全量入队（<b>{scope_lbl}</b>，每批 200 首防超时，完成后将自动发送入队统计回执）。')
         else:
             lines.append(f'已进入 MusicOps 下载入库队列（本次入队：{self.esc(queued)} 项），将按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。')
         kb = [[{'text': '📡 查看我的/全部订阅', 'callback_data': 'acct:sub:list'}]]
@@ -1062,8 +1070,8 @@ class AccountUI:
         self.send(uid, '\n'.join(lines), keyboard=kb)
         if is_playlist_media and auto_import_playlist:
             url = self.playlist_link(target) or target
-            self.send(uid, '📂 正在自动导入到你绑定的 <b>Navidrome</b> 歌单（<b>Plex</b> 将随后自动同步）…')
-            self.start_import(uid, url)
+            self.send(uid, '📂 正在自动匹配并为你自己绑定的 <b>Navidrome</b> 账号创建/更新私有歌单（仅你可见，<b>Plex</b> 约 2 分钟自动同步）…')
+            self.start_import(uid, url, auto_apply=True, skip_auto_fill=True)
 
     def render_subscriptions(self, uid):
         res = self.client.call(uid, 'musicops_sub', op='list')

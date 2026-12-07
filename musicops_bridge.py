@@ -815,12 +815,11 @@ def _save_and_enqueue_lines(
     async_enq = False
 
     def _run_enqueue(target_pid):
+        def _enq_with_batches(job_target):
+            return _enqueue_playlist_batched(job_target, len(lines), bool(complete_album))
+
         try:
-            return _v1(
-                '/v1/playlists/enqueue',
-                {'job_id': target_pid, 'album_completion': bool(complete_album)},
-                timeout=600,
-            )
+            return _enq_with_batches(target_pid)
         except MusicOpsError as e:
             # 兼容 MusicOps v1.0.66：若 /v1/playlists/enqueue 仅识别 incoming/playlist-<job_id>.m3u，
             # 先通过 /v1/search(scene='playlist', playlist_id=pid) 挂载任务清单再入队。
@@ -836,14 +835,19 @@ def _save_and_enqueue_lines(
                         'query': name,
                         'expected_title': name,
                         'synthetic': False,
+                        'identity': {
+                            'evidence_id': f'ev-{job_id}',
+                            'kind': 'catalog',
+                            'source': 'musicops-tgbot',
+                            'subject_id': target_pid,
+                            'tracklist_verified': False,
+                            'identity_confirmed': False,
+                            'payload': name,
+                        },
                     },
                     timeout=60,
                 )
-                return _v1(
-                    '/v1/playlists/enqueue',
-                    {'job_id': job_id, 'album_completion': bool(complete_album)},
-                    timeout=600,
-                )
+                return _enq_with_batches(job_id)
             raise
 
     if subscribe and pid:
@@ -884,12 +888,61 @@ def _save_and_enqueue_lines(
     }
 
 
+def _enqueue_playlist_batched(job_id: str, total_tracks: int, complete_album: bool, batch_size: int = 200):
+    """按每批 batch_size 首分批调用 /v1/playlists/enqueue，彻底避免数千首大歌单单次超时。"""
+    if total_tracks <= 0 or total_tracks <= batch_size:
+        return _v1(
+            '/v1/playlists/enqueue',
+            {'job_id': job_id, 'album_completion': bool(complete_album)},
+            timeout=180,
+        )
+    created_total = 0
+    albums_total = 0
+    skipped_total = 0
+    unmatched_total = 0
+    failed_batches = 0
+    for start in range(0, total_tracks, batch_size):
+        end = min(total_tracks, start + batch_size)
+        indices = list(range(start, end))
+        try:
+            resp = _v1(
+                '/v1/playlists/enqueue',
+                {'job_id': job_id, 'indices': indices, 'album_completion': bool(complete_album)},
+                timeout=180,
+            )
+        except MusicOpsError as exc:
+            # 首批遇到清单缺失直接上抛触发外层兜底逻辑
+            if start == 0 and ('PLAYLIST_NOT_FOUND' in str(exc) or '没有找到这份歌单的曲目文件' in str(exc)):
+                raise
+            failed_batches += 1
+            logger.warning('大歌单分批 enqueue 失败 %s [%d:%d]: %s', job_id, start, end, exc)
+            continue
+        rep = resp.get('report') if isinstance(resp, dict) else None
+        if isinstance(rep, dict):
+            created_total += len(rep.get('created') or [])
+            albums_total += int(rep.get('albums') or 0)
+            skipped_total += len(rep.get('skipped') or [])
+            unmatched_total += len(rep.get('unmatched') or [])
+    return {
+        'ok': True,
+        'queued': created_total,
+        'report': {
+            'created_count': created_total,
+            'albums': albums_total,
+            'skipped_count': skipped_total,
+            'unmatched_count': unmatched_total,
+            'failed_batches': failed_batches,
+        },
+    }
+
+
 def process_playlist(
     url_or_id: str,
     subscribe: bool = True,
     platform: str = '',
     interval_hours: int = 6,
     complete_album: bool = False,
+    tg_id: int = 0,
 ):
     raw = extract_url(url_or_id)
     if not raw:
@@ -951,24 +1004,44 @@ def process_playlist(
     enq = {}
     async_enq = False
     enqueue_target = job_id or playlist_id
+    pl_display_name = body.get('name') or (body.get('playlist') or {}).get('name') or playlist_id or raw
     if enqueue_target:
         if track_count > 100 or track_count == 0:
-            # 大歌单（数百/数千首）逐首比对十万曲库并批量建任务耗时较长，
-            # 放入后台守护线程异步执行（600s 超时），防止前端同步等待触发 timed out。
+            # 大歌单（数百/数千首）按每批 200 首后台分批调用 /v1/playlists/enqueue，
+            # 既防止前端超时，又避免单次 4000+ 首入队超过 600s 中断，完成后主动推送统计回执。
             async_enq = True
 
-            def _bg_enqueue(target=enqueue_target, sub_pid=playlist_id, do_sub=bool(subscribe)):
+            def _bg_enqueue(
+                target=enqueue_target,
+                sub_pid=playlist_id,
+                do_sub=bool(subscribe),
+                total=track_count,
+                pl_name=pl_display_name,
+                notify_uid=int(tg_id or 0),
+                is_full_album=bool(complete_album),
+            ):
+                rep = {}
                 try:
-                    _v1(
-                        '/v1/playlists/enqueue',
-                        {'job_id': target, 'album_completion': bool(complete_album)},
-                        timeout=600,
-                    )
+                    out = _enqueue_playlist_batched(target, total, is_full_album, batch_size=200)
+                    rep = (out or {}).get('report') or {}
                 except MusicOpsError as exc:
                     if not job_id and ('PLAYLIST_NOT_FOUND' in str(exc) or '没有找到这份歌单的曲目文件' in str(exc)):
                         logger.warning('歌单 %s 未生成可入队清单，跳过额外 enqueue: %s', sub_pid, exc)
                     else:
-                        logger.warning('后台大歌单 enqueue 失败 %s: %s', target, exc)
+                        logger.warning('后台大歌单分批 enqueue 失败 %s: %s', target, exc)
+                if notify_uid > 0:
+                    created_n = int(rep.get('created_count') or len(rep.get('created') or []))
+                    albums_n = int(rep.get('albums') or 0)
+                    skipped_n = int(rep.get('skipped_count') or len(rep.get('skipped') or []))
+                    mode_lbl = '全专辑入库' if is_full_album else '仅单曲入库'
+                    _send_tg_text(
+                        notify_uid,
+                        f'✅ <b>MusicOps 歌单后台入队完成</b>（{mode_lbl}）\n'
+                        f'歌单：<b>{html.escape(str(pl_name))}</b>（共 {total} 首）\n'
+                        f'• 新建入库任务：<b>{created_n}</b> 项（涉及 <b>{albums_n}</b> 张专辑）\n'
+                        f'• 跳过库内已有：<b>{skipped_n}</b> 首\n'
+                        'MusicOps 正在按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。',
+                    )
                 if do_sub and sub_pid:
                     _safe_check(sub_pid)
 
@@ -1781,7 +1854,7 @@ def process_media_url(raw_url: str, subscribe: bool = True, tg_id: int = 0, comp
     plat = detect_platform(url)
     kind = detect_url_kind(url)
     if kind == 'playlist':
-        res = process_playlist(url, subscribe=subscribe, platform=plat, complete_album=complete_album)
+        res = process_playlist(url, subscribe=subscribe, platform=plat, complete_album=complete_album, tg_id=tg_id)
         if subscribe and res.get('playlist_id'):
             record_sub_owner(res['playlist_id'], tg_id)
         res['media_kind'] = 'playlist'

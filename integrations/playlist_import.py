@@ -605,7 +605,7 @@ def handle(service, tg, data):
     if stage == 'finalize':
         return finalize_stage(service, uid, str(data.get('key', '')))
     if stage == 'apply':
-        mode = 'overwrite' if str(data.get('mode')) == 'overwrite' else 'new'
+        mode = 'overwrite' if str(data.get('mode')) in ('over', 'overwrite') else 'new'
         return apply_stage(service, uid, str(data.get('key', '')), mode)
     if stage == 'ingest':
         return ingest_stage(service, uid, str(data.get('key', '')))

@@ -339,11 +339,16 @@ class AccountUI:
         return True
     def handle_callback(self,cq):
         data=cq.get('data','')
-        if not data.startswith('acct:'):return False
+        if data.startswith('acct:'):
+            action=data[5:]
+        elif data.startswith('pl|'):
+            # 向下兼容旧消息里已发出的裸 pl| 歌单导入按钮，防止掉入电台点歌选曲兜底逻辑
+            action=data
+        else:
+            return False
         uid=(cq.get('from') or {}).get('id');chat=(cq.get('message') or {}).get('chat') or {}
         self.tg('answerCallbackQuery',callback_query_id=cq.get('id'),text='正在处理…')
         if not uid or chat.get('type','private')!='private':self.private_link(chat.get('id'));return True
-        action=data[5:]
         if action.startswith('pl|'):
             try:_,mode,key=action.split('|',2)
             except ValueError:return True
@@ -643,10 +648,10 @@ class AccountUI:
             if existing:
                 lines.append('')
                 lines.append('此前导入过：'+self.esc(existing.get('name'))+'（'+str(existing.get('count'))+' 首）')
-                keyboard.append([{'text':'覆盖原歌单','callback_data':'pl|over|'+key},
-                                 {'text':'生成新歌单','callback_data':'pl|new|'+key}])
+                keyboard.append([{'text':'覆盖原歌单','callback_data':'acct:pl|over|'+key},
+                                 {'text':'生成新歌单','callback_data':'acct:pl|new|'+key}])
             else:
-                keyboard.append([{'text':'创建歌单','callback_data':'pl|new|'+key}])
+                keyboard.append([{'text':'创建歌单','callback_data':'acct:pl|new|'+key}])
         else:
             lines.append('')
             lines.append('库里一首都没匹配上，暂时无法创建歌单。')
@@ -655,8 +660,8 @@ class AccountUI:
             lines.append('')
             lines.append('💡 点击「创建/覆盖歌单」后，系统会自动将缺失曲目提交至 MusicOps 后台补齐入库。')
         if ingestible:
-            keyboard.append([{'text':'仅把 %d 首缺失提交 MusicOps 入库' % ingestible,'callback_data':'pl|ingest|'+key}])
-        keyboard.append([{'text':'取消','callback_data':'pl|cancel|'+key}])
+            keyboard.append([{'text':'仅把 %d 首缺失提交 MusicOps 入库' % ingestible,'callback_data':'acct:pl|ingest|'+key}])
+        keyboard.append([{'text':'取消','callback_data':'acct:pl|cancel|'+key}])
         text='\n'.join(lines)
         if message_id:
             return self.tg('editMessageText',chat_id=uid,message_id=message_id,text=text,parse_mode='HTML',reply_markup={'inline_keyboard':keyboard})
@@ -673,7 +678,8 @@ class AccountUI:
                       keyboard=[[{'text':'查看我的歌单同步','callback_data':'acct:sync'}]])
             return
         self.send(uid,'正在写入 Navidrome…')
-        result=self.client.call(uid,'playlist_import',stage='apply',mode=mode,key=key)
+        apply_mode='overwrite' if mode in ('over','overwrite') else 'new'
+        result=self.client.call(uid,'playlist_import',stage='apply',mode=apply_mode,key=key)
         if not result.get('ok'):return self.error(uid,result)
         verb='覆盖' if result.get('mode')=='overwrite' else '创建'
         extra=''

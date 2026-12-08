@@ -944,7 +944,7 @@ def _sync_single_subscription(service, record):
     existing_entries = []
     playlist_exists = False
 
-    # 1. 查找已有私有歌单（优先按 nav_pl_id，其次按 owner+私有+同名兜底）
+    # 1. 查找已有私有歌单（严禁在网络/超时异常时误判为“不存在”而重复新建同名歌单！）
     if nav_pl_id:
         try:
             pl_obj = (client.call('getPlaylist', id=nav_pl_id) or {}).get('playlist') or {}
@@ -952,24 +952,26 @@ def _sync_single_subscription(service, record):
                 playlist_exists = True
                 existing_entries = pl_obj.get('entry') or []
                 pl_name = str(pl_obj.get('name') or pl_name)[:120]
-        except Exception:
+        except Exception as e:
+            # 只有明确确认不存在时才回退按名称查找；超时/连接/服务端临时错误直接中止本轮，绝不重复建单
+            msg = str(e).lower()
+            if not any(tok in msg for tok in ('not found', 'code=70', 'code":70', 'does not exist')):
+                raise RuntimeError(f'读取已有歌单 {nav_pl_id} 临时失败，跳过本轮防止重复建单: {e}') from e
             playlist_exists = False
 
     if not playlist_exists:
-        try:
-            all_pls = ((client.call('getPlaylists') or {}).get('playlists') or {}).get('playlist') or []
-            for row in all_pls:
-                if row.get('public') or row.get('readonly') or row.get('isSmart'):
-                    continue
-                if str(row.get('name') or '').strip() == pl_name:
-                    nav_pl_id = str(row.get('id') or '')
-                    if nav_pl_id:
-                        pl_obj = (client.call('getPlaylist', id=nav_pl_id) or {}).get('playlist') or {}
-                        existing_entries = pl_obj.get('entry') or []
-                        playlist_exists = True
-                        break
-        except Exception as e:
-            logger.warning('枚举用户 %s Navidrome 歌单失败: %s', nav_uid, e)
+        # 枚举已有歌单若失败，直接抛错中止本轮，绝不允许盲目 createPlaylist 造成重复歌单
+        all_pls = ((client.call('getPlaylists') or {}).get('playlists') or {}).get('playlist') or []
+        for row in all_pls:
+            if row.get('public') or row.get('readonly') or row.get('isSmart'):
+                continue
+            if str(row.get('name') or '').strip() == pl_name:
+                nav_pl_id = str(row.get('id') or '')
+                if nav_pl_id:
+                    pl_obj = (client.call('getPlaylist', id=nav_pl_id) or {}).get('playlist') or {}
+                    existing_entries = pl_obj.get('entry') or []
+                    playlist_exists = True
+                    break
 
     existing_ids = [str(x.get('id')) for x in existing_entries if x.get('id')]
     existing_id_set = set(existing_ids)

@@ -205,7 +205,7 @@ def dispatch(service, tg, action, data):
                     raise AccountError('invalid', '缺少订阅 ID。')
                 if not (is_admin or _call_bridge(musicops_bridge.can_manage_sub, tg, pid, config=cfg)):
                     raise AccountError('forbidden', '只能取消你自己的订阅。')
-                _call_bridge(musicops_bridge.delete_subscription, pid, config=cfg)
+                _call_bridge(musicops_bridge.delete_subscription, pid, tg_id=tg, is_admin=is_admin, config=cfg)
                 return {'deleted': True, 'playlist_id': pid}
             raise AccountError('invalid', '不支持的订阅操作。')
         except musicops_bridge.MusicOpsError as error:

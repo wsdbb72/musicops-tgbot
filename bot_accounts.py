@@ -460,12 +460,12 @@ class AccountUI:
                 url = self.playlist_link(raw_url) or raw_url
                 self.send(uid, '📂 正在为你创建个人 Navidrome 私有歌单（Plex 将随后自动同步）…')
                 applied = self.start_import(uid, url, auto_apply=True, skip_auto_fill=True)
-                if is_sub:
+                if is_sub and isinstance(applied, dict) and applied.get('nav_id'):
                     reg = self.client.call(
                         uid, 'playlist_import', stage='register_sync',
                         url=url, playlist_id=sub_pid,
-                        name=(applied or {}).get('name') or sub_name,
-                        nav_pl_id=(applied or {}).get('nav_id') or '',
+                        name=applied.get('name') or sub_name,
+                        nav_pl_id=applied.get('nav_id') or '',
                     )
                     if reg.get('ok'):
                         self.send(uid, '🔄 已开启该订阅歌单的个人歌单长期自动同步：后续歌单新增及 MusicOps 新入库曲目都将自动增量同步到你的 Navidrome & Plex 私有歌单。')
@@ -616,22 +616,33 @@ class AccountUI:
         reply(self.esc(text),keyboard=keyboard)
     PLAYLIST_HOSTS=('music.163.com','y.music.163.com','163cn.tv','163cn.link',
                     'y.qq.com','c.y.qq.com','c6.y.qq.com','i.y.qq.com',
-                    'kugou.com','t1.kugou.com','kuwo.cn','m.kuwo.cn',
-                    'qishui.douyin.com','music.douyin.com','v.douyin.com',
-                    'music.migu.cn','bilibili.com','b23.tv','music.apple.com','open.spotify.com',
-                    'spotify.link','music.youtube.com','youtube.com','youtu.be','tidal.com','qobuz.com','deezer.com','deezer.page.link')
+                    'kugou.com','t1.kugou.com','t2.kugou.com','kuwo.cn','m.kuwo.cn',
+                    'qishui.douyin.com','music.douyin.com','v.douyin.com','douyin.com','luna.music.douyin.com',
+                    'music.migu.cn','migu.cn','bilibili.com','b23.tv','music.apple.com',
+                    'open.spotify.com','spotify.com','spotify.link',
+                    'music.youtube.com','youtube.com','youtu.be',
+                    'qobuz.com','open.qobuz.com','deezer.com','deezer.page.link','link.deezer.com')
     def playlist_link(self,text):
         match=re.search(r'https?://[^\s<>]+',text or '')
         if not match:return None
         url=match.group(0)
-        return url if any(host in url for host in self.PLAYLIST_HOSTS) else None
+        from urllib.parse import urlparse
+        host=(urlparse(url).hostname or '').lower().rstrip('.')
+        if not host:return None
+        return url if any(host==h or host.endswith('.'+h) for h in self.PLAYLIST_HOSTS) else None
     def send_photo(self,chat_id,data_url,caption=''):
         """把 MusicOps 返回的 data:image/png;base64 直接当图片发给用户。"""
         import base64
         if not data_url or ',' not in data_url:return False
         try:
             raw=base64.b64decode(data_url.split(',',1)[1])
-            token=os.environ.get('TG_TOKEN','')
+            token=(os.environ.get('TG_TOKEN','') or os.environ.get('MUSIC_TELEGRAM_TOKEN','') or os.environ.get('TELEGRAM_BOT_TOKEN','')).strip()
+            if not token:
+                try:
+                    import musicops_bridge
+                    token=musicops_bridge._read_tg_bot_token()
+                except Exception:
+                    token=''
             if not token:return False
             r=requests.post('https://api.telegram.org/bot'+token+'/sendPhoto',
                             data={'chat_id':chat_id,'caption':caption,'parse_mode':'HTML'},
@@ -686,8 +697,10 @@ class AccountUI:
         if not result.get('ok'):
             code=str(result.get('code') or '')
             if code.startswith('need_login:'):
-                return self.offer_login(uid,url,code.split(':',1)[1])
-            return self.error(uid,result)
+                self.offer_login(uid,url,code.split(':',1)[1])
+                return None
+            self.error(uid,result)
+            return None
         if result.get('complete'):
             if auto_apply and result.get('matched_count'):
                 mode='overwrite' if result.get('existing') else 'new'
@@ -707,10 +720,13 @@ class AccountUI:
         prev_cursor=-1
         while True:
             batch=self.client.call(uid,'playlist_import',stage='match',key=key)
-            if not batch.get('ok'):return self.error(uid,batch)
+            if not batch.get('ok'):
+                self.error(uid,batch)
+                return None
             cursor=int(batch.get('cursor') or 0)
             if cursor<=prev_cursor:
-                return self.error(uid,{'message':'歌单匹配进度异常中断，请稍后重试。'})
+                self.error(uid,{'message':'歌单匹配进度异常中断，请稍后重试。'})
+                return None
             prev_cursor=cursor
             if step and (cursor>=next_report or cursor>=total):
                 miss=batch.get('missing') or []
@@ -723,7 +739,9 @@ class AccountUI:
                 next_report=cursor+step
             if cursor>=total:break
         final=self.client.call(uid,'playlist_import',stage='finalize',key=key)
-        if not final.get('ok'):return self.error(uid,final)
+        if not final.get('ok'):
+            self.error(uid,final)
+            return None
         if auto_apply and final.get('matched_count'):
             mode='overwrite' if final.get('existing') else 'new'
             return self.apply_import(uid,key,mode,skip_auto_fill=skip_auto_fill)
@@ -1123,12 +1141,12 @@ class AccountUI:
             url = self.playlist_link(target) or target
             self.send(uid, '📂 正在自动匹配并为你自己绑定的 <b>Navidrome</b> 账号创建/更新私有歌单（仅你可见，<b>Plex</b> 约 5 分钟自动同步）…')
             applied = self.start_import(uid, url, auto_apply=True, skip_auto_fill=True)
-            if subscribe:
+            if subscribe and isinstance(applied, dict) and applied.get('nav_id'):
                 reg = self.client.call(
                     uid, 'playlist_import', stage='register_sync',
                     url=url, playlist_id=pid,
-                    name=(applied or {}).get('name') or name,
-                    nav_pl_id=(applied or {}).get('nav_id') or '',
+                    name=applied.get('name') or name,
+                    nav_pl_id=applied.get('nav_id') or '',
                 )
                 if reg.get('ok'):
                     self.send(uid, '🔄 已开启该订阅歌单的个人歌单长期自动同步：后续歌单新增及 MusicOps 新入库补齐的曲目，都会自动增量同步到你的 Navidrome & Plex 私有歌单。')

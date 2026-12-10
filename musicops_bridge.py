@@ -43,7 +43,9 @@ UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 # 允许访问的已知音乐平台域名白名单（防 SSRF）
 ALLOWED_MUSIC_HOSTS = (
     'music.163.com',
+    'y.music.163.com',
     '163cn.tv',
+    '163cn.link',
     'y.qq.com',
     'c.y.qq.com',
     'c6.y.qq.com',
@@ -60,6 +62,7 @@ ALLOWED_MUSIC_HOSTS = (
     't1.kugou.com',
     't2.kugou.com',
     'kuwo.cn',
+    'm.kuwo.cn',
     'migu.cn',
     'music.migu.cn',
     'qishui.douyin.com',
@@ -81,6 +84,7 @@ SHORT_URL_HOSTS = (
     'qishui.douyin.com',
     'v.douyin.com',
     '163cn.tv',
+    '163cn.link',
     'b23.tv',
     'spotify.link',
     'c6.y.qq.com',
@@ -188,12 +192,35 @@ def _locked_json_file(path: Path):
                     pass
 
 
-def _read_json_unlocked(path: Path, default_factory):
+def _backup_corrupt_json_unlocked(path: Path) -> Path:
+    ts = int(time.time())
+    backup = path.with_name(f'{path.name}.corrupt-{ts}')
+    idx = 1
+    while backup.exists():
+        backup = path.with_name(f'{path.name}.corrupt-{ts}-{idx}')
+        idx += 1
+    try:
+        os.replace(str(path), str(backup))
+    except OSError as exc:
+        logger.error('备份损坏状态文件失败 %s -> %s: %s', path, backup, exc)
+    return backup
+
+
+def _read_json_unlocked(path: Path, default_factory, *, strict: bool = False):
     if not path.exists():
         return default_factory()
+    expected_type = list if default_factory is list else (dict if default_factory is dict else None)
     try:
-        return json.loads(path.read_text(encoding='utf-8'))
+        raw = path.read_text(encoding='utf-8-sig')
+        data = json.loads(raw)
+        if expected_type is not None and not isinstance(data, expected_type):
+            raise ValueError(f'期望顶层类型为 {expected_type.__name__}，实际为 {type(data).__name__}')
+        return data
     except Exception as e:
+        if strict:
+            backup = _backup_corrupt_json_unlocked(path)
+            logger.error('状态文件解析或类型校验失败，已备份至 %s: %s', backup, e)
+            raise MusicOpsError(f'状态文件 {path.name} 已损坏（已备份为 {backup.name}），为保护数据已拒绝覆写') from e
         logger.warning('读取 JSON 文件失败 %s: %s', path, e)
         return default_factory()
 
@@ -243,7 +270,7 @@ def _save_json_file(path: Path, data):
 
 def _update_json_file(path: Path, default_factory, mutator):
     with _locked_json_file(path):
-        current = _read_json_unlocked(path, default_factory)
+        current = _read_json_unlocked(path, default_factory, strict=True)
         updated = mutator(current)
         _write_json_atomic_unlocked(path, updated)
         return updated
@@ -436,7 +463,7 @@ def expand_short_url(url: str) -> str:
 def detect_platform(raw_url: str) -> str:
     u = extract_url(raw_url)
     host = (urllib.parse.urlparse(u).hostname or '').lower().rstrip('.')
-    if _host_matches(host, ('music.163.com', '163cn.tv')):
+    if _host_matches(host, ('music.163.com', 'y.music.163.com', '163cn.tv', '163cn.link')):
         return 'netease'
     if _host_matches(host, ('y.qq.com', 'c.y.qq.com', 'c6.y.qq.com', 'i.y.qq.com')):
         return 'qqmusic'
@@ -888,8 +915,38 @@ def _save_and_enqueue_lines(
     }
 
 
-def _enqueue_playlist_batched(job_id: str, total_tracks: int, complete_album: bool, batch_size: int = 200):
-    """按每批 batch_size 首分批调用 /v1/playlists/enqueue，彻底避免数千首大歌单单次超时。"""
+def _record_failed_enqueue_batches(job_id: str, playlist_id: str, name: str, failed_batches: int, failed_ranges, error: str = ''):
+    try:
+        failed_file = STATE_DIR / 'failed-enqueue-batches.json'
+
+        def _append(rows):
+            if not isinstance(rows, list):
+                rows = []
+            rows.append({
+                'job_id': str(job_id or ''),
+                'playlist_id': str(playlist_id or ''),
+                'name': str(name or ''),
+                'failed_batches': int(failed_batches or 0),
+                'failed_ranges': list(failed_ranges or []),
+                'error': str(error or ''),
+                'ts': int(time.time()),
+            })
+            return rows[-200:]
+
+        _update_json_file(failed_file, list, _append)
+    except Exception as exc:
+        logger.warning('记录失败入队批次补偿信息失败 %s: %s', job_id, exc)
+
+
+def _enqueue_playlist_batched(
+    job_id: str,
+    total_tracks: int,
+    complete_album: bool,
+    batch_size: int = 200,
+    max_retries: int = 2,
+    retry_delay: float = 1.0,
+):
+    """按每批 batch_size 首分批调用 /v1/playlists/enqueue，支持失败批次退避重试并如实汇报失败批次。"""
     if total_tracks <= 0 or total_tracks <= batch_size:
         return _v1(
             '/v1/playlists/enqueue',
@@ -901,21 +958,34 @@ def _enqueue_playlist_batched(job_id: str, total_tracks: int, complete_album: bo
     skipped_total = 0
     unmatched_total = 0
     failed_batches = 0
+    failed_ranges = []
     for start in range(0, total_tracks, batch_size):
         end = min(total_tracks, start + batch_size)
         indices = list(range(start, end))
-        try:
-            resp = _v1(
-                '/v1/playlists/enqueue',
-                {'job_id': job_id, 'indices': indices, 'album_completion': bool(complete_album)},
-                timeout=180,
-            )
-        except MusicOpsError as exc:
-            # 首批遇到清单缺失直接上抛触发外层兜底逻辑
-            if start == 0 and ('PLAYLIST_NOT_FOUND' in str(exc) or '没有找到这份歌单的曲目文件' in str(exc)):
-                raise
+        resp = None
+        last_exc = None
+        for attempt in range(max(0, int(max_retries)) + 1):
+            try:
+                resp = _v1(
+                    '/v1/playlists/enqueue',
+                    {'job_id': job_id, 'indices': indices, 'album_completion': bool(complete_album)},
+                    timeout=180,
+                )
+                last_exc = None
+                break
+            except MusicOpsError as exc:
+                # 首批遇到清单缺失直接上抛触发外层兜底逻辑
+                if start == 0 and ('PLAYLIST_NOT_FOUND' in str(exc) or '没有找到这份歌单的曲目文件' in str(exc)):
+                    raise
+                last_exc = exc
+                if attempt < max(0, int(max_retries)):
+                    delay = float(retry_delay) * (2 ** attempt)
+                    if delay > 0:
+                        time.sleep(delay)
+        if last_exc is not None:
             failed_batches += 1
-            logger.warning('大歌单分批 enqueue 失败 %s [%d:%d]: %s', job_id, start, end, exc)
+            failed_ranges.append([start, end])
+            logger.warning('大歌单分批 enqueue 失败 %s [%d:%d]（已重试 %d 次）: %s', job_id, start, end, max_retries, last_exc)
             continue
         rep = resp.get('report') if isinstance(resp, dict) else None
         if isinstance(rep, dict):
@@ -924,7 +994,7 @@ def _enqueue_playlist_batched(job_id: str, total_tracks: int, complete_album: bo
             skipped_total += len(rep.get('skipped') or [])
             unmatched_total += len(rep.get('unmatched') or [])
     return {
-        'ok': True,
+        'ok': failed_batches == 0,
         'queued': created_total,
         'report': {
             'created_count': created_total,
@@ -932,6 +1002,7 @@ def _enqueue_playlist_batched(job_id: str, total_tracks: int, complete_album: bo
             'skipped_count': skipped_total,
             'unmatched_count': unmatched_total,
             'failed_batches': failed_batches,
+            'failed_ranges': failed_ranges,
         },
     }
 
@@ -1021,6 +1092,7 @@ def process_playlist(
                 is_full_album=bool(complete_album),
             ):
                 rep = {}
+                enqueue_err = ''
                 try:
                     out = _enqueue_playlist_batched(target, total, is_full_album, batch_size=200)
                     rep = (out or {}).get('report') or {}
@@ -1028,21 +1100,49 @@ def process_playlist(
                     if not job_id and ('PLAYLIST_NOT_FOUND' in str(exc) or '没有找到这份歌单的曲目文件' in str(exc)):
                         logger.warning('歌单 %s 未生成可入队清单，跳过额外 enqueue: %s', sub_pid, exc)
                     else:
+                        enqueue_err = str(exc)
                         logger.warning('后台大歌单分批 enqueue 失败 %s: %s', target, exc)
+                failed_batches = int(rep.get('failed_batches') or 0)
+                failed_ranges = rep.get('failed_ranges') or []
+                unmatched_n = int(rep.get('unmatched_count') or len(rep.get('unmatched') or []))
+                has_failure = bool(enqueue_err) or failed_batches > 0
+                if has_failure:
+                    _record_failed_enqueue_batches(
+                        target, sub_pid, pl_name, failed_batches or 1, failed_ranges, error=enqueue_err
+                    )
                 if notify_uid > 0:
                     created_n = int(rep.get('created_count') or len(rep.get('created') or []))
                     albums_n = int(rep.get('albums') or 0)
                     skipped_n = int(rep.get('skipped_count') or len(rep.get('skipped') or []))
                     mode_lbl = '全专辑入库' if is_full_album else '仅单曲入库'
-                    _send_tg_text(
-                        notify_uid,
-                        f'✅ <b>MusicOps 歌单后台入队完成</b>（{mode_lbl}）\n'
-                        f'歌单：<b>{html.escape(str(pl_name))}</b>（共 {total} 首）\n'
-                        f'• 新建入库任务：<b>{created_n}</b> 项（涉及 <b>{albums_n}</b> 张专辑）\n'
-                        f'• 跳过库内已有：<b>{skipped_n}</b> 首\n'
-                        'MusicOps 正在按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。',
-                    )
-                if do_sub and sub_pid:
+                    extra_lines = ''
+                    if unmatched_n > 0:
+                        extra_lines += f'• 未匹配曲目：<b>{unmatched_n}</b> 首\n'
+                    if has_failure:
+                        err_hint = f'• 失败批次：<b>{failed_batches or 1}</b> 批（已保留补偿记录）\n'
+                        if enqueue_err:
+                            err_hint += f'• 错误信息：{html.escape(enqueue_err)}\n'
+                        _send_tg_text(
+                            notify_uid,
+                            f'⚠️ <b>MusicOps 歌单后台入队部分失败</b>（{mode_lbl}）\n'
+                            f'歌单：<b>{html.escape(str(pl_name))}</b>（共 {total} 首）\n'
+                            f'• 新建入库任务：<b>{created_n}</b> 项（涉及 <b>{albums_n}</b> 张专辑）\n'
+                            f'• 跳过库内已有：<b>{skipped_n}</b> 首\n'
+                            f'{extra_lines}'
+                            f'{err_hint}'
+                            '已暂停本次首查，避免将漏入队曲目误标为已存在；请稍后重试或联系管理员补偿。',
+                        )
+                    else:
+                        _send_tg_text(
+                            notify_uid,
+                            f'✅ <b>MusicOps 歌单后台入队完成</b>（{mode_lbl}）\n'
+                            f'歌单：<b>{html.escape(str(pl_name))}</b>（共 {total} 首）\n'
+                            f'• 新建入库任务：<b>{created_n}</b> 项（涉及 <b>{albums_n}</b> 张专辑）\n'
+                            f'• 跳过库内已有：<b>{skipped_n}</b> 首\n'
+                            f'{extra_lines}'
+                            'MusicOps 正在按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。',
+                        )
+                if do_sub and sub_pid and not has_failure:
                     _safe_check(sub_pid)
 
             threading.Thread(target=_bg_enqueue, daemon=True).start()
@@ -1215,7 +1315,12 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
         sub_id = 'mbartist-' + hashlib.sha1(raw.encode('utf-8')).hexdigest()[:12]
         if subscribe:
             def _upsert_sub(rows):
+                existing = next((r for r in rows if r.get('id') == sub_id), None)
                 new_rows = [r for r in rows if r.get('id') != sub_id]
+                merged_seen = list(existing.get('seen_rgids') or []) if isinstance(existing, dict) else []
+                for rgid in seen_rgids:
+                    if rgid and rgid not in merged_seen:
+                        merged_seen.append(rgid)
                 last_msg = f'MusicBrainz 正规专辑/EP 共 {len(albums)} 张，已入队 {queued} 张'
                 if bg_albums:
                     last_msg += f'（其余 {len(bg_albums)} 张后台入队中）'
@@ -1225,7 +1330,7 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
                     'name': art_name,
                     'interval_hours': max(6, min(168, int(interval_hours or 24))),
                     'paused': False,
-                    'seen_rgids': seen_rgids,
+                    'seen_rgids': merged_seen,
                     'last_result': last_msg,
                 })
                 return new_rows
@@ -1546,21 +1651,60 @@ def check_subscription(playlist_id: str):
     return _v1('/v1/subscriptions/check', {'playlist_id': pid}, timeout=120)
 
 
-def _remove_sub_owner(pid: str):
+def _normalize_owner_ids(val) -> list:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return [val] if val > 0 else []
+    if isinstance(val, (list, tuple, set)):
+        out = []
+        for item in val:
+            try:
+                uid = int(item)
+            except Exception:
+                continue
+            if uid > 0 and uid not in out:
+                out.append(uid)
+        return out
+    try:
+        uid = int(val)
+        return [uid] if uid > 0 else []
+    except Exception:
+        return []
+
+
+def _remove_sub_owner(pid: str, tg_id: int = 0) -> list:
     if not pid:
-        return
+        return []
+    remaining = []
+    target_uid = int(tg_id or 0)
 
     def _drop(mapping):
-        if isinstance(mapping, dict):
-            mapping.pop(str(pid), None)
+        nonlocal remaining
+        if not isinstance(mapping, dict):
+            mapping = {}
+        key = str(pid)
+        if target_uid <= 0:
+            mapping.pop(key, None)
+            remaining = []
             return mapping
-        return {}
+        owners = _normalize_owner_ids(mapping.get(key))
+        remaining = [u for u in owners if u != target_uid]
+        if remaining:
+            mapping[key] = remaining
+        else:
+            mapping.pop(key, None)
+        return mapping
 
     _update_json_file(SUB_OWNERS_FILE, dict, _drop)
+    return remaining
 
 
-def delete_subscription(playlist_id: str):
+def delete_subscription(playlist_id: str, tg_id: int = 0, is_admin: bool = False):
     pid = str(playlist_id).strip()
+    uid = int(tg_id or 0)
+    if uid > 0 and not is_admin:
+        remaining = _remove_sub_owner(pid, tg_id=uid)
+        if remaining:
+            return {'ok': True, 'detached': True, 'remaining_owners': len(remaining)}
     if pid.startswith('mbartist-'):
         _update_json_file(
             ARTIST_MB_SUBS_FILE,
@@ -1639,11 +1783,18 @@ def _save_sub_owners(mapping):
 def record_sub_owner(pid: str, tg_id: int):
     if not pid or not tg_id:
         return
+    uid = int(tg_id)
+    if uid <= 0:
+        return
 
     def _set_owner(mapping):
         if not isinstance(mapping, dict):
             mapping = {}
-        mapping[str(pid)] = int(tg_id)
+        key = str(pid)
+        owners = _normalize_owner_ids(mapping.get(key))
+        if uid not in owners:
+            owners.append(uid)
+        mapping[key] = owners
         return mapping
 
     _update_json_file(SUB_OWNERS_FILE, dict, _set_owner)
@@ -1661,7 +1812,7 @@ def list_subscriptions_for_user(tg_id: int, config=None, is_admin=None):
     if uid <= 0:
         return []
     owners = _load_sub_owners()
-    return [r for r in rows if int(owners.get(str(r.get('playlist_id', '')), 0)) == uid]
+    return [r for r in rows if uid in _normalize_owner_ids(owners.get(str(r.get('playlist_id', ''))))]
 
 
 def is_owner_or_admin(tg_id: int, pid: str, config=None, is_admin=None) -> bool:
@@ -1675,7 +1826,7 @@ def is_owner_or_admin(tg_id: int, pid: str, config=None, is_admin=None) -> bool:
     if uid <= 0:
         return False
     owners = _load_sub_owners()
-    return int(owners.get(str(pid), 0)) == uid
+    return uid in _normalize_owner_ids(owners.get(str(pid)))
 
 
 def can_manage_sub(tg_id: int, pid: str, config=None, is_admin=None) -> bool:
@@ -2042,16 +2193,20 @@ def qobuz_direct_search(query: str, limit: int = 6) -> list:
 
 
 def _read_tg_bot_token() -> str:
-    env_tok = os.environ.get('MUSIC_TELEGRAM_TOKEN', '').strip()
-    if env_tok:
-        return env_tok
+    for env_key in ('MUSIC_TELEGRAM_TOKEN', 'TG_TOKEN', 'TELEGRAM_BOT_TOKEN'):
+        env_tok = os.environ.get(env_key, '').strip()
+        if env_tok:
+            return env_tok
     env_p = '/opt/navidrome-plex/telegram.env'
     if os.path.isfile(env_p):
         with open(env_p, encoding='utf-8') as f:
             for line in f:
                 line = line.strip()
-                if line.startswith('MUSIC_TELEGRAM_TOKEN='):
-                    return line.split('=', 1)[1].strip().strip('"').strip("'")
+                for prefix in ('MUSIC_TELEGRAM_TOKEN=', 'TG_TOKEN=', 'TELEGRAM_BOT_TOKEN='):
+                    if line.startswith(prefix):
+                        val = line.split('=', 1)[1].strip().strip('"').strip("'")
+                        if val:
+                            return val
     return ''
 
 
@@ -2126,10 +2281,11 @@ def _send_tg_audio_file(chat_id: int, file_path: str, title: str, performer: str
     return True
 
 
-def _send_tg_text(chat_id: int, text: str):
+def _send_tg_text(chat_id: int, text: str) -> bool:
     token = _read_tg_bot_token()
     if not token:
-        return
+        logger.error('缺少 Telegram Bot Token (MUSIC_TELEGRAM_TOKEN / TG_TOKEN)，无法发送异步消息 chat=%s', chat_id)
+        return False
     payload = json.dumps({'chat_id': int(chat_id), 'text': text, 'parse_mode': 'HTML'}).encode('utf-8')
     req = urllib.request.Request(
         f'https://api.telegram.org/bot{token}/sendMessage',
@@ -2139,12 +2295,16 @@ def _send_tg_text(chat_id: int, text: str):
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             resp.read()
+        return True
     except Exception as e:
         logger.warning('发送 Telegram 文本消息失败 chat=%s: %s', chat_id, e)
+        return False
 
 
 def qobuz_direct_send_async(chat_id: int, track_id: str, title: str = '', artist: str = ''):
     """后台通过 MusicOps /v1/qobuz/direct-download 拉取无损文件并直接发送到 TG（不走入库流程）。"""
+    if not _read_tg_bot_token():
+        raise MusicOpsError('未配置 Telegram Bot Token（MUSIC_TELEGRAM_TOKEN / TG_TOKEN），无法直发音频文件，请联系管理员配置。')
 
     def _worker():
         try:

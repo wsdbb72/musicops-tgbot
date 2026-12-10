@@ -217,9 +217,18 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                 owner = native.execute("SELECT id FROM user WHERE user_name='wsdbb72'").fetchone()
             with contextlib.closing(sqlite3.connect('file:' + str(roon_path) + '?mode=ro', uri=True, timeout=5)) as source:
                 for track, payload in source.execute("SELECT track,payload FROM events WHERE track IS NOT NULL AND state IN ('writing','sent','uncertain')"):
-                    event = json.loads(payload)
-                    if owner and (event['duration'] <= 30 or event['listened'] < min(240, event['duration'] / 2)):
-                        partial_roon.add((owner[0], track, int(event['at'])))
+                    try:
+                        event = json.loads(payload)
+                        if not isinstance(event, dict):
+                            continue
+                        duration = event['duration']
+                        listened = event['listened']
+                        at_ts = int(event['at'])
+                    except (ValueError, TypeError, KeyError) as exc:
+                        print('LASTFM_ROON_PAYLOAD_SKIP', type(exc).__name__, flush=True)
+                        continue
+                    if owner and (duration <= 30 or listened < min(240, duration / 2)):
+                        partial_roon.add((owner[0], track, at_ts))
         with self.db() as db:
             users = [dict(r) for r in db.execute('SELECT * FROM users')]
         for user in users:
@@ -588,15 +597,28 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 
 def run(config):
     bridge = Bridge(config)
+    errors = {}
     try:
         bridge.now_playing()
     except Exception as error:
+        errors['now_playing'] = type(error).__name__
         print('LASTFM_NOW_PLAYING', type(error).__name__, flush=True)
-    bridge.collect()
-    bridge.deliver()
+    try:
+        bridge.collect()
+    except Exception as error:
+        errors['collect'] = type(error).__name__
+        print('LASTFM_COLLECT', type(error).__name__, flush=True)
+    try:
+        bridge.deliver()
+    except Exception as error:
+        errors['deliver'] = type(error).__name__
+        print('LASTFM_DELIVER', type(error).__name__, flush=True)
     with bridge.db() as db:
         users = [r[0] for r in db.execute('SELECT uid FROM users')]
-    save_state(Path(config['state_dir']) / 'lastfm-status.json', {'time': time.time(), 'bound': len(users)})
+    status_payload = {'time': time.time(), 'bound': len(users)}
+    if errors:
+        status_payload['errors'] = errors
+    save_state(Path(config['state_dir']) / 'lastfm-status.json', status_payload)
 
 
 if __name__ == '__main__':

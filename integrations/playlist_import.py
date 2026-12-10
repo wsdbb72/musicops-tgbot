@@ -106,11 +106,11 @@ def http_json(url, data=None, headers=None, timeout=25):
 
 
 PLATFORM_HOSTS = [
-    ('netease', ('music.163.com', '163cn.tv')),
+    ('netease', ('music.163.com', 'y.music.163.com', '163cn.tv', '163cn.link')),
     ('qqmusic', ('y.qq.com', 'c.y.qq.com', 'c6.y.qq.com', 'i.y.qq.com')),
-    ('qishui', ('qishui.douyin.com', 'music.douyin.com', 'v.douyin.com', 'luna.music.douyin.com')),
+    ('qishui', ('qishui.douyin.com', 'music.douyin.com', 'v.douyin.com', 'douyin.com', 'luna.music.douyin.com')),
     ('kugou', ('kugou.com', 't1.kugou.com', 't2.kugou.com')),
-    ('kuwo', ('kuwo.cn',)),
+    ('kuwo', ('kuwo.cn', 'm.kuwo.cn')),
     ('migu', ('music.migu.cn', 'migu.cn')),
     ('bilibili', ('bilibili.com', 'b23.tv')),
     ('applemusic', ('music.apple.com',)),
@@ -1387,11 +1387,11 @@ def apply_stage(service, uid, key, mode, skip_auto_fill=False):
             if should_launch:
                 auto_queued = len(lines)
 
-                def _bg_fill(pl_name=name, track_lines=lines, store_p=path, pending_key=skey):
+                def _bg_fill(pl_name=name, track_lines=lines, store_p=path, pending_key=skey, fill_uid=uid):
                     try:
                         import musicops_bridge
                         musicops_bridge._save_and_enqueue_lines(
-                            f'[补齐]{pl_name}',
+                            _scoped_fill_playlist_name(fill_uid, pending_key, pl_name),
                             track_lines,
                             'import',
                             subscribe=False,
@@ -1426,6 +1426,13 @@ def apply_stage(service, uid, key, mode, skip_auto_fill=False):
     }
 
 
+def _scoped_fill_playlist_name(uid, pending_key: str, pl_name: str) -> str:
+    """为补齐歌单生成带用户/会话作用域的唯一名称，防止不同用户同名歌单互相覆盖。"""
+    suffix = hashlib.sha1(f'{uid}:{pending_key}'.encode('utf-8')).hexdigest()[:8]
+    base = str(pl_name or '导入歌单').strip()[:90]
+    return f'[补齐]{base}-{suffix}'
+
+
 def ingest_stage(service, uid, key):
     """把本次缺失的曲目统一通过 musicops_bridge._save_and_enqueue_lines 提交到 MusicOps 入库流程。"""
     import musicops_bridge
@@ -1442,7 +1449,7 @@ def ingest_stage(service, uid, key):
     pl_name = str(pending.get('name') or '导入歌单')[:120]
     try:
         result = musicops_bridge._save_and_enqueue_lines(
-            f'[补齐]{pl_name}',
+            _scoped_fill_playlist_name(uid, skey, pl_name),
             lines,
             'import',
             subscribe=False,

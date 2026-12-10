@@ -54,7 +54,14 @@ class Client:
         with urllib.request.urlopen(req, timeout=self.timeout) as response:
             result = json.load(response)['subsonic-response']
         if result.get('status') != 'ok':
-            raise RuntimeError('Subsonic operation failed: ' + method)
+            err = result.get('error') if isinstance(result.get('error'), dict) else {}
+            code = err.get('code')
+            msg = str(err.get('message') or '').strip()
+            detail = f'code={code}' if code is not None else ''
+            if msg:
+                detail = f'{detail} {msg}'.strip()
+            suffix = f' ({detail})' if detail else ''
+            raise RuntimeError(f'Subsonic operation failed: {method}{suffix}')
         return result
 
 

@@ -1038,56 +1038,122 @@ def _sync_single_subscription(service, record):
     }
 
 
-def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None):
-    """同步所有（或指定用户/订阅 ID 的）已登记订阅歌单到对应用户的 Navidrome 私有歌单。"""
-    sync_path = sub_sync_store_path(service)
-    with _locked_store(sync_path):
-        store = _read_store_unlocked(sync_path)
-    items = store.get('items') if isinstance(store.get('items'), dict) else {}
-    targets = []
-    for key, rec in items.items():
-        if not isinstance(rec, dict):
-            continue
-        if only_tg_id is not None and int(rec.get('tg_id') or 0) != int(only_tg_id):
-            continue
-        if only_playlist_id and str(rec.get('playlist_id') or '').strip() != str(only_playlist_id).strip():
-            continue
-        targets.append((key, dict(rec)))
-
-    summary = {'checked': 0, 'updated': 0, 'total_added': 0, 'errors': 0, 'details': []}
-    for key, rec in targets:
-        summary['checked'] += 1
+@contextmanager
+def _integration_lock(state_dir, wait_seconds: float = 0.0):
+    """获取与其他集成定时任务共享的 integration.lock，防止定时与在线触发并发写同一歌单。"""
+    lock_dir = Path(state_dir)
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / 'integration.lock'
+    lock_fp = open(lock_path, 'a', encoding='utf-8')
+    acquired = False
+    try:
         try:
-            res = _sync_single_subscription(service, rec)
-        except Exception as err:
-            logger.warning('订阅歌单增量同步失败 %s: %s', key, err)
-            summary['errors'] += 1
-            summary['details'].append({'key': key, 'status': 'error', 'error': str(err)[:160]})
-            continue
+            from job_lock import acquire as _job_acquire
+        except ImportError:
+            _job_acquire = None
 
-        now = time.time()
+        if _job_acquire is not None:
+            acquired = bool(_job_acquire(lock_fp, wait_seconds))
+        elif fcntl is not None:
+            deadline = time.monotonic() + max(0.0, float(wait_seconds or 0.0))
+            while True:
+                try:
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.1)
+        else:
+            # Windows 等无 fcntl 环境下的进程内互斥兜底
+            rlock = _get_store_lock(lock_path)
+            acquired = rlock.acquire(blocking=bool(wait_seconds and wait_seconds > 0), timeout=max(0.0, float(wait_seconds or 0.0)))
+            if acquired:
+                try:
+                    yield True
+                finally:
+                    rlock.release()
+                return
+            yield False
+            return
+        yield acquired
+    finally:
+        if acquired and fcntl is not None:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        try:
+            lock_fp.close()
+        except Exception:
+            pass
+
+
+def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None, lock_wait_seconds: float = 0.0):
+    """同步所有（或指定用户/订阅 ID 的）已登记订阅歌单到对应用户的 Navidrome 私有歌单。"""
+    state_dir = (getattr(service, 'config', None) or {}).get('state_dir')
+    sync_path = sub_sync_store_path(service)
+    lock_root = state_dir or str(sync_path.parent)
+    with _integration_lock(lock_root, wait_seconds=lock_wait_seconds) as acquired:
+        if not acquired:
+            logger.info('integration.lock 已被其他任务占用，跳过本轮订阅歌单同步')
+            return {
+                'checked': 0,
+                'updated': 0,
+                'total_added': 0,
+                'errors': 0,
+                'skipped': True,
+                'reason': 'busy',
+                'details': [],
+            }
         with _locked_store(sync_path):
-            latest = _read_store_unlocked(sync_path)
-            latest_items = latest.get('items')
-            if isinstance(latest_items, dict) and isinstance(latest_items.get(key), dict):
-                cur = latest_items[key]
-                cur['last_sync_at'] = now
-                if res.get('nav_pl_id'):
-                    cur['nav_pl_id'] = res['nav_pl_id']
-                if res.get('name'):
-                    cur['name'] = res['name']
-                if res.get('status') == 'ok':
-                    cur['last_remote_count'] = res.get('remote_count', 0)
-                    cur['last_nav_count'] = res.get('nav_count', 0)
-                    cur['last_added'] = res.get('added', 0)
-                _write_store_atomic_unlocked(sync_path, latest)
+            store = _read_store_unlocked(sync_path)
+        items = store.get('items') if isinstance(store.get('items'), dict) else {}
+        targets = []
+        for key, rec in items.items():
+            if not isinstance(rec, dict):
+                continue
+            if only_tg_id is not None and int(rec.get('tg_id') or 0) != int(only_tg_id):
+                continue
+            if only_playlist_id and str(rec.get('playlist_id') or '').strip() != str(only_playlist_id).strip():
+                continue
+            targets.append((key, dict(rec)))
 
-        added = int(res.get('added') or 0)
-        if added > 0:
-            summary['updated'] += 1
-            summary['total_added'] += added
-        summary['details'].append({'key': key, **res})
-    return summary
+        summary = {'checked': 0, 'updated': 0, 'total_added': 0, 'errors': 0, 'details': []}
+        for key, rec in targets:
+            summary['checked'] += 1
+            try:
+                res = _sync_single_subscription(service, rec)
+            except Exception as err:
+                logger.warning('订阅歌单增量同步失败 %s: %s', key, err)
+                summary['errors'] += 1
+                summary['details'].append({'key': key, 'status': 'error', 'error': str(err)[:160]})
+                continue
+
+            now = time.time()
+            with _locked_store(sync_path):
+                latest = _read_store_unlocked(sync_path)
+                latest_items = latest.get('items')
+                if isinstance(latest_items, dict) and isinstance(latest_items.get(key), dict):
+                    cur = latest_items[key]
+                    cur['last_sync_at'] = now
+                    if res.get('nav_pl_id'):
+                        cur['nav_pl_id'] = res['nav_pl_id']
+                    if res.get('name'):
+                        cur['name'] = res['name']
+                    if res.get('status') == 'ok':
+                        cur['last_remote_count'] = res.get('remote_count', 0)
+                        cur['last_nav_count'] = res.get('nav_count', 0)
+                        cur['last_added'] = res.get('added', 0)
+                    _write_store_atomic_unlocked(sync_path, latest)
+
+            added = int(res.get('added') or 0)
+            if added > 0:
+                summary['updated'] += 1
+                summary['total_added'] += added
+            summary['details'].append({'key': key, **res})
+        return summary
 
 
 def parse_stage(service, uid, url):
@@ -1582,6 +1648,7 @@ def _cli_main(argv=None):
     parser.add_argument('--sync-subscribed', required=True, help='account-config.json 路径')
     parser.add_argument('--tg-id', type=int, default=None, help='仅同步指定 Telegram UID')
     parser.add_argument('--playlist-id', default=None, help='仅同步指定订阅 playlist_id')
+    parser.add_argument('--lock-wait-seconds', type=float, default=0.0, help='等待 integration.lock 的最大秒数')
     args = parser.parse_args(argv)
 
     cfg_path = Path(args.sync_subscribed)
@@ -1595,8 +1662,11 @@ def _cli_main(argv=None):
         _CfgService(cfg),
         only_tg_id=args.tg_id,
         only_playlist_id=args.playlist_id,
+        lock_wait_seconds=args.lock_wait_seconds,
     )
     print(json.dumps(result, ensure_ascii=False))
+    if result.get('skipped') and result.get('reason') == 'busy':
+        return 1
     return 0
 
 

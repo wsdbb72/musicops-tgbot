@@ -227,3 +227,231 @@ def test_a11_4_domain_whitelists_consistent():
     assert accounts.playlist_link('https://163cn.link/abc') is not None
     assert playlist_import.platform_of('https://163cn.link/abc') == 'netease'
     assert musicops_bridge.detect_platform('https://163cn.link/abc') == 'netease'
+
+
+# ---------------------------------------------------------------------------
+# Issue #3-1 [P1] 订阅创建后立即落盘 owner，避免 enqueue 失败形成孤儿订阅
+# ---------------------------------------------------------------------------
+def test_issue3_1_owner_recorded_before_enqueue_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(musicops_bridge, 'SUB_OWNERS_FILE', tmp_path / 'sub-owners.json')
+    monkeypatch.setattr(musicops_bridge, 'expand_short_url', lambda u: u)
+
+    def fake_v1(path, payload=None, method='POST', timeout=30):
+        if path == '/v1/playlists/fetch':
+            return {'id': 'pl-orphan-1', 'job_id': 'job-1', 'track_count': 10, 'name': '测试歌单'}
+        if path == '/v1/subscriptions':
+            return {'ok': True}
+        if path == '/v1/playlists/enqueue':
+            raise musicops_bridge.MusicOpsError('enqueue boom')
+        return {'ok': True}
+
+    monkeypatch.setattr(musicops_bridge, '_v1', fake_v1)
+
+    with pytest.raises(musicops_bridge.MusicOpsError, match='enqueue boom'):
+        musicops_bridge.process_playlist(
+            'https://music.163.com/playlist?id=12345',
+            subscribe=True,
+            tg_id=2001,
+        )
+
+    owners = musicops_bridge._load_sub_owners()
+    assert owners.get('pl-orphan-1') == [2001]
+
+
+# ---------------------------------------------------------------------------
+# Issue #3-2 [P1] 订阅同步 CLI 与在线入口获取 integration.lock 互斥
+# ---------------------------------------------------------------------------
+def test_issue3_2_sync_subscribed_acquires_integration_lock(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    cfg_path = tmp_path / 'account-config.json'
+    cfg_path.write_text(json.dumps({'state_dir': str(tmp_path)}), encoding='utf-8')
+
+    @contextmanager
+    def busy_lock(state_dir, wait_seconds=0.0):
+        yield False
+
+    monkeypatch.setattr(playlist_import, '_integration_lock', busy_lock)
+
+    class DummyService:
+        config = {'state_dir': str(tmp_path)}
+
+    res = playlist_import.sync_subscribed_playlists(DummyService())
+    assert res['skipped'] is True
+    assert res['reason'] == 'busy'
+
+    rc = playlist_import._cli_main(['--sync-subscribed', str(cfg_path)])
+    assert rc == 1
+
+
+# ---------------------------------------------------------------------------
+# Issue #3-3 [P1] Subsonic error.code=70 透传到异常信息
+# ---------------------------------------------------------------------------
+def test_issue3_3_subsonic_error_code_70_preserved(monkeypatch):
+    import integrations.daily as daily
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({
+                'subsonic-response': {
+                    'status': 'failed',
+                    'error': {'code': 70, 'message': 'Playlist not found'},
+                }
+            }).encode('utf-8')
+
+    monkeypatch.setattr(daily.urllib.request, 'urlopen', lambda req, timeout=45: FakeResp())
+    client = daily.Client('http://127.0.0.1:4533', 'u', 'p')
+    with pytest.raises(RuntimeError) as exc_info:
+        client.call('getPlaylist', id='missing-1')
+    msg = str(exc_info.value).lower()
+    assert 'code=70' in msg
+    assert 'not found' in msg
+
+
+# ---------------------------------------------------------------------------
+# Issue #3-4 [P1] Deezer/Qobuz/汽水兜底后台分批入队失败记录补偿并推送回执
+# ---------------------------------------------------------------------------
+def test_issue3_4_fallback_enqueue_records_failure_and_notifies(tmp_path, monkeypatch):
+    monkeypatch.setattr(musicops_bridge, 'SUB_OWNERS_FILE', tmp_path / 'sub-owners.json')
+
+    def fake_v1(path, payload=None, method='POST', timeout=30):
+        if path == '/v1/playlists':
+            return {'playlist': {'id': 'pl-fb-1', 'name': '兜底大歌单'}}
+        if path == '/v1/subscriptions':
+            return {'ok': True}
+        return {'ok': True}
+
+    monkeypatch.setattr(musicops_bridge, '_v1', fake_v1)
+    monkeypatch.setattr(
+        musicops_bridge,
+        '_enqueue_playlist_batched',
+        lambda *a, **kw: {
+            'ok': False,
+            'queued': 50,
+            'report': {
+                'created_count': 50,
+                'albums': 5,
+                'skipped_count': 0,
+                'unmatched_count': 0,
+                'failed_batches': 1,
+                'failed_ranges': [[100, 120]],
+            },
+        },
+    )
+
+    sent_msgs = []
+    monkeypatch.setattr(musicops_bridge, '_send_tg_text', lambda uid, text: sent_msgs.append((uid, text)) or True)
+
+    # 同步执行后台线程以便断言
+    class SyncThread:
+        def __init__(self, target=None, daemon=True):
+            self._target = target
+
+        def start(self):
+            if self._target:
+                self._target()
+
+    monkeypatch.setattr(musicops_bridge.threading, 'Thread', SyncThread)
+
+    lines = [f'Artist {i} - Track {i}' for i in range(120)]
+    res = musicops_bridge._save_and_enqueue_lines(
+        '兜底大歌单', lines, 'deezer', subscribe=True, interval_hours=6, complete_album=False, tg_id=3001
+    )
+    assert res['async_enqueue'] is True
+    failed_file = tmp_path / 'failed-enqueue-batches.json'
+    assert failed_file.exists()
+    rows = json.loads(failed_file.read_text(encoding='utf-8'))
+    assert len(rows) == 1
+    assert rows[0]['playlist_id'] == 'pl-fb-1'
+    assert rows[0]['failed_batches'] == 1
+    assert len(sent_msgs) == 1
+    assert sent_msgs[0][0] == 3001
+    assert '部分失败' in sent_msgs[0][1]
+
+
+# ---------------------------------------------------------------------------
+# Issue #3-5 [P1] _send_tg_text 校验 ok 字段且 .env.example 包含 token
+# ---------------------------------------------------------------------------
+def test_issue3_5_send_tg_text_checks_ok_and_env_example_has_token(monkeypatch):
+    monkeypatch.setattr(musicops_bridge, '_read_tg_bot_token', lambda: 'fake-token')
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({'ok': False, 'description': 'Forbidden'}).encode('utf-8')
+
+    monkeypatch.setattr(musicops_bridge.urllib.request, 'urlopen', lambda req, timeout=15: FakeResp())
+    assert musicops_bridge._send_tg_text(1001, 'hello') is False
+
+    env_example = (ROOT / '.env.example').read_text(encoding='utf-8')
+    assert 'MUSIC_TELEGRAM_TOKEN=' in env_example
+
+
+# ---------------------------------------------------------------------------
+# Issue #3-6 [P1] Last.fm collect 跳过 duration/listened 为 null/字符串/布尔的坏记录
+# ---------------------------------------------------------------------------
+def test_issue3_6_lastfm_collect_skips_null_and_string_duration(tmp_path):
+    nav_db = tmp_path / 'nav.db'
+    with sqlite3.connect(nav_db) as db:
+        db.execute('CREATE TABLE user (id TEXT, user_name TEXT)')
+        db.execute("INSERT INTO user VALUES ('u1', 'wsdbb72')")
+        db.execute('CREATE TABLE scrobbles (id INTEGER, user_id TEXT, media_file_id TEXT, submission_time INTEGER)')
+        db.execute('CREATE TABLE media_file (id TEXT, title TEXT, artist TEXT, album TEXT, duration INTEGER)')
+
+    roon_db = tmp_path / 'roon-sync.sqlite'
+    with sqlite3.connect(roon_db) as db:
+        db.execute('CREATE TABLE events (track TEXT, payload TEXT, state TEXT)')
+        db.execute("INSERT INTO events VALUES ('t1', ?, 'sent')", (json.dumps({'duration': None, 'listened': 10, 'at': 1700000001}),))
+        db.execute("INSERT INTO events VALUES ('t2', ?, 'sent')", (json.dumps({'duration': 'bad', 'listened': 10, 'at': 1700000002}),))
+        db.execute("INSERT INTO events VALUES ('t3', ?, 'sent')", (json.dumps({'duration': 200, 'listened': None, 'at': 1700000003}),))
+        db.execute("INSERT INTO events VALUES ('t4', ?, 'sent')", (json.dumps({'duration': True, 'listened': 10, 'at': 1700000004}),))
+
+    bridge = lastfm_bridge.Bridge({
+        'state_dir': str(tmp_path),
+        'nav_db': str(nav_db),
+        'lastfm_db': str(tmp_path / 'lastfm.sqlite'),
+        'lastfm_api_key': 'k',
+        'lastfm_api_secret': 's',
+    })
+    bridge.collect()
+
+
+# ---------------------------------------------------------------------------
+# Issue #3-7 [P1] detect_platform 对未知平台返回 unknown 而非 netease
+# ---------------------------------------------------------------------------
+def test_issue3_7_detect_platform_unknown_not_netease():
+    assert musicops_bridge.detect_platform('https://tidal.com/browse/playlist/123') == 'unknown'
+    assert musicops_bridge.detect_platform('https://example.com/playlist/1') == 'unknown'
+    with pytest.raises(musicops_bridge.MusicOpsError, match='暂不支持该音乐平台链接'):
+        musicops_bridge.process_playlist('https://tidal.com/browse/playlist/123', subscribe=False)
+
+
+# ---------------------------------------------------------------------------
+# Issue #3-8 [P0 残留] delete_subscription 远端删除失败时保留 owner 记录
+# ---------------------------------------------------------------------------
+def test_issue3_8_delete_subscription_preserves_owner_on_remote_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(musicops_bridge, 'SUB_OWNERS_FILE', tmp_path / 'sub-owners.json')
+
+    musicops_bridge.record_sub_owner('pl-keep', 1001)
+
+    def fail_v1(path, payload=None, method='POST', timeout=30):
+        raise musicops_bridge.MusicOpsError('remote delete failed')
+
+    monkeypatch.setattr(musicops_bridge, '_v1', fail_v1)
+
+    with pytest.raises(musicops_bridge.MusicOpsError, match='remote delete failed'):
+        musicops_bridge.delete_subscription('pl-keep', tg_id=1001, is_admin=False)
+
+    owners = musicops_bridge._load_sub_owners()
+    assert owners.get('pl-keep') == [1001]

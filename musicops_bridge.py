@@ -487,7 +487,7 @@ def detect_platform(raw_url: str) -> str:
         return 'qobuz'
     if _host_matches(host, ('deezer.com', 'api.deezer.com', 'deezer.page.link', 'link.deezer.com')):
         return 'deezer'
-    return 'netease'
+    return 'unknown'
 
 
 def _fetch_qishui_fallback(url: str):
@@ -826,6 +826,7 @@ def _save_and_enqueue_lines(
     subscribe: bool,
     interval_hours: int,
     complete_album: bool = False,
+    tg_id: int = 0,
 ):
     saved = _v1(
         '/v1/playlists',
@@ -888,21 +889,81 @@ def _save_and_enqueue_lines(
                 },
                 timeout=30,
             )
+            record_sub_owner(pid, tg_id)
         except MusicOpsError as e:
             logger.warning('创建歌单订阅失败 %s: %s', pid, e)
+    pl_display_name = pl.get('name') or name
     if pid:
         if len(lines) > 100:
             async_enq = True
 
-            def _bg_enq(target_pid=pid):
+            def _bg_enq(
+                target_pid=pid,
+                total=len(lines),
+                pl_name=pl_display_name,
+                notify_uid=int(tg_id or 0),
+                is_full_album=bool(complete_album),
+            ):
+                rep = {}
+                enqueue_err = ''
                 try:
-                    _run_enqueue(target_pid)
+                    out = _run_enqueue(target_pid)
+                    rep = (out or {}).get('report') or {}
                 except Exception as exc:
+                    enqueue_err = str(exc)
                     logger.warning('后台大歌单入队失败 %s: %s', target_pid, exc)
+                failed_batches = int(rep.get('failed_batches') or 0)
+                failed_ranges = rep.get('failed_ranges') or []
+                unmatched_n = int(rep.get('unmatched_count') or len(rep.get('unmatched') or []))
+                has_failure = bool(enqueue_err) or failed_batches > 0
+                if has_failure:
+                    _record_failed_enqueue_batches(
+                        target_pid, target_pid, pl_name, failed_batches or 1, failed_ranges, error=enqueue_err
+                    )
+                if notify_uid > 0:
+                    created_n = int(rep.get('created_count') or len(rep.get('created') or []))
+                    albums_n = int(rep.get('albums') or 0)
+                    skipped_n = int(rep.get('skipped_count') or len(rep.get('skipped') or []))
+                    mode_lbl = '全专辑入库' if is_full_album else '仅单曲入库'
+                    extra_lines = ''
+                    if unmatched_n > 0:
+                        extra_lines += f'• 未匹配曲目：<b>{unmatched_n}</b> 首\n'
+                    if has_failure:
+                        err_hint = f'• 失败批次：<b>{failed_batches or 1}</b> 批（已保留补偿记录）\n'
+                        if enqueue_err:
+                            err_hint += f'• 错误信息：{html.escape(enqueue_err)}\n'
+                        sent = _send_tg_text(
+                            notify_uid,
+                            f'⚠️ <b>MusicOps 歌单后台入队部分失败</b>（{mode_lbl}）\n'
+                            f'歌单：<b>{html.escape(str(pl_name))}</b>（共 {total} 首）\n'
+                            f'• 新建入库任务：<b>{created_n}</b> 项（涉及 <b>{albums_n}</b> 张专辑）\n'
+                            f'• 跳过库内已有：<b>{skipped_n}</b> 首\n'
+                            f'{extra_lines}'
+                            f'{err_hint}'
+                            '请稍后重试或联系管理员补偿。',
+                        )
+                    else:
+                        sent = _send_tg_text(
+                            notify_uid,
+                            f'✅ <b>MusicOps 歌单后台入队完成</b>（{mode_lbl}）\n'
+                            f'歌单：<b>{html.escape(str(pl_name))}</b>（共 {total} 首）\n'
+                            f'• 新建入库任务：<b>{created_n}</b> 项（涉及 <b>{albums_n}</b> 张专辑）\n'
+                            f'• 跳过库内已有：<b>{skipped_n}</b> 首\n'
+                            f'{extra_lines}'
+                            'MusicOps 正在按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。',
+                        )
+                    if not sent:
+                        logger.error('后台歌单入队回执推送失败 chat=%s playlist=%s', notify_uid, target_pid)
 
             threading.Thread(target=_bg_enq, daemon=True).start()
         else:
             enq = _run_enqueue(pid)
+            rep = (enq or {}).get('report') or {}
+            failed_batches = int(rep.get('failed_batches') or 0)
+            if failed_batches > 0:
+                _record_failed_enqueue_batches(
+                    pid, pid, pl_display_name, failed_batches, rep.get('failed_ranges') or []
+                )
     return {
         'playlist_id': pid,
         'platform': plat,
@@ -917,7 +978,7 @@ def _save_and_enqueue_lines(
 
 def _record_failed_enqueue_batches(job_id: str, playlist_id: str, name: str, failed_batches: int, failed_ranges, error: str = ''):
     try:
-        failed_file = STATE_DIR / 'failed-enqueue-batches.json'
+        failed_file = SUB_OWNERS_FILE.parent / 'failed-enqueue-batches.json'
 
         def _append(rows):
             if not isinstance(rows, list):
@@ -1020,15 +1081,17 @@ def process_playlist(
         raise MusicOpsError('请提供歌单链接或 ID')
     expanded = expand_short_url(raw)
     plat = platform or detect_platform(expanded)
+    if plat == 'unknown':
+        raise MusicOpsError('暂不支持该音乐平台链接，请检查链接或显式指定平台')
     if plat == 'deezer':
         fb = _fetch_deezer_playlist(expanded)
         return _save_and_enqueue_lines(
-            fb['name'], fb['lines'], 'deezer', subscribe, interval_hours, complete_album=complete_album
+            fb['name'], fb['lines'], 'deezer', subscribe, interval_hours, complete_album=complete_album, tg_id=tg_id
         )
     if plat == 'qobuz':
         fb = _fetch_qobuz_playlist(expanded)
         return _save_and_enqueue_lines(
-            fb['name'], fb['lines'], 'qobuz', subscribe, interval_hours, complete_album=complete_album
+            fb['name'], fb['lines'], 'qobuz', subscribe, interval_hours, complete_album=complete_album, tg_id=tg_id
         )
     try:
         # MusicOps /v1/playlists/fetch 仅负责拉取清单并创建识别任务（返回 playlist_id 与 job_id），
@@ -1051,7 +1114,7 @@ def process_playlist(
         # 汽水音乐 HTML _ROUTER_DATA 兜底：保存为歌单并触发入库
         fb = _fetch_qishui_fallback(expanded)
         return _save_and_enqueue_lines(
-            fb['name'], fb['lines'], 'qishui', subscribe, interval_hours, complete_album=complete_album
+            fb['name'], fb['lines'], 'qishui', subscribe, interval_hours, complete_album=complete_album, tg_id=tg_id
         )
 
     playlist_id = body.get('id') or body.get('playlist_id') or ''
@@ -1060,6 +1123,8 @@ def process_playlist(
     job_id = body.get('job_id') or ''
     track_count = int(body.get('track_count') or body.get('count') or 0)
     if subscribe and playlist_id:
+        # fetch 已携带 subscribe=True 建好订阅，先落盘 owner 避免后续 enqueue 失败形成孤儿订阅
+        record_sub_owner(playlist_id, tg_id)
         try:
             _v1(
                 '/v1/subscriptions',
@@ -1122,7 +1187,7 @@ def process_playlist(
                         err_hint = f'• 失败批次：<b>{failed_batches or 1}</b> 批（已保留补偿记录）\n'
                         if enqueue_err:
                             err_hint += f'• 错误信息：{html.escape(enqueue_err)}\n'
-                        _send_tg_text(
+                        sent = _send_tg_text(
                             notify_uid,
                             f'⚠️ <b>MusicOps 歌单后台入队部分失败</b>（{mode_lbl}）\n'
                             f'歌单：<b>{html.escape(str(pl_name))}</b>（共 {total} 首）\n'
@@ -1133,7 +1198,7 @@ def process_playlist(
                             '已暂停本次首查，避免将漏入队曲目误标为已存在；请稍后重试或联系管理员补偿。',
                         )
                     else:
-                        _send_tg_text(
+                        sent = _send_tg_text(
                             notify_uid,
                             f'✅ <b>MusicOps 歌单后台入队完成</b>（{mode_lbl}）\n'
                             f'歌单：<b>{html.escape(str(pl_name))}</b>（共 {total} 首）\n'
@@ -1142,6 +1207,8 @@ def process_playlist(
                             f'{extra_lines}'
                             'MusicOps 正在按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。',
                         )
+                    if not sent:
+                        logger.error('后台歌单入队回执推送失败 chat=%s playlist=%s', notify_uid, sub_pid or target)
                 if do_sub and sub_pid and not has_failure:
                     _safe_check(sub_pid)
 
@@ -1702,9 +1769,14 @@ def delete_subscription(playlist_id: str, tg_id: int = 0, is_admin: bool = False
     pid = str(playlist_id).strip()
     uid = int(tg_id or 0)
     if uid > 0 and not is_admin:
-        remaining = _remove_sub_owner(pid, tg_id=uid)
-        if remaining:
-            return {'ok': True, 'detached': True, 'remaining_owners': len(remaining)}
+        # 先检查是否还有其他 owner：若有其他 owner，仅解除当前用户绑定，不删远端；
+        # 若当前用户是最后一个 owner，则先删远端/本地订阅，成功后再移除 owner，避免远端删除失败形成孤儿订阅。
+        current_owners = _normalize_owner_ids(_load_sub_owners().get(pid))
+        other_owners = [o for o in current_owners if o != uid]
+        if other_owners:
+            remaining = _remove_sub_owner(pid, tg_id=uid)
+            if remaining:
+                return {'ok': True, 'detached': True, 'remaining_owners': len(remaining)}
     if pid.startswith('mbartist-'):
         _update_json_file(
             ARTIST_MB_SUBS_FILE,
@@ -2294,7 +2366,15 @@ def _send_tg_text(chat_id: int, text: str) -> bool:
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            resp.read()
+            raw = resp.read().decode('utf-8', 'replace')
+            body = json.loads(raw) if raw.strip() else {}
+        if isinstance(body, dict) and body.get('ok') is False:
+            logger.warning(
+                'Telegram sendMessage 返回失败 chat=%s: %s',
+                chat_id,
+                body.get('description') or 'unknown error',
+            )
+            return False
         return True
     except Exception as e:
         logger.warning('发送 Telegram 文本消息失败 chat=%s: %s', chat_id, e)

@@ -221,8 +221,12 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                         event = json.loads(payload)
                         if not isinstance(event, dict):
                             continue
-                        duration = event['duration']
-                        listened = event['listened']
+                        raw_duration = event['duration']
+                        raw_listened = event['listened']
+                        if isinstance(raw_duration, bool) or isinstance(raw_listened, bool):
+                            raise TypeError('boolean duration/listened')
+                        duration = float(raw_duration)
+                        listened = float(raw_listened)
                         at_ts = int(event['at'])
                     except (ValueError, TypeError, KeyError) as exc:
                         print('LASTFM_ROON_PAYLOAD_SKIP', type(exc).__name__, flush=True)

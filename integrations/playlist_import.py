@@ -221,9 +221,13 @@ def platform_of(url):
     m = re.search(r'https?://[^\s<>"\'\u4e00-\u9fff\uff00-\uffef]+', u)
     if m:
         u = m.group(0)
+    if not re.match(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://', u) and re.match(r'^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?=[/?#:]|$)', u):
+        # 用户常直接粘贴不带 https:// 的链接，补全后才能解析出 hostname
+        u = 'https://' + u
     host = (urllib.parse.urlparse(u).hostname or '').lower().rstrip('.')
     if not host:
-        return None
+        # 裸数字是网易云歌单 ID 的旧式写法；保留该缺省，其他无法识别的内容返回 None
+        return 'netease' if re.fullmatch(r'\d+', u or '') else None
     for platform, hosts in PLATFORM_HOSTS:
         if _host_matches(host, hosts):
             return platform
@@ -1066,9 +1070,15 @@ def _integration_lock(state_dir, wait_seconds: float = 0.0):
                         break
                     time.sleep(0.1)
         else:
-            # Windows 等无 fcntl 环境下的进程内互斥兜底
+            # Windows 等无 fcntl 环境下的进程内互斥兜底。
+            # threading 锁不允许在非阻塞调用上带 timeout（会抛 ValueError），
+            # 所以两种语义必须分开调用：有等待时间就阻塞等待，没有就纯非阻塞。
             rlock = _get_store_lock(lock_path)
-            acquired = rlock.acquire(blocking=bool(wait_seconds and wait_seconds > 0), timeout=max(0.0, float(wait_seconds or 0.0)))
+            wait = max(0.0, float(wait_seconds or 0.0))
+            if wait > 0:
+                acquired = bool(rlock.acquire(timeout=wait))
+            else:
+                acquired = bool(rlock.acquire(blocking=False))
             if acquired:
                 try:
                     yield True

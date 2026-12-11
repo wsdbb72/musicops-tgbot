@@ -460,9 +460,28 @@ def expand_short_url(url: str) -> str:
         return u
 
 
+HOSTLIKE_RE = re.compile(r'^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?=[/?#:]|$)')
+
+
+def _with_scheme(u: str) -> str:
+    """补全用户直接粘贴的、不带 https:// 的链接，便于解析出 hostname。"""
+    u = (u or '').strip()
+    if not u or re.match(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://', u):
+        return u
+    if HOSTLIKE_RE.match(u):
+        return 'https://' + u
+    return u
+
+
 def detect_platform(raw_url: str) -> str:
-    u = extract_url(raw_url)
+    u = _with_scheme(extract_url(raw_url))
     host = (urllib.parse.urlparse(u).hostname or '').lower().rstrip('.')
+    if not host:
+        # 纯数字是网易云歌单/精选集的旧式写法；保持“裸 ID 走网易云”的既有行为，
+        # 但无法识别的文本不再一律当作网易云（那样会把拼错的链接误投到网易云）。
+        if re.fullmatch(r'\d+', u or ''):
+            return 'netease'
+        return 'unknown'
     if _host_matches(host, ('music.163.com', 'y.music.163.com', '163cn.tv', '163cn.link')):
         return 'netease'
     if _host_matches(host, ('y.qq.com', 'c.y.qq.com', 'c6.y.qq.com', 'i.y.qq.com')):
@@ -879,6 +898,8 @@ def _save_and_enqueue_lines(
             raise
 
     if subscribe and pid:
+        # 先写占位（已知 playlist_id），再建远端订阅；中途退出也能对账补回 owner
+        _record_pending_sub_claim('', tg_id, pid=pid)
         try:
             _v1(
                 '/v1/subscriptions',
@@ -889,7 +910,7 @@ def _save_and_enqueue_lines(
                 },
                 timeout=30,
             )
-            record_sub_owner(pid, tg_id)
+            _claim_sub_owner('', pid, tg_id)
         except MusicOpsError as e:
             logger.warning('创建歌单订阅失败 %s: %s', pid, e)
     pl_display_name = pl.get('name') or name
@@ -1093,6 +1114,13 @@ def process_playlist(
         return _save_and_enqueue_lines(
             fb['name'], fb['lines'], 'qobuz', subscribe, interval_hours, complete_album=complete_album, tg_id=tg_id
         )
+    if subscribe:
+        # 建远端订阅前先写占位，进程中途退出也能在对账时补回 owner
+        try:
+            reconcile_sub_owners()
+        except Exception as e:
+            logger.warning('订阅 owner 对账失败（忽略）: %s', e)
+        _record_pending_sub_claim(expanded, tg_id)
     try:
         # MusicOps /v1/playlists/fetch 仅负责拉取清单并创建识别任务（返回 playlist_id 与 job_id），
         # 不直接消费 album_completion / interval_hours；后续必须通过 /v1/playlists/enqueue 显式下发 album_completion。
@@ -1124,7 +1152,7 @@ def process_playlist(
     track_count = int(body.get('track_count') or body.get('count') or 0)
     if subscribe and playlist_id:
         # fetch 已携带 subscribe=True 建好订阅，先落盘 owner 避免后续 enqueue 失败形成孤儿订阅
-        record_sub_owner(playlist_id, tg_id)
+        _claim_sub_owner(expanded, playlist_id, tg_id)
         try:
             _v1(
                 '/v1/subscriptions',
@@ -1738,6 +1766,192 @@ def _normalize_owner_ids(val) -> list:
         return []
 
 
+# 订阅 owner 的“先占位、后确认”流程：
+# 远端订阅一旦建好而本地 owner 还没落盘（进程退出、写文件失败），该订阅就变成谁都不认领
+# 的孤儿。因此创建远端订阅之前先把待认领记录写进 sub-owners.json，拿到 playlist_id 后再
+# 一次原子写入正式 owner 并清掉占位；中断遗留的占位由 reconcile_sub_owners() 补回。
+PENDING_CLAIM_KEY = '_pending_claims'
+PENDING_CLAIM_TTL = 7 * 24 * 3600
+SUB_RECONCILE_MIN_INTERVAL = 300.0
+_SUB_RECONCILE_GUARD = threading.Lock()
+_last_sub_reconcile = 0.0
+
+
+def _pending_claim_key(url: str) -> str:
+    return hashlib.sha1(str(url or '').strip().encode('utf-8')).hexdigest()[:12]
+
+
+def _record_pending_sub_claim(url: str, tg_id: int, pid: str = '') -> str:
+    """远端订阅创建前先落盘占位（只记待认领，不算 owner）。返回占位键。
+
+    url 可用于按链接对账；已知 playlist_id 时也可只用 pid 建占位。
+    """
+    u = str(url or '').strip()
+    pid = str(pid or '').strip()
+    try:
+        uid = int(tg_id or 0)
+    except Exception:
+        uid = 0
+    if (not u and not pid) or uid <= 0:
+        return ''
+    key = _pending_claim_key(u) if u else 'pid:' + hashlib.sha1(pid.encode('utf-8')).hexdigest()[:12]
+    now = time.time()
+
+    def _put(mapping):
+        if not isinstance(mapping, dict):
+            mapping = {}
+        pending = mapping.get(PENDING_CLAIM_KEY)
+        if not isinstance(pending, dict):
+            pending = {}
+        cur = pending.get(key) if isinstance(pending.get(key), dict) else {}
+        owners = _normalize_owner_ids(cur.get('tg_ids'))
+        if uid not in owners:
+            owners.append(uid)
+        pending[key] = {
+            'url': cur.get('url') or u,
+            'tg_ids': owners,
+            'at': cur.get('at') or now,
+            'playlist_id': pid or cur.get('playlist_id') or '',
+        }
+        mapping[PENDING_CLAIM_KEY] = pending
+        return mapping
+
+    try:
+        _update_json_file(SUB_OWNERS_FILE, dict, _put)
+    except Exception as e:
+        logger.warning('写入订阅占位失败 %s: %s', u or pid, e)
+        return ''
+    return key
+
+
+def _claim_sub_owner(url: str, pid: str, tg_id: int) -> None:
+    """远端订阅已创建：一次原子写入登记 owner 并清掉同一链接的占位。"""
+    pid = str(pid or '').strip()
+    try:
+        uid = int(tg_id or 0)
+    except Exception:
+        uid = 0
+    if not pid or uid <= 0:
+        return
+    key = _pending_claim_key(url) if str(url or '').strip() else ''
+
+    def _claim(mapping):
+        if not isinstance(mapping, dict):
+            mapping = {}
+        owners = _normalize_owner_ids(mapping.get(pid))
+        if uid not in owners:
+            owners.append(uid)
+        mapping[pid] = owners
+        pending = mapping.get(PENDING_CLAIM_KEY)
+        if isinstance(pending, dict):
+            if key:
+                pending.pop(key, None)
+            for k, v in list(pending.items()):
+                if isinstance(v, dict) and str(v.get('playlist_id') or '') == pid:
+                    pending.pop(k, None)
+            if pending:
+                mapping[PENDING_CLAIM_KEY] = pending
+            else:
+                mapping.pop(PENDING_CLAIM_KEY, None)
+        return mapping
+
+    _update_json_file(SUB_OWNERS_FILE, dict, _claim)
+
+
+def reconcile_sub_owners(force: bool = False) -> dict:
+    """对账中断遗留的订阅占位：远端订阅仍在就补回 owner，否则丢弃占位。
+
+    只在本机读取（owner 文件 + /v1/subscriptions），不会访问除 MusicOps 之外的站点。
+    """
+    global _last_sub_reconcile
+    now = time.time()
+    with _SUB_RECONCILE_GUARD:
+        if not force and now - _last_sub_reconcile < SUB_RECONCILE_MIN_INTERVAL:
+            return {'checked': 0, 'claimed': 0, 'dropped': 0, 'skipped': 'recent'}
+        _last_sub_reconcile = now
+    pending = _load_sub_owners().get(PENDING_CLAIM_KEY)
+    if not isinstance(pending, dict) or not pending:
+        return {'checked': 0, 'claimed': 0, 'dropped': 0}
+    try:
+        remote = {str(r.get('playlist_id') or ''): r for r in list_subscriptions()}
+    except Exception as e:
+        logger.warning('订阅 owner 对账跳过（读取订阅列表失败）: %s', e)
+        return {'checked': 0, 'claimed': 0, 'dropped': 0, 'error': str(e)}
+    checked = claimed = dropped = 0
+    for key in list(pending.keys()):
+        result = {'kind': 'skip'}
+
+        def _reconcile_one(mapping, key=key, result=result):
+            if not isinstance(mapping, dict):
+                mapping = {}
+            entries = mapping.get(PENDING_CLAIM_KEY)
+            if not isinstance(entries, dict) or not isinstance(entries.get(key), dict):
+                result['kind'] = 'gone'
+                return mapping
+            claim = entries[key]
+            pid = str(claim.get('playlist_id') or '').strip()
+            try:
+                at = float(claim.get('at') or 0)
+            except Exception:
+                at = 0.0
+            if pid and pid in remote:
+                owners = _normalize_owner_ids(mapping.get(pid))
+                missing = [u for u in _normalize_owner_ids(claim.get('tg_ids')) if u not in owners]
+                if missing:
+                    owners.extend(missing)
+                    mapping[pid] = owners
+                    result['kind'] = 'claimed'
+                else:
+                    result['kind'] = 'confirmed'
+                entries.pop(key, None)
+            elif pid:
+                # 占位带 ID 但远端订阅已不存在：没有可认领的对象
+                entries.pop(key, None)
+                result['kind'] = 'dropped'
+            elif now - at > PENDING_CLAIM_TTL:
+                entries.pop(key, None)
+                result['kind'] = 'dropped'
+                logger.warning('订阅占位超时仍无法确认，请人工检查远端订阅：%s', claim.get('url'))
+            if entries:
+                mapping[PENDING_CLAIM_KEY] = entries
+            else:
+                mapping.pop(PENDING_CLAIM_KEY, None)
+            return mapping
+
+        try:
+            _update_json_file(SUB_OWNERS_FILE, dict, _reconcile_one)
+        except Exception as e:
+            logger.warning('订阅 owner 对账写入失败 %s: %s', key, e)
+            continue
+        if result['kind'] not in ('skip', 'gone', 'confirmed'):
+            checked += 1
+        if result['kind'] == 'claimed':
+            claimed += 1
+        if result['kind'] == 'dropped':
+            dropped += 1
+    # 存量孤儿：远端订阅存在但没有任何 owner，且不是本次占位对象。无法安全猜测归属，
+    # 只记录日志（管理员在列表里仍能看到全部订阅），由管理员确认后再补 owner。
+    current = _load_sub_owners()
+    leftover = current.get(PENDING_CLAIM_KEY) if isinstance(current.get(PENDING_CLAIM_KEY), dict) else {}
+    pending_pids = {str(v.get('playlist_id') or '') for v in leftover.values() if isinstance(v, dict)}
+    orphans = []
+    for pid, row in remote.items():
+        if not pid or pid in pending_pids:
+            continue
+        if pid.startswith(('album-', 'mbartist-')) or str(row.get('platform') or '') in ('album', 'musicbrainz'):
+            continue
+        if not _normalize_owner_ids(current.get(pid)):
+            orphans.append(pid)
+    if orphans:
+        logger.warning(
+            '发现 %d 个没有 owner 的远端订阅，请人工确认归属：%s',
+            len(orphans),
+            '、'.join(orphans[:5]),
+        )
+    return {'checked': checked, 'claimed': claimed, 'dropped': dropped, 'orphans': len(orphans)}
+
+
+
 def _remove_sub_owner(pid: str, tg_id: int = 0) -> list:
     if not pid:
         return []
@@ -1873,6 +2087,11 @@ def record_sub_owner(pid: str, tg_id: int):
 
 
 def list_subscriptions_for_user(tg_id: int, config=None, is_admin=None):
+    try:
+        # 顺手补回此前中断的订阅 owner，让孤儿订阅重新出现在用户列表里
+        reconcile_sub_owners()
+    except Exception as e:
+        logger.warning('订阅 owner 对账失败（忽略）: %s', e)
     rows = list_subscriptions()
     admin_flag = bool(is_admin) if is_admin is not None else is_admin_tg(tg_id, config=config)
     if admin_flag:

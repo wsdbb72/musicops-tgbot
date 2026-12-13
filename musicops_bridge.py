@@ -6,6 +6,7 @@
   - 专辑（歌手名 + 专辑名 + 可选年份）MusicBrainz 候选确认 + 单次入库 & 周期订阅
 """
 import base64
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
 import hashlib
 import html
@@ -310,6 +311,59 @@ def _is_public_ip(ip_str: str) -> bool:
     return True
 
 
+_DNS_LOOKUP_TIMEOUT = 5.0
+_DNS_CACHE_TTL = 60.0
+_DNS_CACHE_MAX_SIZE = 512
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_SAFETY_CACHE = {}
+_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix='dns-check')
+
+
+def _clear_dns_safety_cache():
+    """清空公网 URL 校验的 DNS 缓存（供测试或配置刷新使用）。"""
+    with _DNS_CACHE_LOCK:
+        _DNS_SAFETY_CACHE.clear()
+
+
+def _resolve_host_is_public(host: str, target_port: int, timeout: float = None) -> bool:
+    """带超时与短期缓存的 DNS 解析校验：所有解析结果必须为公网 IP。"""
+    cache_key = (host, int(target_port))
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        cached = _DNS_SAFETY_CACHE.get(cache_key)
+        if cached is not None and now < cached[0]:
+            return cached[1]
+
+    tmo = _DNS_LOOKUP_TIMEOUT if timeout is None else float(timeout)
+    try:
+        future = _DNS_EXECUTOR.submit(socket.getaddrinfo, host, target_port, type=socket.SOCK_STREAM)
+        infos = future.result(timeout=tmo)
+    except (FuturesTimeoutError, Exception):
+        return False
+
+    if not infos:
+        is_safe = False
+    else:
+        is_safe = True
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr or not _is_public_ip(sockaddr[0]):
+                is_safe = False
+                break
+
+    with _DNS_CACHE_LOCK:
+        if len(_DNS_SAFETY_CACHE) >= _DNS_CACHE_MAX_SIZE:
+            # 清理过期项；若仍满则淘汰最早过期的若干条目
+            expired = [k for k, v in _DNS_SAFETY_CACHE.items() if now >= v[0]]
+            for k in expired:
+                _DNS_SAFETY_CACHE.pop(k, None)
+            if len(_DNS_SAFETY_CACHE) >= _DNS_CACHE_MAX_SIZE:
+                for k in sorted(_DNS_SAFETY_CACHE, key=lambda item: _DNS_SAFETY_CACHE[item][0])[:64]:
+                    _DNS_SAFETY_CACHE.pop(k, None)
+        _DNS_SAFETY_CACHE[cache_key] = (now + _DNS_CACHE_TTL, is_safe)
+    return is_safe
+
+
 def _is_safe_public_url(url: str, allowed_hosts=None) -> bool:
     """校验 URL 协议、域名白名单及解析后的全部 IP 均为公网地址，防御 SSRF。"""
     if not isinstance(url, str):
@@ -345,17 +399,7 @@ def _is_safe_public_url(url: str, allowed_hosts=None) -> bool:
         pass
 
     target_port = port or (443 if parsed.scheme.lower() == 'https' else 80)
-    try:
-        infos = socket.getaddrinfo(host, target_port, type=socket.SOCK_STREAM)
-    except Exception:
-        return False
-    if not infos:
-        return False
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr or not _is_public_ip(sockaddr[0]):
-            return False
-    return True
+    return _resolve_host_is_public(host, target_port)
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -625,9 +669,9 @@ def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str =
     for ccode in countries:
         try:
             if itunes_artist_id:
-                url = f'https://itunes.apple.com/lookup?id={urllib.parse.quote(itunes_artist_id)}&entity=album&country={ccode}&limit=40'
+                url = f'https://itunes.apple.com/lookup?id={urllib.parse.quote(itunes_artist_id)}&entity=album&country={ccode}&limit=200'
             else:
-                params = urllib.parse.urlencode({'term': artist_name, 'entity': 'album', 'country': ccode, 'limit': '25'})
+                params = urllib.parse.urlencode({'term': artist_name, 'entity': 'album', 'country': ccode, 'limit': '200'})
                 url = 'https://itunes.apple.com/search?' + params
             req = urllib.request.Request(url, headers={'User-Agent': UA})
             with urllib.request.urlopen(req, timeout=6) as resp:
@@ -667,24 +711,34 @@ def fetch_mb_artist_discography(mbid: str, artist_name: str = ''):
     out = []
     seen = set()
 
-    def _collect(rtypes: str):
-        try:
-            data = _mb_get('release-group', {'artist': mbid, 'type': rtypes, 'limit': '100'})
-        except Exception:
-            return
-        for g in (data.get('release-groups') or []):
-            sec = set(g.get('secondary-types') or [])
-            if sec & bad_sec:
-                continue
-            title = str(g.get('title') or '').strip()
-            year = str(g.get('first-release-date') or '')[:4]
-            rgid = str(g.get('id') or '').strip()
-            ptype = str(g.get('primary-type') or 'Album')
-            key = title.lower()
-            if not title or key in seen:
-                continue
-            seen.add(key)
-            out.append({'rgid': rgid, 'title': title, 'year': year, 'type': ptype})
+    def _collect(rtypes: str, max_pages: int = 10):
+        page_size = 100
+        offset = 0
+        for _ in range(max_pages):
+            try:
+                data = _mb_get('release-group', {'artist': mbid, 'type': rtypes, 'limit': str(page_size), 'offset': str(offset)})
+            except Exception:
+                return
+            groups = data.get('release-groups') or []
+            if not groups:
+                break
+            for g in groups:
+                sec = set(g.get('secondary-types') or [])
+                if sec & bad_sec:
+                    continue
+                title = str(g.get('title') or '').strip()
+                year = str(g.get('first-release-date') or '')[:4]
+                rgid = str(g.get('id') or '').strip()
+                ptype = str(g.get('primary-type') or 'Album')
+                key = title.lower()
+                if not title or key in seen:
+                    continue
+                seen.add(key)
+                out.append({'rgid': rgid, 'title': title, 'year': year, 'type': ptype})
+            offset += len(groups)
+            total_count = int(data.get('release-group-count') or 0)
+            if len(groups) < page_size or (total_count > 0 and offset >= total_count):
+                break
 
     _collect('album|ep')
     # 若正规专辑/EP 不足 3 张（例如网络/独立/被封禁歌手以单曲为主），自动补充 Single + 海外 iTunes 发行
@@ -814,12 +868,12 @@ def _fetch_qobuz_playlist(url: str):
                     continue
                 title = str(tr.get('name') or '').strip()
                 by = tr.get('byArtist') or {}
-                artist = str(
+                raw_artist = (
                     by.get('name')
                     if isinstance(by, dict)
                     else (by[0].get('name') if isinstance(by, list) and by and isinstance(by[0], dict) else '')
-                    or 'Unknown'
-                ).strip()
+                )
+                artist = str(raw_artist or 'Unknown').strip() or 'Unknown'
                 if title:
                     lines.append(f'{artist} - {title}')
     if not lines:
@@ -2190,6 +2244,16 @@ def detect_url_kind(url: str) -> str:
     low = (url or '').lower()
     if any(k in low for k in ('/playlist', 'playlist_id=', 'playlist?id=', '/songlist/', '/special/single/', 'list=pl', 'disstid=')):
         return 'playlist'
+    # Apple Music 单曲分享链接形如 /album/<slug>/<album_id>?i=<track_id>，带 i= 参数时应判为单曲
+    try:
+        parsed = urllib.parse.urlparse(url or '')
+        host = (parsed.hostname or '').lower()
+        qs = urllib.parse.parse_qs(parsed.query)
+        i_vals = qs.get('i') or []
+        if host.endswith('apple.com') and '/album/' in (parsed.path or '').lower() and any(v.strip().isdigit() for v in i_vals):
+            return 'track'
+    except Exception:
+        pass
     if any(k in low for k in ('/album/', '/album?', 'albumdetail', 'album_id=')):
         return 'album'
     if any(k in low for k in ('/track/', '/song?', '/song/', 'songdetail', 'track_id=', 'watch?v=', 'youtu.be/')):
@@ -2217,10 +2281,15 @@ def _resolve_album_or_track_url(url: str, kind: str, plat: str):
                 if title:
                     return artist, title, year
         elif plat == 'applemusic':
-            ids = re.findall(r'(\d{6,15})', url)
-            if ids:
+            parsed_am = urllib.parse.urlparse(url)
+            qs_am = urllib.parse.parse_qs(parsed_am.query)
+            track_ids = [v.strip() for v in (qs_am.get('i') or []) if v.strip().isdigit()]
+            path_ids = re.findall(r'(\d{6,15})', parsed_am.path or '')
+            all_ids = re.findall(r'(\d{6,15})', url)
+            lookup_id = (track_ids[0] if (kind == 'track' and track_ids) else (path_ids[-1] if path_ids else (all_ids[-1] if all_ids else '')))
+            if lookup_id:
                 with urllib.request.urlopen(
-                    urllib.request.Request(f'https://itunes.apple.com/lookup?id={ids[-1]}', headers={'User-Agent': UA}),
+                    urllib.request.Request(f'https://itunes.apple.com/lookup?id={lookup_id}', headers={'User-Agent': UA}),
                     timeout=12,
                 ) as resp:
                     d = json.loads(resp.read().decode('utf-8', 'replace'))
@@ -2284,15 +2353,25 @@ def _resolve_album_or_track_url(url: str, kind: str, plat: str):
         elif plat == 'qobuz':
             m = re.search(r'/(album|track)/([A-Za-z0-9_-]+)', url)
             if m:
-                qid = m.group(2)
                 try:
                     og_t, _ = _fetch_html_meta(url)
-                    if og_t and og_t.lower() != 'open qobuz':
-                        title = og_t
-                except Exception:
-                    pass
-                if not title:
-                    return '', qid, ''
+                    if og_t and og_t.strip().lower() not in ('open qobuz', 'qobuz'):
+                        clean_t = re.sub(r'\s*[-|_·]\s*Qobuz.*$', '', og_t, flags=re.I).strip()
+                        if clean_t and clean_t.lower() != 'open qobuz':
+                            for sep in (' - ', ' — ', ' – ', ' by '):
+                                if sep in clean_t:
+                                    p1, p2 = clean_t.split(sep, 1)
+                                    return (
+                                        p2.strip() if sep == ' by ' else p1.strip(),
+                                        p1.strip() if sep == ' by ' else p2.strip(),
+                                        year,
+                                    )
+                            return '', clean_t, year
+                except MusicOpsError:
+                    raise
+                except Exception as e:
+                    logger.warning('Qobuz 链接元信息抓取失败 %s: %s', url, e)
+                raise MusicOpsError('未能从该 qobuz 链接解析出专辑或歌曲信息，请直接发送「歌手名 - 专辑名」')
     except MusicOpsError:
         raise
     except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError) as e:
@@ -2376,20 +2455,44 @@ def process_media_url(raw_url: str, subscribe: bool = True, tg_id: int = 0, comp
     }
 
 
+_CHECK_ALL_LOCK = threading.Lock()
+_CHECK_ALL_RUNNING = set()
+
+
 def check_all_subscriptions_for_user(tg_id: int, config=None, is_admin=None) -> dict:
-    """后台异步一键刷新当前用户有权限的全部订阅（管理员刷新全部）。"""
-    items = list_subscriptions_for_user(tg_id, config=config, is_admin=is_admin)
-    pids = [str(it.get('playlist_id') or '') for it in items if it.get('playlist_id')]
+    """后台异步一键刷新当前用户有权限的全部订阅（管理员刷新全部），带重入保护。"""
+    admin_flag = bool(is_admin) if is_admin is not None else is_admin_tg(tg_id, config=config)
+    scope_key = 'all' if admin_flag else f'user:{int(tg_id or 0)}'
+    with _CHECK_ALL_LOCK:
+        if scope_key in _CHECK_ALL_RUNNING or (not admin_flag and 'all' in _CHECK_ALL_RUNNING):
+            return {'ok': True, 'count': 0, 'already_running': True}
+        _CHECK_ALL_RUNNING.add(scope_key)
+
+    try:
+        items = list_subscriptions_for_user(tg_id, config=config, is_admin=admin_flag)
+        pids = [str(it.get('playlist_id') or '') for it in items if it.get('playlist_id')]
+    except Exception:
+        with _CHECK_ALL_LOCK:
+            _CHECK_ALL_RUNNING.discard(scope_key)
+        raise
+
+    if not pids:
+        with _CHECK_ALL_LOCK:
+            _CHECK_ALL_RUNNING.discard(scope_key)
+        return {'ok': True, 'count': 0}
 
     def _worker():
-        for pid in pids:
-            try:
-                check_subscription(pid)
-            except Exception as e:
-                logger.warning('批量检查订阅 %s 失败: %s', pid, e)
+        try:
+            for pid in pids:
+                try:
+                    check_subscription(pid)
+                except Exception as e:
+                    logger.warning('批量检查订阅 %s 失败: %s', pid, e)
+        finally:
+            with _CHECK_ALL_LOCK:
+                _CHECK_ALL_RUNNING.discard(scope_key)
 
-    if pids:
-        threading.Thread(target=_worker, daemon=True).start()
+    threading.Thread(target=_worker, daemon=True).start()
     return {'ok': True, 'count': len(pids)}
 
 

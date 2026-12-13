@@ -66,6 +66,9 @@ class Client:
 
 class AccountUI:
     _qr_poll_sem = threading.BoundedSemaphore(16)
+    _sync_pl_sem = threading.BoundedSemaphore(8)
+    _sync_pl_lock = threading.Lock()
+    _sync_pl_running = set()
 
     def __init__(self, send, tg, bot_username, legacy_help, state=None, client=None):
         self.send, self.tg, self.bot_username = send, tg, bot_username
@@ -73,7 +76,13 @@ class AccountUI:
         self.state, self.client = state or State(), client or Client()
         self.passwords = {}  # RAM only; never saved in State or logs.
     @staticmethod
-    def esc(value): return html.escape(str(value or ''))
+    def esc(value): return html.escape('' if value is None else str(value))
+    @classmethod
+    def _preview(cls, value, limit=120):
+        text = '' if value is None else str(value)
+        if len(text) > limit:
+            text = text[:limit] + '…'
+        return cls.esc(text)
     def _is_admin(self, uid, res=None) -> bool:
         if isinstance(res, dict) and isinstance(res.get('is_admin'), bool):
             return res['is_admin']
@@ -293,7 +302,7 @@ class AccountUI:
             self.clear(uid);self.ask_playlist_scope(uid, raw, subscribe=True)
         elif step == 'once_track':
             self.clear(uid)
-            self.send(uid, f'🔎 正在跨区检索单曲「{self.esc(raw)}」（含港台/日/美区无审查目录）…')
+            self.send(uid, f'🔎 正在跨区检索单曲「{self._preview(raw)}」（含港台/日/美区无审查目录）…')
             res = self.client.call(uid, 'musicops_sub', op='search_track', query=raw)
             if not res.get('ok'):
                 self.error(uid, res)
@@ -320,7 +329,7 @@ class AccountUI:
             self.clear(uid);self.ask_playlist_scope(uid, raw, subscribe=False)
         elif step=='direct_dl':
             self.clear(uid)
-            self.send(uid, f'🔎 正在 Qobuz 检索「{self.esc(raw)}」无损音频…')
+            self.send(uid, f'🔎 正在 Qobuz 检索「{self._preview(raw)}」无损音频…')
             res = self.client.call(uid, 'musicops_sub', op='qobuz_search', query=raw)
             if not res.get('ok'):
                 self.error(uid, res); return True
@@ -936,19 +945,31 @@ class AccountUI:
 
     def _parse_album_query(self, raw):
         s = (raw or '').strip()
-        year = ''
-        m_yr = re.search(r'(?:^|[\s\(\[（【])((?:19|20)\d{2})(?:[\)\]）】]?)$', s)
-        if m_yr:
-            year = m_yr.group(1)
-            s = s[:m_yr.start()].strip()
+        year_re = re.compile(r'(?:^|[\s\(\[（【])((?:19|20)\d{2})(?:[\)\]）】]?)$')
+
+        def _strip_trailing_year(text):
+            m_yr = year_re.search(text)
+            if not m_yr:
+                return text, ''
+            rem = text[:m_yr.start()].strip()
+            # 只有剥离年份后仍保留非空专辑名时，才把末尾 4 位数字视为发行年；
+            # 否则（如「Taylor Swift - 1989」「1989」）把数字本身作为专辑名保留。
+            if not rem:
+                return text, ''
+            return rem, m_yr.group(1)
+
         for sep in (' - ', ' — ', ' – ', ' | ', ' / ', '|', '—'):
             if sep in s:
                 a, b = s.split(sep, 1)
-                return a.strip(), b.strip(), year
-        parts = s.split(None, 1)
+                a = a.strip()
+                b_clean, year = _strip_trailing_year(b.strip())
+                return a, b_clean, year
+
+        s_clean, year = _strip_trailing_year(s)
+        parts = s_clean.split(None, 1)
         if len(parts) == 2:
             return parts[0].strip(), parts[1].strip(), year
-        return '', s, year
+        return '', s_clean, year
 
     def handle_sub_command(self, uid, raw_args=''):
         if not raw_args:
@@ -1001,11 +1022,13 @@ class AccountUI:
         raw = (target or '').strip()
         if re.fullmatch(r'\d{2,15}', raw) or 'music.163.com' in raw.lower():
             return self.do_sub_add(uid, 'artist', raw, subscribe=subscribe)
-        self.send(uid, f'🔎 正在检索歌手「{self.esc(raw)}」候选，请稍候…')
+        self.send(uid, f'🔎 正在检索歌手「{self._preview(raw)}」候选，请稍候…')
         res = self.client.call(uid, 'musicops_sub', op='search_artist', target=raw)
-        cands = (res.get('candidates') or []) if res.get('ok') else []
+        if not res.get('ok'):
+            return self.error(uid, res)
+        cands = res.get('candidates') or []
         if not cands:
-            return self.send(uid, f'未检索到歌手「{self.esc(raw)}」的精确候选，可尝试输入英文/繁体名或直接使用「🎵 单曲搜索」按歌名检索。')
+            return self.send(uid, f'未检索到歌手「{self._preview(raw)}」的精确候选，可尝试输入英文/繁体名或直接使用「🎵 单曲搜索」按歌名检索。')
         import hashlib, time as _t
         key = hashlib.sha1(f'{uid}:artist:{raw}:{_t.time()}'.encode()).hexdigest()[:10]
         self.state.put('sub-pick:' + key, {'kind': 'artist', 'subscribe': bool(subscribe), 'candidates': cands, 'raw': raw}, 900)
@@ -1025,9 +1048,11 @@ class AccountUI:
         if not album:
             return self.send(uid, '请按格式发送：<code>歌手名 - 专辑名</code> 或 <code>歌手名 - 专辑名 2024</code>')
         yr_txt = f' ({year})' if year else ''
-        self.send(uid, f'🔎 正在检索专辑「{self.esc(artist + " - " if artist else "")}{self.esc(album)}{yr_txt}」发行信息…')
+        self.send(uid, f'🔎 正在检索专辑「{self._preview((artist + " - " if artist else "") + album)}{yr_txt}」发行信息…')
         res = self.client.call(uid, 'musicops_sub', op='search_album', artist=artist, album=album, year=year)
-        cands = (res.get('candidates') or []) if res.get('ok') else []
+        if not res.get('ok'):
+            return self.error(uid, res)
+        cands = res.get('candidates') or []
         import hashlib, time as _t
         key = hashlib.sha1(f'{uid}:album:{raw}:{_t.time()}'.encode()).hexdigest()[:10]
         self.state.put('sub-pick:' + key, {
@@ -1121,7 +1146,15 @@ class AccountUI:
         self.send(uid, f'📋 <b>{mode_txt} — 第 1/2 步：选择下载范围</b>\n• <b>仅单曲</b>：只补齐歌单内包含的歌曲\n• <b>整张专辑</b>：把歌单里每首歌所在的完整专辑全部下载入库', keyboard=kb)
 
     def _async_sync_user_sub_playlists(self, uid, playlist_id=''):
-        """后台增量同步该用户已开启跟随的订阅歌单，有新增曲目时主动发回执。"""
+        """后台增量同步该用户已开启跟随的订阅歌单，有新增曲目时主动发回执（带去重与并发上限）。"""
+        key = (int(uid), str(playlist_id or '').strip())
+        with self._sync_pl_lock:
+            if key in self._sync_pl_running:
+                return False
+            if not self._sync_pl_sem.acquire(blocking=False):
+                return False
+            self._sync_pl_running.add(key)
+
         def _worker():
             try:
                 res = self.client.call(uid, 'playlist_import', stage='sync_subscribed', playlist_id=playlist_id)
@@ -1138,7 +1171,12 @@ class AccountUI:
                     self.send(uid, f'🔄 已为你同步新增 <b>{total_added}</b> 首曲目到 Navidrome 私有歌单{detail_txt}（Plex 约 5 分钟自动同步）。')
             except Exception:
                 pass
+            finally:
+                with self._sync_pl_lock:
+                    self._sync_pl_running.discard(key)
+                self._sync_pl_sem.release()
         threading.Thread(target=_worker, daemon=True).start()
+        return True
 
     def do_sub_add(self, uid, kind, target, subscribe=True, display_name='', complete_album=False, auto_import_playlist=False):
         label = '歌单' if kind == 'playlist' else '歌手'

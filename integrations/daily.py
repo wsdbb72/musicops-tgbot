@@ -453,6 +453,11 @@ def run(config, force=False, user_filter=None):
                 # Recover managed playlists after interrupted state writes; do not adopt unrelated lists.
                 existing = next((p for p in owned if p.get('owner') == username and
                     p.get('name') in (name, '每日推荐 · Last.fm') and (p.get('comment') or '').startswith('[MusicOps Daily]')), None)
+            if existing is None:
+                # 若首次 createPlaylist 成功后、尚未 save_state 或 updatePlaylist 写入注释即中断，
+                # 认领同名且无自定义注释的半成品歌单，避免重试时重复建同名歌单。
+                existing = next((p for p in owned if p.get('owner') == username and
+                    p.get('name') == name and not (p.get('comment') or '').strip()), None)
             args = {'songId': [song['id'] for song in songs]}
             if existing:
                 client.call('updatePlaylist', playlistId=existing['id'], public='false')

@@ -130,9 +130,11 @@ def auto_bind(config):
     for user in friends:
         key = str(user.get('id'))
         accounts[key] = {'id': key, 'username': user.get('username'), 'name': user.get('title')}
+    grants_error = None
     try:
         grants = plex_xml('https://plex.tv/api/servers/' + machine + '/shared_servers', token)
-    except Exception:
+    except Exception as exc:
+        grants_error = type(exc).__name__
         grants = []
     for grant in grants:
         key = str(grant.get('userID'))
@@ -162,16 +164,23 @@ def auto_bind(config):
             continue
         target = accounts[key]
         access = target.get('token')
+        switch_error = None
         if not access and target.get('home') and not target.get('protected'):
             try:
                 reply = plex_xml('https://plex.tv/api/home/users/' + key + '/switch', token, 'POST')
                 if str(reply.get('id')) == str(key):
                     access = reply.get('authenticationToken')
                     target['provenance'] = 'authorized_home_switch'
-            except Exception:
+            except Exception as exc:
+                switch_error = type(exc).__name__
                 access = None
         if not access:
-            report.append({'username': user['username'], 'status': 'user_authorization_required'})
+            if switch_error:
+                report.append({'username': user['username'], 'status': 'plex_home_switch_failed', 'error': switch_error})
+            elif grants_error:
+                report.append({'username': user['username'], 'status': 'plex_share_lookup_failed', 'error': grants_error})
+            else:
+                report.append({'username': user['username'], 'status': 'user_authorization_required'})
             continue
         try:
             sections = plex_xml(config.get('plex_url', 'http://127.0.0.1:32400') + '/library/sections', access)

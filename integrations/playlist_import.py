@@ -392,6 +392,7 @@ def fetch_qq(url):
         raise AccountError('invalid_link', '这个 QQ 音乐链接没有解析出歌单 id。请用 QQ 音乐歌单分享链接或 y.qq.com 地址。')
     tracks, declared, begin, title = [], 0, 0, ''
     incomplete = False
+    truncated = False
     reason = ''
     deadline = time.monotonic() + QQ_FETCH_DEADLINE_SEC
     while begin < MAX_TRACKS:
@@ -452,6 +453,10 @@ def fetch_qq(url):
         begin += len(songs)
         if declared and begin >= declared:
             break
+    if not incomplete and begin >= MAX_TRACKS and (not declared or begin < declared):
+        incomplete = True
+        truncated = True
+        reason = f'QQ 音乐歌单超过单次上限（{MAX_TRACKS} 首），已截断'
     if not tracks:
         raise AccountError('empty', '歌单是空的，或 QQ 音乐拒绝了这次请求。')
     return {
@@ -462,6 +467,7 @@ def fetch_qq(url):
         'declared': declared or len(tracks),
         'complete': not incomplete,
         'incomplete': incomplete,
+        'truncated': truncated,
         'reason': reason,
     }
 
@@ -653,7 +659,7 @@ def _read_store_unlocked(path: Path):
         return {}
 
 
-def _write_store_atomic_unlocked(path: Path, data):
+def _write_store_atomic_unlocked(path: Path, data, sync: bool = True):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = None
     try:
@@ -668,10 +674,11 @@ def _write_store_atomic_unlocked(path: Path, data):
             tmp_path = tf.name
             json.dump(data, tf, ensure_ascii=False)
             tf.flush()
-            try:
-                os.fsync(tf.fileno())
-            except OSError:
-                pass
+            if sync:
+                try:
+                    os.fsync(tf.fileno())
+                except OSError:
+                    pass
         try:
             os.chmod(tmp_path, 0o600)
         except OSError:
@@ -746,12 +753,18 @@ def _make_import_key(platform: str, source_id) -> str:
     return key
 
 
+MAX_SESSIONS = 5
+
+
 def prune(data):
-    """清掉过期会话与过量 pending，避免文件无限增长。"""
+    """清掉过期会话、超量会话与过量 pending，避免文件无限增长。"""
     now = time.time()
     sessions = data.get('_sessions') or {}
     for key in [k for k, v in sessions.items() if now - v.get('at', 0) > SESSION_TTL]:
         sessions.pop(key, None)
+    if len(sessions) > MAX_SESSIONS:
+        for stale in sorted(sessions, key=lambda k: sessions[k].get('at', 0))[:-MAX_SESSIONS]:
+            sessions.pop(stale, None)
     bucket = data.get('_pending') or {}
     if len(bucket) > 40:
         for stale in sorted(bucket, key=lambda k: bucket[k].get('at', 0))[:-20]:
@@ -1335,7 +1348,7 @@ def parse_stage(service, uid, url):
         'platform': platform,
         'total': len(tracks),
         'declared': playlist.get('declared'),
-        'truncated': len(playlist['tracks']) > MAX_TRACKS,
+        'truncated': bool(playlist.get('truncated')) or len(playlist['tracks']) > MAX_TRACKS,
         'incomplete': bool(playlist.get('complete') is False or playlist.get('incomplete')),
         'reason': playlist.get('reason') or '',
         'origin': origin,
@@ -1398,7 +1411,8 @@ def match_stage(service, uid, key, batch=BATCH_SIZE):
         cur_session['at'] = time.time()
         cumulative_matched = len(cur_session['matched'])
         final_cursor = cur_session['cursor']
-        _write_store_atomic_unlocked(path, latest)
+        prune(latest)
+        _write_store_atomic_unlocked(path, latest, sync=(final_cursor >= len(tracks)))
 
     index = int(math.ceil(final_cursor / float(batch))) if batch else 1
     return {

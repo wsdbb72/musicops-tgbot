@@ -344,10 +344,27 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         try:
             credentials = list(accounts(self.config))
             lookup = {c[1]: c[0] for c in credentials}
+            admin_cred = None
             if credentials:
+                admin_ids = set()
+                try:
+                    with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as nav:
+                        admin_ids = {r[0] for r in nav.execute('SELECT id FROM user WHERE is_admin=1')}
+                except Exception as exc:
+                    LOG.warning('Navidrome admin lookup failed: %s', type(exc).__name__)
+                preferred_admin = str(self.config.get('admin_username') or '').strip()
+                if preferred_admin:
+                    admin_cred = next(
+                        (c for c in credentials if c[1] == preferred_admin and (not admin_ids or c[0] in admin_ids)),
+                        None,
+                    )
+                if admin_cred is None and admin_ids:
+                    admin_cred = next((c for c in credentials if c[0] in admin_ids), None)
+                if admin_cred is None:
+                    LOG.warning('No Navidrome admin credential available for now_playing; skipping')
+            if admin_cred is not None:
                 # Native now-playing includes all users; filter strictly to authorized IDs.
-                c = next((c for c in credentials if c[1] == 'wsdbb72'), credentials[0])
-                entries = Client(self.config.get('nav_url', 'http://127.0.0.1:4533'), c[1], c[2]).call('getNowPlaying').get('nowPlaying', {}).get('entry')
+                entries = Client(self.config.get('nav_url', 'http://127.0.0.1:4533'), admin_cred[1], admin_cred[2]).call('getNowPlaying').get('nowPlaying', {}).get('entry')
                 for song in items(entries):
                     uid = lookup.get(song.get('username'))
                     if uid in users and native_active(song):
@@ -404,6 +421,7 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         user = self.user(uid)
         if not user:
             return
+        current = {}
         with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as nav:
             starred = {r[0] for r in nav.execute("SELECT item_id FROM annotation WHERE user_id=? AND item_type='media_file' AND starred=1", (uid,))}
             row = nav.execute('SELECT is_admin FROM user WHERE id=?', (uid,)).fetchone()
@@ -411,18 +429,25 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                 return
             admin = bool(row[0])
             rights = '' if admin else ' AND library_id IN (SELECT library_id FROM user_library WHERE user_id=?)'
-            rows = nav.execute('SELECT id,artist,title FROM media_file WHERE missing=0' + rights, () if admin else (uid,)).fetchall()
-        current = {}
-        for ident, artist, title in rows:
-            if artist and title:
-                key = hashlib.sha256(json.dumps([norm(artist), norm(title)]).encode()).hexdigest()
-                current.setdefault(key, {'artist': artist, 'track': title, 'starred': False, 'ids': []})
-                current[key]['starred'] |= ident in starred
-                current[key]['ids'].append(ident)
-        # Fetch the complete loved list; never unlove based on a truncated page.
+            cur = nav.execute('SELECT id,artist,title FROM media_file WHERE missing=0' + rights, () if admin else (uid,))
+            while True:
+                batch = cur.fetchmany(2000)
+                if not batch:
+                    break
+                for ident, artist, title in batch:
+                    if artist and title:
+                        key = hashlib.sha256(json.dumps([norm(artist), norm(title)]).encode()).hexdigest()
+                        entry = current.setdefault(key, {'artist': artist, 'track': title, 'starred': False, 'ids': []})
+                        entry['starred'] |= ident in starred
+                        entry['ids'].append(ident)
+        # Fetch the complete loved list within a bounded time budget; never unlove based on a truncated page.
         remote = {}
         page = 1
+        fetch_budget = float(self.config.get('lastfm_loved_fetch_budget_sec', 45))
+        fetch_began = time.monotonic()
         while True:
+            if time.monotonic() - fetch_began > fetch_budget:
+                raise TimeoutError('Loved-list pagination exceeded time budget; preserve favorites')
             data = self.api('user.getLovedTracks', user=user['name'], limit=200, page=page)['lovedtracks']
             if 'totalPages' not in data.get('@attr', {}):
                 raise RuntimeError('Incomplete loved-list response; preserve favorites')

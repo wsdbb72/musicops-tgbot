@@ -27,6 +27,8 @@ USERNAME = re.compile(r'^[A-Za-z0-9_.-]{3,32}$')
 EMAIL = re.compile(r'^[^\s@<>]{1,64}@[^\s@<>]+\.[^\s@<>]+$')
 MIN_SECRET_LENGTH = 8
 MAX_REQUEST_BODY_BYTES = 65536
+MAX_EVENT_ATTEMPTS = 10
+EVENT_RETENTION_SECONDS = 7 * 86400
 
 
 class AccountError(Exception):
@@ -263,6 +265,7 @@ class AccountService:
               CREATE TABLE IF NOT EXISTS failures (tg_id INTEGER PRIMARY KEY, window REAL, attempts INTEGER);
               CREATE TABLE IF NOT EXISTS jobs (key TEXT PRIMARY KEY,value REAL);
               CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT,tg_id INTEGER,kind TEXT,delivered INTEGER DEFAULT 0,
+                attempts INTEGER DEFAULT 0, next_at REAL DEFAULT 0, created_at REAL DEFAULT 0,
                 UNIQUE(tg_id,kind));
             ''')
             pin_cols = {r[1] for r in db.execute('PRAGMA table_info(pins)')}
@@ -273,6 +276,13 @@ class AccountService:
             if 'completed' not in {r[1] for r in db.execute('PRAGMA table_info(registrations)')}:
                 db.execute('ALTER TABLE registrations ADD COLUMN completed INTEGER DEFAULT 0')
                 db.execute('UPDATE registrations SET completed=1 WHERE tg_id IN (SELECT tg_id FROM accounts WHERE nav_id IS NOT NULL)')
+            event_cols = {r[1] for r in db.execute('PRAGMA table_info(events)')}
+            if 'attempts' not in event_cols:
+                db.execute('ALTER TABLE events ADD COLUMN attempts INTEGER DEFAULT 0')
+            if 'next_at' not in event_cols:
+                db.execute('ALTER TABLE events ADD COLUMN next_at REAL DEFAULT 0')
+            if 'created_at' not in event_cols:
+                db.execute('ALTER TABLE events ADD COLUMN created_at REAL DEFAULT 0')
         try:
             self.db_path.chmod(0o600)
         except OSError:
@@ -678,9 +688,31 @@ class AccountService:
 
     def action(self, tg_id, action, data):
         if action == 'events':
+            now = time.time()
             with self.db() as db:
-                rows = db.execute('SELECT id,tg_id,kind FROM events WHERE delivered=0 ORDER BY id LIMIT 20').fetchall()
-            return {'events': [dict(r) for r in rows], 'guide': self.config.get('service_guide', '')}
+                # 淘汰超期或已达最大重试次数的不可投递事件，防止永久阻塞全局通知队列
+                db.execute(
+                    'UPDATE events SET delivered=-1 WHERE delivered=0 AND (COALESCE(attempts,0)>=? OR (COALESCE(created_at,0)>0 AND created_at<?))',
+                    (MAX_EVENT_ATTEMPTS, now - EVENT_RETENTION_SECONDS),
+                )
+                rows = db.execute(
+                    'SELECT id,tg_id,kind,COALESCE(attempts,0) AS attempts FROM events '
+                    'WHERE delivered=0 AND COALESCE(next_at,0)<=? '
+                    'ORDER BY COALESCE(next_at,0) ASC, id ASC LIMIT 20',
+                    (now,),
+                ).fetchall()
+                for r in rows:
+                    next_attempts = int(r['attempts']) + 1
+                    backoff = min(3600, 30 * (2 ** min(int(r['attempts']), 6)))
+                    new_delivered = -1 if next_attempts >= MAX_EVENT_ATTEMPTS else 0
+                    db.execute(
+                        'UPDATE events SET attempts=?, next_at=?, delivered=?, created_at=CASE WHEN COALESCE(created_at,0)=0 THEN ? ELSE created_at END WHERE id=? AND delivered=0',
+                        (next_attempts, now + backoff, new_delivered, now, r['id']),
+                    )
+            return {
+                'events': [{'id': r['id'], 'tg_id': r['tg_id'], 'kind': r['kind']} for r in rows],
+                'guide': self.config.get('service_guide', ''),
+            }
         if action == 'ack_event':
             with self.db() as db:
                 db.execute('UPDATE events SET delivered=1 WHERE id=? AND tg_id=?', (int(data['event_id']), tg_id))
@@ -751,6 +783,66 @@ class AccountService:
                 return {'guide': self.config.get('service_guide', '')}
         raise AccountError('unknown_action', '无法识别该操作，请 /help 查看。')
 
+    def _check_pending_pin_unlocked(self, tg_id):
+        """后台巡检单个待确认 PIN：Plex 网络调用在用户锁外执行，仅状态读写持短锁。"""
+        with self.locks[tg_id % len(self.locks)]:
+            with self.db() as db:
+                db.execute('UPDATE pins SET checked_at=? WHERE tg_id=?', (time.time(), tg_id))
+            acct = self.row(tg_id)
+            if acct.get('plex_id') and (acct.get('plex_verified_at') or 0) >= 0:
+                self.commit_pair(tg_id)
+                return self.status(tg_id)
+            pin = self.pin(tg_id)
+
+        # 以下网络请求在锁外执行，避免阻塞同一用户或哈希桶内其他用户的交互请求
+        token = decrypt_token(self.config, 'tg:' + str(tg_id), pin['auth_enc']) if pin.get('auth_enc') else None
+        if not token:
+            result = self.gateway.pin_poll(pin['client'], pin['pin_id'], pin['code'])
+            token = result.get('authToken')
+        if not token:
+            return {'state': 'authorization_pending'}
+        user = self.gateway.plex_user(token)
+        access = None
+        email_ok = (user.get('email') or '').casefold() == pin['email'].casefold()
+        confirmed_ok = user.get('confirmed') is not False
+        if email_ok and confirmed_ok:
+            access = self.gateway.server_token(token)
+
+        # 拿到远端结果后再持短锁核对 PIN 未被替换，并执行本地落库
+        with self.locks[tg_id % len(self.locks)]:
+            with self.db() as db:
+                cur_pin = db.execute('SELECT * FROM pins WHERE tg_id=?', (tg_id,)).fetchone()
+            if not cur_pin or cur_pin['pin_id'] != pin['pin_id'] or cur_pin['rejected']:
+                return {'state': 'stale'}
+            if not email_ok:
+                with self.db() as db:
+                    db.execute("UPDATE pins SET rejected='plex_email_mismatch' WHERE tg_id=?", (tg_id,))
+                raise self._rejected_pin_error('plex_email_mismatch')
+            if not confirmed_ok:
+                raise AccountError('plex_email_unverified', '请先完成 Plex 的邮箱验证，然后返回重试。')
+            with self.db() as db:
+                claimed = db.execute('SELECT tg_id FROM accounts WHERE plex_id=? AND tg_id<>?', (str(user['id']), tg_id)).fetchone()
+            if claimed:
+                with self.db() as db:
+                    db.execute("UPDATE pins SET rejected='claimed' WHERE tg_id=?", (tg_id,))
+                raise self._rejected_pin_error('claimed')
+            encrypted = encrypt_token(self.config, 'tg:' + str(tg_id), token)
+            with self.db() as db:
+                db.execute('UPDATE pins SET auth_enc=?,expires=?,rejected=NULL WHERE tg_id=?', (encrypted, time.time() + 86400, tg_id))
+            if access:
+                self.patch(tg_id, plex_id=str(user['id']), plex_username=user.get('username') or user.get('title') or user['email'],
+                           plex_email=user['email'], plex_auth_enc=encrypted,
+                           server_token_enc=encrypt_token(self.config, 'tg:' + str(tg_id), access), plex_verified_at=time.time(),
+                           pair_state='pending', pair_error=None)
+                with self.db() as db:
+                    db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,))
+                self.clear_throttle(tg_id)
+                self.commit_pair(tg_id)
+                return self.status(tg_id)
+            if cur_pin['invite_json']:
+                return {'state': 'invitation_pending'}
+            return {'state': 'confirm_invitation', 'email': pin['email']}
+
     def work_pending(self):
         # Only already-confirmed invitations are checked automatically; never send an invitation here.
         with self.db() as db:
@@ -760,16 +852,13 @@ class AccountService:
             )]
         for tg_id in pins:
             try:
-                with self.locks[tg_id % len(self.locks)]:
+                result = self._check_pending_pin_unlocked(tg_id)
+                if result.get('state') == 'confirm_invitation':
                     with self.db() as db:
-                        db.execute('UPDATE pins SET checked_at=? WHERE tg_id=?', (time.time(), tg_id))
-                    result = self.plex_confirm(tg_id, confirm=False)
-                    if result.get('state') == 'confirm_invitation':
-                        with self.db() as db:
-                            db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'plex_authorized')", (tg_id,))
-                    elif result.get('state') == 'accounts' and result.get('plex', {}).get('bound') and not result.get('ready'):
-                        with self.db() as db:
-                            db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'plex_bound')", (tg_id,))
+                        db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'plex_authorized')", (tg_id,))
+                elif result.get('state') == 'accounts' and result.get('plex', {}).get('bound') and not result.get('ready'):
+                    with self.db() as db:
+                        db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'plex_bound')", (tg_id,))
             except Exception as error:
                 LOG.warning('Invitation acceptance check deferred: %s', type(error).__name__)
         with self.db() as db:

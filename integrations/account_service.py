@@ -535,34 +535,48 @@ class AccountService:
             removed.append('Plex（' + (old_plex_user or row.get('plex_email') or old_plex_id) + '）')
         if not removed:
             raise AccountError('not_bound', '当前没有可解绑的对应账号。')
+        def _do_unbind_db():
+            with self.db() as db:
+                if target == 'navi':
+                    db.execute(
+                        'UPDATE accounts SET nav_id=NULL, nav_username=NULL, nav_epoch=NULL, pair_state=NULL, pair_error=NULL WHERE tg_id=?',
+                        (tg_id,),
+                    )
+                    db.execute('DELETE FROM registrations WHERE tg_id=?', (tg_id,))
+                elif target == 'plex':
+                    db.execute(
+                        'UPDATE accounts SET plex_id=NULL, plex_username=NULL, plex_email=NULL, plex_auth_enc=NULL, server_token_enc=NULL, plex_verified_at=NULL, pair_state=NULL, pair_error=NULL WHERE tg_id=?',
+                        (tg_id,),
+                    )
+                    db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,))
+                else:
+                    db.execute(
+                        'UPDATE accounts SET nav_id=NULL, nav_username=NULL, nav_epoch=NULL, plex_id=NULL, plex_username=NULL, plex_email=NULL, plex_auth_enc=NULL, server_token_enc=NULL, plex_verified_at=NULL, pair_state=NULL, pair_error=NULL WHERE tg_id=?',
+                        (tg_id,),
+                    )
+                    db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,))
+                    db.execute('DELETE FROM registrations WHERE tg_id=?', (tg_id,))
+                db.execute("DELETE FROM events WHERE tg_id=? AND kind IN ('binding_complete','plex_authorized')", (tg_id,))
+
         if old_nav_id:
             with self.integration_lock() as held:
                 if not held:
                     raise AccountError('busy', '后台同步正在运行，请几秒后再重试解绑。')
+                # 先提交账号库，避免先删外部绑定文件后数据库失败无补偿
+                _do_unbind_db()
                 stored = load_bindings(self.config)
                 entry = stored.get(old_nav_id)
                 if entry and (not old_plex_id or str(entry.get('plex_id')) == str(old_plex_id) or entry.get('provenance') == 'telegram_oauth_verified'):
                     stored.pop(old_nav_id, None)
                     save_bindings(self.config, stored)
-        with self.db() as db:
-            if target == 'navi':
-                db.execute(
-                    'UPDATE accounts SET nav_id=NULL, nav_username=NULL, nav_epoch=NULL, pair_state=NULL, pair_error=NULL WHERE tg_id=?',
-                    (tg_id,),
-                )
-            elif target == 'plex':
-                db.execute(
-                    'UPDATE accounts SET plex_id=NULL, plex_username=NULL, plex_email=NULL, plex_auth_enc=NULL, server_token_enc=NULL, plex_verified_at=NULL, pair_state=NULL, pair_error=NULL WHERE tg_id=?',
-                    (tg_id,),
-                )
-                db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,))
-            else:
-                db.execute(
-                    'UPDATE accounts SET nav_id=NULL, nav_username=NULL, nav_epoch=NULL, plex_id=NULL, plex_username=NULL, plex_email=NULL, plex_auth_enc=NULL, server_token_enc=NULL, plex_verified_at=NULL, pair_state=NULL, pair_error=NULL WHERE tg_id=?',
-                    (tg_id,),
-                )
-                db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,))
-            db.execute("DELETE FROM events WHERE tg_id=? AND kind IN ('binding_complete','plex_authorized')", (tg_id,))
+                if target in ('navi', 'all'):
+                    try:
+                        import playlist_import as _pi
+                        _pi.unregister_all_syncs_for_user(self.config, tg_id)
+                    except Exception:
+                        pass
+        else:
+            _do_unbind_db()
         res = self.status(tg_id)
         res['unbound'] = removed
         res['message'] = '已解绑：' + '、'.join(removed) + '。可随时使用 /login 重新绑定。'

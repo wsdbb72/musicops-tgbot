@@ -23,15 +23,18 @@ def plex_xml(url, token, method='GET'):
 
 
 def candidates(nav_users, plex_users):
-    """Require a unique relation in both directions, including casefolded nicknames."""
+    """Require a unique 1:1 match strictly by username (never by mutable display name)."""
     from service import norm
     possibilities = {}
     for user in nav_users:
-        names = {norm(user.get(k)) for k in ('username', 'name')} - {''}
+        uname = norm(user.get('username'))
+        if not uname:
+            possibilities[user['id']] = set()
+            continue
         possibilities[user['id']] = {
             str(p['id'])
             for p in plex_users
-            if names & ({norm(p.get(k)) for k in ('username', 'name')} - {''})
+            if norm(p.get('username')) == uname
         }
     reverse = {}
     for user_id, values in possibilities.items():

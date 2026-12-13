@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -64,6 +65,8 @@ class Client:
             return {'ok': False, 'code': 'temporary', 'message': '账号服务暂时未完成，请稍后重试。电台仍可正常收听。'}
 
 class AccountUI:
+    _qr_poll_sem = threading.BoundedSemaphore(16)
+
     def __init__(self, send, tg, bot_username, legacy_help, state=None, client=None):
         self.send, self.tg, self.bot_username = send, tg, bot_username
         self.legacy_help = legacy_help
@@ -299,7 +302,8 @@ class AccountUI:
             if not cands:
                 self.send(uid, '未找到匹配的单曲版本，请换个关键词重试。')
                 return True
-            self.state.put('sub-tracks:' + str(uid), cands, ttl=3600)
+            batch_id = secrets.token_hex(4)
+            self.state.put(f'sub-tracks:{uid}:{batch_id}', cands, ttl=3600)
             lines = ['🎵 <b>找到以下版本，请点选（支持连续点击多个版本）：</b>']
             kb = []
             for i, c in enumerate(cands):
@@ -307,8 +311,8 @@ class AccountUI:
                 alb = c.get('album') or '未知专辑'
                 lines.append(f'{i+1}. <b>{self.esc(c["artist"])} - {self.esc(c["title"])}</b> · 《{self.esc(alb)}》{yr}')
                 kb.append([
-                    {'text': f'🎵 #{i+1} 仅入库单曲', 'callback_data': f'acct:sub:pick_track:single:{i}'},
-                    {'text': f'💿 #{i+1} 入库全专辑', 'callback_data': f'acct:sub:pick_track:album:{i}'},
+                    {'text': f'🎵 #{i+1} 仅入库单曲', 'callback_data': f'acct:sub:pick_track:single:{i}:{batch_id}'},
+                    {'text': f'💿 #{i+1} 入库全专辑', 'callback_data': f'acct:sub:pick_track:album:{i}:{batch_id}'},
                 ])
             self.send(uid, '\n'.join(lines), keyboard=kb)
             return True
@@ -323,13 +327,14 @@ class AccountUI:
             items = res.get('items') or []
             if not items:
                 self.send(uid, 'Qobuz 未找到匹配的可用无损曲目，请换个关键词（推荐原版英文/繁体名）重试。'); return True
-            self.state.put('qdl-cands:' + str(uid), items, ttl=3600)
+            batch_id = secrets.token_hex(4)
+            self.state.put(f'qdl-cands:{uid}:{batch_id}', items, ttl=3600)
             lines = ['⬇️ <b>Qobuz 直下无损文件（不入库，直接发送音频文件）：</b>']
             kb = []
             for i, it in enumerate(items):
                 spec = f'{it.get("bit_depth") or 16}bit/{it.get("sample_rate") or 44.1}kHz'
                 lines.append(f'{i+1}. <b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b> · 《{self.esc(it.get("album",""))}》 [{self.esc(spec)}]')
-                kb.append([{'text': f'⬇️ #{i+1} 直下 {str(it.get("title",""))[:20]} ({spec})', 'callback_data': f'acct:sub:qdl_pick:{i}'}])
+                kb.append([{'text': f'⬇️ #{i+1} 直下 {str(it.get("title",""))[:20]} ({spec})', 'callback_data': f'acct:sub:qdl_pick:{i}:{batch_id}'}])
             self.send(uid, '\n'.join(lines), keyboard=kb)
             return True
         elif step=='sub_artist':
@@ -429,7 +434,9 @@ class AccountUI:
             parts = action.split(':')
             mode = parts[2] if len(parts) > 2 else 'single'
             idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else -1
-            cands = self.state.get('sub-tracks:' + str(uid)) or []
+            batch_id = parts[4] if len(parts) > 4 else ''
+            state_key = f'sub-tracks:{uid}:{batch_id}' if batch_id else ('sub-tracks:' + str(uid))
+            cands = self.state.get(state_key) or []
             if 0 <= idx < len(cands):
                 c = cands[idx]
                 full_alb = (mode == 'album')
@@ -454,10 +461,11 @@ class AccountUI:
                     sub_pid = str(raw_item.get('playlist_id') or '')
                     is_sub = bool(raw_item.get('subscribe'))
                     sub_name = str(raw_item.get('name') or '')
+                    sub_plat = str(raw_item.get('platform') or '')
                 else:
                     raw_url = str(raw_item)
-                    sub_pid, is_sub, sub_name = '', False, ''
-                url = self.playlist_link(raw_url) or raw_url
+                    sub_pid, is_sub, sub_name, sub_plat = '', False, '', ''
+                url = self._normalize_playlist_import_url(raw_url, platform=sub_plat)
                 self.send(uid, '📂 正在为你创建个人 Navidrome 私有歌单（Plex 将随后自动同步）…')
                 applied = self.start_import(uid, url, auto_apply=True, skip_auto_fill=True)
                 if is_sub and isinstance(applied, dict) and applied.get('nav_id'):
@@ -475,7 +483,9 @@ class AccountUI:
         elif action.startswith('sub:qdl_pick:'):
             parts = action.split(':')
             idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
-            items = self.state.get('qdl-cands:' + str(uid)) or []
+            batch_id = parts[3] if len(parts) > 3 else ''
+            state_key = f'qdl-cands:{uid}:{batch_id}' if batch_id else ('qdl-cands:' + str(uid))
+            items = self.state.get(state_key) or []
             if 0 <= idx < len(items):
                 it = items[idx]
                 self.send(uid, f'⏳ 正在从 Qobuz 拉取无损文件：<b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b>，稍候直接发送到聊天窗口…')
@@ -572,8 +582,12 @@ class AccountUI:
             pid=action.split(':',2)[2]
             res=self.client.call(uid,'musicops_sub',op='delete',playlist_id=pid)
             if res.get('ok'):
-                self.client.call(uid,'playlist_import',stage='unregister_sync',playlist_id=pid)
-                self.send(uid,'🗑 已取消订阅：<code>'+self.esc(pid)+'</code>')
+                unreg=self.client.call(uid,'playlist_import',stage='unregister_sync',playlist_id=pid)
+                if not isinstance(unreg,dict) or not unreg.get('ok'):
+                    err_msg=self.esc((unreg or {}).get('message') or '账号服务未确认') if isinstance(unreg,dict) else '账号服务未响应'
+                    self.send(uid,'⚠️ 已取消 MusicOps 订阅：<code>'+self.esc(pid)+'</code>\n但解除个人歌单自动同步失败（'+err_msg+'），请稍后重试或联系管理员。')
+                else:
+                    self.send(uid,'🗑 已取消订阅：<code>'+self.esc(pid)+'</code>')
                 self.render_subscriptions(uid)
             else:
                 self.error(uid,res)
@@ -630,6 +644,18 @@ class AccountUI:
         host=(urlparse(url).hostname or '').lower().rstrip('.')
         if not host:return None
         return url if any(host==h or host.endswith('.'+h) for h in self.PLAYLIST_HOSTS) else None
+    def _normalize_playlist_import_url(self, target, platform=''):
+        """将歌单 URL 或纯数字歌单 ID 规范化为 playlist_import 可识别的标准 URL。"""
+        link = self.playlist_link(target)
+        if link:
+            return link
+        raw = str(target or '').strip()
+        if re.fullmatch(r'\d{4,15}', raw):
+            plat = str(platform or '').strip().lower()
+            if plat in ('qq', 'qqmusic'):
+                return f'https://y.qq.com/n/ryqq/playlist/{raw}'
+            return f'https://music.163.com/playlist?id={raw}'
+        return raw
     def send_photo(self,chat_id,data_url,caption=''):
         """把 MusicOps 返回的 data:image/png;base64 直接当图片发给用户。"""
         import base64
@@ -656,12 +682,22 @@ class AccountUI:
                'kuwo':'酷我音乐','migu':'咪咕音乐','bilibili':'bilibili','applemusic':'Apple Music',
                'spotify':'Spotify','youtube':'YouTube Music'}.get(platform,platform)
         poll_key=f'qr-poll:{uid}:{platform}'
-        if not self.state.claim_once(poll_key,ttl=180):
+        if not self.state.claim_once(poll_key,ttl=240):
             self.send(uid,'⏳ 已有进行中的 <b>'+self.esc(label)+'</b> 扫码登录，请扫描刚才的二维码，或稍候重试。')
+            return
+        claim_token = secrets.token_hex(8)
+        self.state.put(poll_key, claim_token, ttl=240)
+        def _release_claim():
+            if self.state.get(poll_key, allow_expired=True) == claim_token:
+                self.state.remove(poll_key)
+        if not self._qr_poll_sem.acquire(blocking=False):
+            _release_claim()
+            self.send(uid,'⏳ 当前扫码登录请求较多，请稍候片刻再重试。')
             return
         result=self.client.call(uid,'playlist_import',stage='qr_create',platform=platform)
         if not result.get('ok'):
-            self.state.remove(poll_key)
+            self._qr_poll_sem.release()
+            _release_claim()
             self.send(uid,'这个歌单需要登录 <b>'+self.esc(label)+'</b>，但没能生成登录二维码：\n'
                           +self.esc(result.get('message') or '平台暂不支持扫码')+
                           '\n\n可以先在 MusicOps 网页端完成登录，再回来发链接。')
@@ -682,14 +718,15 @@ class AccountUI:
                     if not q.get('ok'):continue
                     status=(q.get('status') or '').lower()
                     if q.get('saved') or status in ('ok','success','confirmed'):
-                        self.state.remove(poll_key)
+                        _release_claim()
                         self.send(uid,'✅ '+self.esc(label)+' 登录成功，继续解析歌单…')
                         self.start_import(uid,url);return
                     if status in ('expired','failed','cancelled'):
                         self.send(uid,'登录已失效，请重新发一次歌单链接。');return
                 self.send(uid,'登录等待超时，请重新发一次歌单链接。')
             finally:
-                self.state.remove(poll_key)
+                _release_claim()
+                self._qr_poll_sem.release()
         threading.Thread(target=poll,daemon=True).start()
     def start_import(self,uid,url,auto_apply=False,skip_auto_fill=False):
         self.send(uid,'🎧 正在解析歌单…')
@@ -925,8 +962,12 @@ class AccountUI:
         if head in ('del', 'delete', 'rm', 'remove', '取消') and rest:
             res = self.client.call(uid, 'musicops_sub', op='delete', playlist_id=rest)
             if res.get('ok'):
-                self.client.call(uid, 'playlist_import', stage='unregister_sync', playlist_id=rest)
-                self.send(uid, '🗑 已取消订阅：<code>' + self.esc(rest) + '</code>')
+                unreg = self.client.call(uid, 'playlist_import', stage='unregister_sync', playlist_id=rest)
+                if not isinstance(unreg, dict) or not unreg.get('ok'):
+                    err_msg = self.esc((unreg or {}).get('message') or '账号服务未确认') if isinstance(unreg, dict) else '账号服务未响应'
+                    self.send(uid, '⚠️ 已取消 MusicOps 订阅：<code>' + self.esc(rest) + '</code>\n但解除个人歌单自动同步失败（' + err_msg + '），请稍后重试或联系管理员。')
+                else:
+                    self.send(uid, '🗑 已取消订阅：<code>' + self.esc(rest) + '</code>')
                 return self.render_subscriptions(uid)
             return self.error(uid, res)
         if head in ('check', 'run', '检查') and rest:
@@ -1128,17 +1169,19 @@ class AccountUI:
         if subscribe and pid:
             kb.insert(0, [{'text': '🔄 立即再次检查入库', 'callback_data': 'acct:sub:check:' + pid[:48]}])
         is_playlist_media = (kind == 'playlist' and added.get('media_kind', 'playlist') == 'playlist')
+        sub_plat = str(added.get('platform') or '')
+        norm_url = self._normalize_playlist_import_url(target, platform=sub_plat)
         if is_playlist_media and not auto_import_playlist:
             import hashlib, time as _t
             ikey = hashlib.sha1(f'{uid}:{target}:{_t.time()}'.encode()).hexdigest()[:10]
-            self.state.put('sub-import:' + ikey, {'url': target, 'playlist_id': pid, 'subscribe': bool(subscribe), 'name': name}, ttl=86400)
+            self.state.put('sub-import:' + ikey, {'url': norm_url, 'playlist_id': pid, 'subscribe': bool(subscribe), 'name': name, 'platform': sub_plat}, ttl=86400)
             lines.append('\n💡 如需同步到你自己的 <b>Navidrome & Plex</b> 歌单，可点击下方按钮：')
             kb.insert(0, [
                 {'text': '📂 同步创建到我的 Navidrome / Plex 歌单', 'callback_data': 'acct:sub:import_pl:' + ikey},
             ])
         self.send(uid, '\n'.join(lines), keyboard=kb)
         if is_playlist_media and auto_import_playlist:
-            url = self.playlist_link(target) or target
+            url = norm_url
             self.send(uid, '📂 正在自动匹配并为你自己绑定的 <b>Navidrome</b> 账号创建/更新私有歌单（仅你可见，<b>Plex</b> 约 5 分钟自动同步）…')
             applied = self.start_import(uid, url, auto_apply=True, skip_auto_fill=True)
             if subscribe and isinstance(applied, dict) and applied.get('nav_id'):

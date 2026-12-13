@@ -203,6 +203,9 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
     def alert(self, key, text):
         now = time.time()
         with self.db() as db:
+            # 显式加写锁串行化告警冷却的读-改-写，防止并发重复入队同一告警
+            if not db.in_transaction:
+                db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM alerts WHERE key=?', (key,)).fetchone()
             # last_sent 持久化在 journal，recovered() 删掉 alerts 行后冷却期仍然有效
             prior = db.execute('SELECT value FROM journal WHERE id=?', ('alert-last:' + key,)).fetchone()

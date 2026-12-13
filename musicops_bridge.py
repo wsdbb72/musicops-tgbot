@@ -897,6 +897,8 @@ def _save_and_enqueue_lines(
                 return _enq_with_batches(job_id)
             raise
 
+    sub_ok = False
+    sub_error = ''
     if subscribe and pid:
         # 先写占位（已知 playlist_id），再建远端订阅；中途退出也能对账补回 owner
         _record_pending_sub_claim('', tg_id, pid=pid)
@@ -911,7 +913,9 @@ def _save_and_enqueue_lines(
                 timeout=30,
             )
             _claim_sub_owner('', pid, tg_id)
+            sub_ok = True
         except MusicOpsError as e:
+            sub_error = str(e)
             logger.warning('创建歌单订阅失败 %s: %s', pid, e)
     pl_display_name = pl.get('name') or name
     if pid:
@@ -985,16 +989,19 @@ def _save_and_enqueue_lines(
                 _record_failed_enqueue_batches(
                     pid, pid, pl_display_name, failed_batches, rep.get('failed_ranges') or []
                 )
-    return {
+    out = {
         'playlist_id': pid,
         'platform': plat,
         'name': pl.get('name') or name,
         'track_count': len(lines),
         'queued': _extract_queued_count(enq, fallback=0 if async_enq else len(lines)),
         'async_enqueue': async_enq,
-        'subscribed': bool(subscribe),
+        'subscribed': bool(sub_ok) if subscribe else False,
         'complete_album': bool(complete_album),
     }
+    if sub_error:
+        out['subscribe_error'] = sub_error
+    return out
 
 
 def _record_failed_enqueue_batches(job_id: str, playlist_id: str, name: str, failed_batches: int, failed_ranges, error: str = ''):
@@ -1150,6 +1157,8 @@ def process_playlist(
         playlist_id = body['playlist'].get('id') or ''
     job_id = body.get('job_id') or ''
     track_count = int(body.get('track_count') or body.get('count') or 0)
+    actual_subscribed = False
+    sub_error = ''
     if subscribe and playlist_id:
         # fetch 已携带 subscribe=True 建好订阅，先落盘 owner 避免后续 enqueue 失败形成孤儿订阅
         _claim_sub_owner(expanded, playlist_id, tg_id)
@@ -1163,8 +1172,13 @@ def process_playlist(
                 },
                 timeout=30,
             )
+            actual_subscribed = True
         except MusicOpsError as e:
+            sub_error = str(e)
             logger.warning('同步订阅周期 interval_hours 失败 %s: %s', playlist_id, e)
+            # 仅当 fetch 响应明确表明已建好订阅时才认为订阅成功
+            if body.get('subscribed') is True or isinstance(body.get('subscription'), dict):
+                actual_subscribed = True
     enq = {}
     async_enq = False
     enqueue_target = job_id or playlist_id
@@ -1257,16 +1271,19 @@ def process_playlist(
                 threading.Thread(target=lambda pid=playlist_id: _safe_check(pid), daemon=True).start()
     elif subscribe and playlist_id:
         threading.Thread(target=lambda pid=playlist_id: _safe_check(pid), daemon=True).start()
-    return {
+    out = {
         'playlist_id': playlist_id,
         'platform': plat,
         'name': body.get('name') or (body.get('playlist') or {}).get('name') or playlist_id or raw,
         'track_count': track_count,
         'queued': _extract_queued_count(enq, fallback=int(body.get('queued') or 0)),
         'async_enqueue': async_enq,
-        'subscribed': bool(subscribe),
+        'subscribed': bool(actual_subscribed) if subscribe else False,
         'complete_album': bool(complete_album),
     }
+    if sub_error:
+        out['subscribe_error'] = sub_error
+    return out
 
 
 def subscribe_playlist(url_or_id: str, platform: str = '', interval_hours: int = 6, complete_album: bool = False):
@@ -1354,6 +1371,20 @@ def _lookup_itunes_artist_name(itunes_artist_id: str) -> str:
     return ''
 
 
+def _album_cursor_key(alb: dict) -> str:
+    """生成歌手专辑增量游标键：优先使用 rgid，缺失时回退到稳定的 title+year 哈希。"""
+    if not isinstance(alb, dict):
+        return ''
+    rgid = str(alb.get('rgid') or '').strip()
+    if rgid:
+        return rgid
+    title = str(alb.get('title') or '').strip().lower()
+    year = str(alb.get('year') or '').strip()
+    if not title:
+        return ''
+    return 'title:' + hashlib.sha1(f'{title}|{year}'.encode('utf-8')).hexdigest()[:12]
+
+
 def process_artist(artist_input: str, subscribe: bool = True, interval_hours: int = 24, display_name: str = ''):
     raw = (artist_input or '').strip()
     if not raw:
@@ -1401,8 +1432,9 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
             try:
                 process_album(art_name, alb['title'], alb['year'], '', subscribe=False)
                 queued += 1
-                if alb['rgid']:
-                    seen_rgids.append(alb['rgid'])
+                ckey = _album_cursor_key(alb)
+                if ckey:
+                    seen_rgids.append(ckey)
             except Exception as e:
                 logger.warning('同步提交歌手专辑失败 %s - %s: %s', art_name, alb.get('title'), e)
                 continue
@@ -1439,8 +1471,9 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
                     try:
                         process_album(artist, alb['title'], alb['year'], '', subscribe=False)
                         bg_ok += 1
-                        if alb.get('rgid'):
-                            bg_rgids.append(alb['rgid'])
+                        ckey = _album_cursor_key(alb)
+                        if ckey:
+                            bg_rgids.append(ckey)
                     except Exception as err:
                         logger.warning('后台提交歌手专辑失败 %s - %s: %s', artist, alb.get('title'), err)
                 logger.info('歌手「%s」后台批量提交完成：成功 %d / %d 张', artist, bg_ok, len(rem))
@@ -1700,13 +1733,14 @@ def check_subscription(playlist_id: str):
         albums = fetch_mb_artist_discography(target['mbid'], artist_name=target.get('name', ''))
         added_n = 0
         for alb in albums:
-            if alb['rgid'] and alb['rgid'] in seen_set:
+            ckey = _album_cursor_key(alb)
+            if ckey and ckey in seen_set:
                 continue
             try:
                 process_album(target['name'], alb['title'], alb['year'], '', subscribe=False)
                 added_n += 1
-                if alb['rgid']:
-                    seen_set.add(alb['rgid'])
+                if ckey:
+                    seen_set.add(ckey)
             except Exception as e:
                 logger.warning('检查歌手订阅时入队专辑失败 %s - %s: %s', target.get('name'), alb.get('title'), e)
                 continue
@@ -2600,6 +2634,11 @@ def _send_tg_text(chat_id: int, text: str) -> bool:
         return False
 
 
+def _sanitize_log_value(val, max_len: int = 200) -> str:
+    """过滤日志中的换行与控制字符，防止用户输入伪造日志行。"""
+    return re.sub(r'[\r\n\x00-\x1f\x7f]+', ' ', str(val or '')).strip()[:max_len]
+
+
 def qobuz_direct_send_async(chat_id: int, track_id: str, title: str = '', artist: str = ''):
     """后台通过 MusicOps /v1/qobuz/direct-download 拉取无损文件并直接发送到 TG（不走入库流程）。"""
     if not _read_tg_bot_token():
@@ -2642,7 +2681,11 @@ def qobuz_direct_send_async(chat_id: int, track_id: str, title: str = '', artist
                 cap = f'⬇️ Qobuz 直下（未入库） · {bd}bit/{sr}kHz · {len(raw)/1024/1024:.1f} MB'
                 _send_tg_audio_file(chat_id, named_path, title or safe_name, artist or 'Qobuz', caption=cap)
         except Exception as e:
-            logger.warning('Qobuz 直下失败 track_id=%s: %s', track_id, e)
+            logger.warning(
+                'Qobuz 直下失败 track_id=%s: %s',
+                _sanitize_log_value(track_id, 64),
+                _sanitize_log_value(e, 300),
+            )
             _send_tg_text(chat_id, f'❌ Qobuz 直下失败：{html.escape(str(e))}')
 
     threading.Thread(target=_worker, daemon=True).start()

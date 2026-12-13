@@ -349,8 +349,14 @@ def fetch_netease(url):
     if not tracks:
         raise AccountError('empty', '歌单是空的，或网易云拒绝了这次请求（可稍后重试）。')
     declared = playlist.get('trackCount') or len(tracks)
-    incomplete = failed_chunks > 0
-    reason = f'网易云有 {failed_chunks} 批曲目详情拉取失败，结果可能不完整' if incomplete else ''
+    short_fetch = bool(declared and len(tracks) < int(declared))
+    incomplete = (failed_chunks > 0) or short_fetch
+    if failed_chunks > 0:
+        reason = f'网易云有 {failed_chunks} 批曲目详情拉取失败，结果可能不完整'
+    elif short_fetch:
+        reason = f'网易云声明 {declared} 首，实际仅拉取到 {len(tracks)} 首（可能因未登录或接口限流仅返回首屏），结果可能不完整'
+    else:
+        reason = ''
     return {
         'platform': 'netease',
         'source_id': str(playlist_id),
@@ -509,28 +515,34 @@ def _load_nav_db_index(service, uid):
     nav_db = (getattr(service, 'config', None) or {}).get('nav_db')
     if not nav_db or not Path(nav_db).exists():
         return None
-    cache_key = (str(nav_db), str(uid))
     now_mono = time.monotonic()
-    with _NAV_DB_INDEX_GUARD:
-        cached = _NAV_DB_INDEX_CACHE.get(cache_key)
-        if cached and cached[0] > now_mono:
-            return cached[1]
     try:
-        with closing(sqlite3.connect(f'file:{nav_db}?mode=ro', uri=True, timeout=5)) as db:
+        db_uri = Path(nav_db).resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(db_uri, uri=True, timeout=5)) as db:
             row = db.execute('SELECT is_admin FROM user WHERE id=?', (str(uid),)).fetchone()
             if row is None:
                 return None
             is_admin = bool(row[0])
             if is_admin:
+                scope_key = 'admin'
+                libs = None
+            else:
+                libs = sorted(r[0] for r in db.execute(
+                    'SELECT library_id FROM user_library WHERE user_id=?', (str(uid),)
+                ).fetchall())
+                if not libs:
+                    return None
+                scope_key = tuple(libs)
+            cache_key = (str(nav_db), scope_key)
+            with _NAV_DB_INDEX_GUARD:
+                cached = _NAV_DB_INDEX_CACHE.get(cache_key)
+                if cached and cached[0] > now_mono:
+                    return cached[1]
+            if is_admin:
                 rows = db.execute(
                     'SELECT id, title, artist, album FROM media_file WHERE missing=0'
                 ).fetchall()
             else:
-                libs = [r[0] for r in db.execute(
-                    'SELECT library_id FROM user_library WHERE user_id=?', (str(uid),)
-                ).fetchall()]
-                if not libs:
-                    return None
                 placeholders = ','.join('?' for _ in libs)
                 rows = db.execute(
                     f'SELECT id, title, artist, album FROM media_file WHERE missing=0 AND library_id IN ({placeholders})',
@@ -550,9 +562,14 @@ def _load_nav_db_index(service, uid):
         if not index:
             return None
         with _NAV_DB_INDEX_GUARD:
-            if len(_NAV_DB_INDEX_CACHE) > 32:
-                _NAV_DB_INDEX_CACHE.clear()
-            _NAV_DB_INDEX_CACHE[cache_key] = (time.monotonic() + _NAV_DB_INDEX_TTL, index)
+            now_put = time.monotonic()
+            expired = [k for k, v in _NAV_DB_INDEX_CACHE.items() if v[0] <= now_put]
+            for k in expired:
+                _NAV_DB_INDEX_CACHE.pop(k, None)
+            while len(_NAV_DB_INDEX_CACHE) >= 8:
+                oldest_key = min(_NAV_DB_INDEX_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                _NAV_DB_INDEX_CACHE.pop(oldest_key, None)
+            _NAV_DB_INDEX_CACHE[cache_key] = (now_put + _NAV_DB_INDEX_TTL, index)
         return index
     except Exception as err:
         logger.warning('只读加载 nav_db 内存索引失败，回退 Subsonic search3: %s', err)
@@ -916,6 +933,100 @@ def unregister_sync_stage(service, tg, playlist_id='', url=''):
     return {'unregistered': removed}
 
 
+def unregister_all_syncs_for_user(service_or_config, tg_id):
+    """解绑 Navidrome 时级联清理该用户的全部订阅歌单自动同步记录。"""
+    if isinstance(service_or_config, dict):
+        state_dir = service_or_config.get('state_dir') or ''
+        sync_path = Path(state_dir) / 'sub-playlist-sync.json' if state_dir else Path('/tmp/sub-playlist-sync.json')
+    else:
+        sync_path = sub_sync_store_path(service_or_config)
+    removed = 0
+    if not sync_path.exists():
+        return 0
+    with _locked_store(sync_path):
+        store = _read_store_unlocked(sync_path)
+        items = store.get('items')
+        if isinstance(items, dict):
+            to_del = [
+                k for k, v in items.items()
+                if isinstance(v, dict) and int(v.get('tg_id') or 0) == int(tg_id)
+            ]
+            for k in to_del:
+                items.pop(k, None)
+                removed += 1
+            if removed:
+                store['items'] = items
+                _write_store_atomic_unlocked(sync_path, store)
+    return removed
+
+
+def _sync_nav_id_to_sync_store(service, uid, old_nav_id='', new_nav_id='', new_name='', url=''):
+    """导入侧重建/覆盖歌单后，同步更新 sub-playlist-sync.json 中匹配的 nav_pl_id。"""
+    if not new_nav_id:
+        return
+    sync_path = sub_sync_store_path(service)
+    if not sync_path.exists():
+        return
+    uid_str = str(uid)
+    old_id = str(old_nav_id or '').strip()
+    u = str(url or '').strip()
+    with _locked_store(sync_path):
+        store = _read_store_unlocked(sync_path)
+        items = store.get('items')
+        if not isinstance(items, dict):
+            return
+        changed = False
+        for rec in items.values():
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get('nav_uid') or '') != uid_str and str(rec.get('tg_id') or '') != uid_str:
+                continue
+            matched = False
+            if old_id and str(rec.get('nav_pl_id') or '').strip() == old_id:
+                matched = True
+            elif u and str(rec.get('url') or '').strip() == u:
+                matched = True
+            if matched and str(rec.get('nav_pl_id') or '') != str(new_nav_id):
+                rec['nav_pl_id'] = str(new_nav_id)
+                if new_name:
+                    rec['name'] = new_name
+                rec['updated_at'] = time.time()
+                changed = True
+        if changed:
+            store['items'] = items
+            _write_store_atomic_unlocked(sync_path, store)
+
+
+def _sync_nav_id_to_import_store(service, uid, old_nav_id='', new_nav_id='', new_name=''):
+    """同步侧重建歌单后，同步更新导入历史里的 nav_id，防止两套 ID 漂移。"""
+    if not uid or not new_nav_id or str(old_nav_id or '') == str(new_nav_id):
+        return
+    path = store_path(service)
+    if not path.exists():
+        return
+    uid_str = str(uid)
+    old_id = str(old_nav_id or '').strip()
+    with _locked_store(path):
+        latest = _read_store_unlocked(path)
+        mine = latest.get(uid_str)
+        if not isinstance(mine, dict):
+            return
+        changed = False
+        for entry in mine.values():
+            if not isinstance(entry, dict):
+                continue
+            if (old_id and str(entry.get('nav_id') or '').strip() == old_id) or (
+                not old_id and new_name and str(entry.get('name') or '').strip() == str(new_name).strip()
+            ):
+                entry['nav_id'] = str(new_nav_id)
+                if new_name:
+                    entry['name'] = new_name
+                changed = True
+        if changed:
+            latest[uid_str] = mine
+            _write_store_atomic_unlocked(path, latest)
+
+
 def list_sync_stage(service, tg):
     sync_path = sub_sync_store_path(service)
     with _locked_store(sync_path):
@@ -1142,6 +1253,7 @@ def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None, l
                 continue
 
             now = time.time()
+            old_nav_pl_id = str(rec.get('nav_pl_id') or '')
             with _locked_store(sync_path):
                 latest = _read_store_unlocked(sync_path)
                 latest_items = latest.get('items')
@@ -1157,6 +1269,17 @@ def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None, l
                         cur['last_nav_count'] = res.get('nav_count', 0)
                         cur['last_added'] = res.get('added', 0)
                     _write_store_atomic_unlocked(sync_path, latest)
+            if res.get('nav_pl_id') and str(res['nav_pl_id']) != old_nav_pl_id:
+                try:
+                    _sync_nav_id_to_import_store(
+                        service,
+                        rec.get('nav_uid'),
+                        old_nav_id=old_nav_pl_id,
+                        new_nav_id=str(res['nav_pl_id']),
+                        new_name=res.get('name') or '',
+                    )
+                except Exception as err:
+                    logger.warning('同步 nav_id 到导入历史失败 %s: %s', key, err)
 
             added = int(res.get('added') or 0)
             if added > 0:
@@ -1447,6 +1570,18 @@ def apply_stage(service, uid, key, mode, skip_auto_fill=False):
         latest[uid_str] = latest_mine
         latest_pending = (latest.get('_pending') or {}).get(skey) or pending
         _write_store_atomic_unlocked(path, latest)
+
+    try:
+        _sync_nav_id_to_sync_store(
+            service,
+            uid,
+            old_nav_id=previous.get('nav_id') or '',
+            new_nav_id=new_id,
+            new_name=actual.get('name') or name,
+            url=pending.get('url') or '',
+        )
+    except Exception as err:
+        logger.warning('同步 nav_id 到订阅同步库失败 %s: %s', key, err)
 
     # 若该迁移歌单有缺失曲目，异步提交给 MusicOps 补齐（上限 AUTO_FILL_LIMIT=500 首）；
     # 仅在后台真正提交成功后再持锁更新 auto_enqueued=True，失败记日志且保留下次重试能力。

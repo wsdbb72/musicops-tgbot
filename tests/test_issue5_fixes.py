@@ -740,3 +740,66 @@ def test_sync_single_subscription_pure_tail_append_uses_update_playlist(tmp_path
     assert res['reordered'] is False
     assert [op for op, _ in calls] == ['getPlaylist', 'updatePlaylist']
     assert calls[1][1]['songIdToAdd'] == ['s2']
+
+
+def test_sync_single_subscription_reads_existing_playlist_via_nav_db_without_http(tmp_path, monkeypatch):
+    import sqlite3
+    import integrations.playlist_import as pi
+
+    db_path = tmp_path / 'navidrome.db'
+    con = sqlite3.connect(db_path)
+    con.executescript(
+        """
+        CREATE TABLE user (id TEXT PRIMARY KEY, is_admin INTEGER DEFAULT 0);
+        CREATE TABLE user_library (user_id TEXT, library_id INTEGER);
+        CREATE TABLE media_file (id TEXT PRIMARY KEY, title TEXT, artist TEXT, album TEXT, missing INTEGER DEFAULT 0, library_id INTEGER DEFAULT 1);
+        CREATE TABLE playlist (id TEXT PRIMARY KEY, name TEXT, public INTEGER DEFAULT 0, owner_id TEXT, rules TEXT DEFAULT '');
+        CREATE TABLE playlist_tracks (id INTEGER, playlist_id TEXT, media_file_id TEXT);
+        INSERT INTO user (id, is_admin) VALUES ('u1', 1);
+        INSERT INTO media_file (id, title, artist, album, missing, library_id) VALUES
+            ('s1', 'Song A', 'Artist A', 'Alb A', 0, 1),
+            ('s2', 'Song B', 'Artist B', 'Alb B', 0, 1);
+        INSERT INTO playlist (id, name, public, owner_id, rules) VALUES ('pl-db', 'DB Sub', 0, 'u1', '');
+        INSERT INTO playlist_tracks (id, playlist_id, media_file_id) VALUES (1, 'pl-db', 's2');
+        """
+    )
+    con.commit()
+    con.close()
+
+    remote_tracks = [
+        {'title': 'Song A', 'artist': 'Artist A'},
+        {'title': 'Song B', 'artist': 'Artist B'},
+    ]
+    monkeypatch.setattr(
+        pi,
+        '_fetch_remote_playlist',
+        lambda url: ('netease', 'mock', {'name': 'DB Sub', 'tracks': remote_tracks}),
+    )
+
+    calls = []
+
+    class FakeClient:
+        def call(self, op, **kwargs):
+            calls.append((op, kwargs))
+            if op in ('getPlaylist', 'getPlaylists'):
+                raise AssertionError(f'nav_db 可直读时不应调用 HTTP {op}')
+            if op == 'createPlaylist':
+                return {'playlist': {'id': kwargs.get('playlistId', 'pl-db')}}
+            return {}
+
+    monkeypatch.setattr(pi, 'client_for', lambda service, uid: FakeClient())
+
+    class DummyService:
+        config = {'state_dir': str(tmp_path), 'nav_db': str(db_path)}
+
+    res = pi._sync_single_subscription(
+        DummyService(),
+        {'nav_uid': 'u1', 'url': 'https://music.163.com/playlist?id=3', 'nav_pl_id': 'pl-db', 'name': 'DB Sub'},
+    )
+    assert res['status'] == 'ok'
+    assert res['added'] == 1
+    assert res['reordered'] is True
+    assert res['nav_count'] == 2
+    assert calls[0][0] == 'createPlaylist'
+    assert calls[0][1]['songId'] == ['s1', 's2']
+

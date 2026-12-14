@@ -1174,6 +1174,65 @@ def list_sync_stage(service, tg):
     return {'items': mine, 'count': len(mine)}
 
 
+def _load_nav_playlist_via_db(service, uid, nav_pl_id='', name=''):
+    """若本机可只读访问 nav_db，直接读取私有歌单与严格保序的曲目序列，避免大歌单 getPlaylist HTTP 超时。"""
+    nav_db = (getattr(service, 'config', None) or {}).get('nav_db')
+    if not nav_db or not Path(nav_db).exists():
+        return None
+    target_id = str(nav_pl_id or '').strip()
+    target_name = str(name or '').strip()
+    if not target_id and not target_name:
+        return None
+    try:
+        db_uri = Path(nav_db).resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(db_uri, uri=True, timeout=5)) as db:
+            pl_row = None
+            if target_id:
+                row = db.execute(
+                    'SELECT id, name, public, owner_id, rules FROM playlist WHERE id = ?',
+                    (target_id,),
+                ).fetchone()
+                if row and not bool(row[2]) and str(row[3] or '') == str(uid) and not str(row[4] or '').strip():
+                    pl_row = row
+            else:
+                rows = db.execute(
+                    'SELECT id, name, public, owner_id, rules FROM playlist '
+                    "WHERE owner_id = ? AND public = 0 AND (rules IS NULL OR rules = '')",
+                    (str(uid),),
+                ).fetchall()
+                for row in rows:
+                    if str(row[1] or '').strip() == target_name:
+                        pl_row = row
+                        break
+            if not pl_row:
+                return {'found': False, 'playlist': None}
+            pid, pname, pub, _, _ = pl_row
+            track_rows = db.execute(
+                'SELECT m.id, m.title, m.artist '
+                'FROM playlist_tracks pt '
+                'JOIN media_file m ON m.id = pt.media_file_id '
+                'WHERE pt.playlist_id = ? '
+                'ORDER BY pt.id ASC',
+                (str(pid),),
+            ).fetchall()
+            return {
+                'found': True,
+                'playlist': {
+                    'id': str(pid),
+                    'name': str(pname or ''),
+                    'public': bool(pub),
+                    'entry': [
+                        {'id': str(sid), 'title': title or '', 'artist': artist or ''}
+                        for sid, title, artist in track_rows
+                        if sid
+                    ],
+                },
+            }
+    except Exception as exc:
+        logger.debug('只读 nav_db 读取歌单失败，将回退 Subsonic HTTP: %s', exc)
+        return None
+
+
 def _sync_single_subscription(service, record):
     """增量同步单个已登记的订阅歌单到该用户的 Navidrome 私有歌单。"""
     nav_uid = str(record.get('nav_uid') or '').strip()
@@ -1193,34 +1252,51 @@ def _sync_single_subscription(service, record):
     existing_entries = []
     playlist_exists = False
 
-    # 1. 查找已有私有歌单（严禁在网络/超时异常时误判为“不存在”而重复新建同名歌单！）
+    # 1. 查找已有私有歌单（优先走只读 nav_db 避免大歌单 HTTP 超时；严禁在异常时误判不存在而重复新建同名歌单）
     if nav_pl_id:
-        try:
-            pl_obj = (client.call('getPlaylist', id=nav_pl_id) or {}).get('playlist') or {}
-            if pl_obj.get('id') and not pl_obj.get('public'):
+        db_lookup = _load_nav_playlist_via_db(service, nav_uid, nav_pl_id=nav_pl_id)
+        if db_lookup is not None:
+            if db_lookup.get('found') and db_lookup.get('playlist'):
+                pl_obj = db_lookup['playlist']
                 playlist_exists = True
                 existing_entries = pl_obj.get('entry') or []
                 pl_name = str(pl_obj.get('name') or pl_name)[:120]
-        except Exception as e:
-            # 只有明确确认不存在时才回退按名称查找；超时/连接/服务端临时错误直接中止本轮，绝不重复建单
-            msg = str(e).lower()
-            if not any(tok in msg for tok in ('not found', 'code=70', 'code":70', 'does not exist')):
-                raise RuntimeError(f'读取已有歌单 {nav_pl_id} 临时失败，跳过本轮防止重复建单: {e}') from e
-            playlist_exists = False
+        else:
+            try:
+                pl_obj = (client.call('getPlaylist', id=nav_pl_id) or {}).get('playlist') or {}
+                if pl_obj.get('id') and not pl_obj.get('public'):
+                    playlist_exists = True
+                    existing_entries = pl_obj.get('entry') or []
+                    pl_name = str(pl_obj.get('name') or pl_name)[:120]
+            except Exception as e:
+                # 只有明确确认不存在时才回退按名称查找；超时/连接/服务端临时错误直接中止本轮，绝不重复建单
+                msg = str(e).lower()
+                if not any(tok in msg for tok in ('not found', 'code=70', 'code":70', 'does not exist')):
+                    raise RuntimeError(f'读取已有歌单 {nav_pl_id} 临时失败，跳过本轮防止重复建单: {e}') from e
+                playlist_exists = False
 
     if not playlist_exists:
-        # 枚举已有歌单若失败，直接抛错中止本轮，绝不允许盲目 createPlaylist 造成重复歌单
-        all_pls = ((client.call('getPlaylists') or {}).get('playlists') or {}).get('playlist') or []
-        for row in all_pls:
-            if row.get('public') or row.get('readonly') or row.get('isSmart'):
-                continue
-            if str(row.get('name') or '').strip() == pl_name:
-                nav_pl_id = str(row.get('id') or '')
+        db_name_lookup = _load_nav_playlist_via_db(service, nav_uid, name=pl_name)
+        if db_name_lookup is not None:
+            if db_name_lookup.get('found') and db_name_lookup.get('playlist'):
+                pl_obj = db_name_lookup['playlist']
+                nav_pl_id = str(pl_obj.get('id') or '')
                 if nav_pl_id:
-                    pl_obj = (client.call('getPlaylist', id=nav_pl_id) or {}).get('playlist') or {}
                     existing_entries = pl_obj.get('entry') or []
                     playlist_exists = True
-                    break
+        else:
+            # 枚举已有歌单若失败，直接抛错中止本轮，绝不允许盲目 createPlaylist 造成重复歌单
+            all_pls = ((client.call('getPlaylists') or {}).get('playlists') or {}).get('playlist') or []
+            for row in all_pls:
+                if row.get('public') or row.get('readonly') or row.get('isSmart'):
+                    continue
+                if str(row.get('name') or '').strip() == pl_name:
+                    nav_pl_id = str(row.get('id') or '')
+                    if nav_pl_id:
+                        pl_obj = (client.call('getPlaylist', id=nav_pl_id) or {}).get('playlist') or {}
+                        existing_entries = pl_obj.get('entry') or []
+                        playlist_exists = True
+                        break
 
     existing_ids = [str(x.get('id')) for x in existing_entries if x.get('id')]
     existing_id_set = set(existing_ids)

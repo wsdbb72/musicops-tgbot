@@ -29,7 +29,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from pathlib import Path
 
 try:
@@ -155,6 +155,64 @@ def _is_public_ip(ip_str: str) -> bool:
     return True
 
 
+_DNS_LOOKUP_TIMEOUT = 5.0
+_DNS_CACHE_TTL = 60.0
+_DNS_CACHE_MAX_SIZE = 512
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_SAFETY_CACHE = {}
+_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix='pi-dns-check')
+
+
+def _clear_dns_safety_cache():
+    """清空公网 URL 校验的 DNS 缓存（同时同步清空 musicops_bridge 侧缓存）。"""
+    with _DNS_CACHE_LOCK:
+        _DNS_SAFETY_CACHE.clear()
+    try:
+        import musicops_bridge
+        if hasattr(musicops_bridge, '_clear_dns_safety_cache'):
+            musicops_bridge._clear_dns_safety_cache()
+    except Exception:
+        pass
+
+
+def _resolve_host_is_public(host: str, target_port: int, timeout: float = None) -> bool:
+    """带超时与短期缓存的 DNS 解析校验：所有解析结果必须为公网 IP。"""
+    cache_key = (host, int(target_port))
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        cached = _DNS_SAFETY_CACHE.get(cache_key)
+        if cached is not None and now < cached[0]:
+            return cached[1]
+
+    tmo = _DNS_LOOKUP_TIMEOUT if timeout is None else float(timeout)
+    try:
+        future = _DNS_EXECUTOR.submit(socket.getaddrinfo, host, target_port, type=socket.SOCK_STREAM)
+        infos = future.result(timeout=tmo)
+    except (FuturesTimeoutError, Exception):
+        return False
+
+    if not infos:
+        is_safe = False
+    else:
+        is_safe = True
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr or not _is_public_ip(sockaddr[0]):
+                is_safe = False
+                break
+
+    with _DNS_CACHE_LOCK:
+        if len(_DNS_SAFETY_CACHE) >= _DNS_CACHE_MAX_SIZE:
+            expired = [k for k, v in _DNS_SAFETY_CACHE.items() if now >= v[0]]
+            for k in expired:
+                _DNS_SAFETY_CACHE.pop(k, None)
+            if len(_DNS_SAFETY_CACHE) >= _DNS_CACHE_MAX_SIZE:
+                for k in sorted(_DNS_SAFETY_CACHE, key=lambda item: _DNS_SAFETY_CACHE[item][0])[:64]:
+                    _DNS_SAFETY_CACHE.pop(k, None)
+        _DNS_SAFETY_CACHE[cache_key] = (now + _DNS_CACHE_TTL, is_safe)
+    return is_safe
+
+
 def _is_safe_public_url(url: str, allowed_hosts=ALLOWED_IMPORT_HOSTS) -> bool:
     if not isinstance(url, str):
         return False
@@ -186,17 +244,7 @@ def _is_safe_public_url(url: str, allowed_hosts=ALLOWED_IMPORT_HOSTS) -> bool:
     except ValueError:
         pass
     target_port = port or (443 if parsed.scheme.lower() == 'https' else 80)
-    try:
-        infos = socket.getaddrinfo(host, target_port, type=socket.SOCK_STREAM)
-    except Exception:
-        return False
-    if not infos:
-        return False
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr or not _is_public_ip(sockaddr[0]):
-            return False
-    return True
+    return _resolve_host_is_public(host, target_port)
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -771,15 +819,40 @@ def prune(data):
             bucket.pop(stale, None)
 
 
-def parse_via_musicops(url, platform):
-    """让 MusicOps 解析（它原生支持多平台）。失败返回 None 交给本地兜底。"""
+_LOGIN_REQUIRED_PATTERNS = (
+    'need_login',
+    'login',
+    '登录',
+    'cookie',
+    '401',
+    '403',
+    'unauthorized',
+    'forbidden',
+    'private',
+    '未公开',
+    '隐私',
+    '权限',
+)
+
+
+def _error_indicates_login_required(err) -> bool:
+    msg = str(err or '').lower()
+    return any(tok in msg for tok in _LOGIN_REQUIRED_PATTERNS)
+
+
+def parse_via_musicops(url, platform, error_holder=None):
+    """让 MusicOps 解析（它原生支持多平台）。失败返回 None 交给本地兜底，并在 error_holder 记录错误原因。"""
     try:
         import musicops_bridge
         result = musicops_bridge.resolve_playlist(url, platform='auto')
-    except Exception:
+    except Exception as exc:
+        if isinstance(error_holder, list):
+            error_holder.append(str(exc))
         return None
     tracks = normalize_targets(result.get('targets'))
     if not tracks:
+        if isinstance(error_holder, list) and result.get('reason'):
+            error_holder.append(str(result.get('reason')))
         return None
     source_id = result.get('playlist_id') or ''
     if not source_id:
@@ -810,7 +883,7 @@ def _sub_sync_key(tg, playlist_id='', url=''):
     return f'{int(tg)}:url:{digest}'
 
 
-def _fetch_remote_playlist(url):
+def _fetch_remote_playlist(url, error_holder=None):
     """拉取远端歌单最新曲目（网易云/QQ 走本地接口，其余走 MusicOps）。"""
     u = str(url or '').strip()
     platform = platform_of(u)
@@ -827,15 +900,19 @@ def _fetch_remote_playlist(url):
             playlist = fetch_netease(u)
         except Exception as e:
             logger.warning('本地解析网易云歌单失败，回退 MusicOps: %s', e)
+            if isinstance(error_holder, list):
+                error_holder.append(str(e))
             playlist = None
     elif platform == 'qqmusic':
         try:
             playlist = fetch_qq(u)
         except Exception as e:
             logger.warning('本地解析 QQ 音乐歌单失败，回退 MusicOps: %s', e)
+            if isinstance(error_holder, list):
+                error_holder.append(str(e))
             playlist = None
     if not playlist:
-        playlist = parse_via_musicops(u, platform)
+        playlist = parse_via_musicops(u, platform, error_holder=error_holder)
         origin = 'musicops'
     return platform, origin, playlist
 
@@ -973,7 +1050,29 @@ def unregister_all_syncs_for_user(service_or_config, tg_id):
     return removed
 
 
-def _sync_nav_id_to_sync_store(service, uid, old_nav_id='', new_nav_id='', new_name='', url=''):
+def _extract_source_id_from_import_url(url: str) -> str:
+    u = str(url or '').strip()
+    if not u:
+        return ''
+    m = NETEASE_RE.search(u)
+    if m:
+        return m.group(1)
+    try:
+        parsed = urllib.parse.urlparse(u)
+        qs = urllib.parse.parse_qs(parsed.query)
+        for k in ('id', 'playlist_id', 'disstid', 'list'):
+            vals = qs.get(k) or []
+            if vals and vals[0].strip():
+                return vals[0].strip()
+        segs = [s for s in (parsed.path or '').split('/') if s]
+        if segs:
+            return segs[-1]
+    except Exception:
+        pass
+    return ''
+
+
+def _sync_nav_id_to_sync_store(service, uid, old_nav_id='', new_nav_id='', new_name='', url='', import_key=''):
     """导入侧重建/覆盖歌单后，同步更新 sub-playlist-sync.json 中匹配的 nav_pl_id。"""
     if not new_nav_id:
         return
@@ -983,6 +1082,8 @@ def _sync_nav_id_to_sync_store(service, uid, old_nav_id='', new_nav_id='', new_n
     uid_str = str(uid)
     old_id = str(old_nav_id or '').strip()
     u = str(url or '').strip()
+    imp_key = str(import_key or '').strip()
+    want_sid = _extract_source_id_from_import_url(u)
     with _locked_store(sync_path):
         store = _read_store_unlocked(sync_path)
         items = store.get('items')
@@ -992,12 +1093,24 @@ def _sync_nav_id_to_sync_store(service, uid, old_nav_id='', new_nav_id='', new_n
         for rec in items.values():
             if not isinstance(rec, dict):
                 continue
-            if str(rec.get('nav_uid') or '') != uid_str and str(rec.get('tg_id') or '') != uid_str:
+            rec_nav_uid = str(rec.get('nav_uid') or '').strip()
+            if rec_nav_uid:
+                if rec_nav_uid != uid_str:
+                    continue
+            elif str(rec.get('tg_id') or '').strip() != uid_str:
                 continue
             matched = False
+            rec_url = str(rec.get('url') or '').strip()
             if old_id and str(rec.get('nav_pl_id') or '').strip() == old_id:
                 matched = True
-            elif u and str(rec.get('url') or '').strip() == u:
+            elif u and rec_url == u:
+                matched = True
+            elif imp_key and rec_url:
+                rec_plat = platform_of(rec_url)
+                rec_sid = _extract_source_id_from_import_url(rec_url)
+                if rec_plat and rec_sid and _make_import_key(rec_plat, rec_sid) == imp_key:
+                    matched = True
+            elif want_sid and rec_url and _extract_source_id_from_import_url(rec_url) == want_sid:
                 matched = True
             if matched and str(rec.get('nav_pl_id') or '') != str(new_nav_id):
                 rec['nav_pl_id'] = str(new_nav_id)
@@ -1011,12 +1124,15 @@ def _sync_nav_id_to_sync_store(service, uid, old_nav_id='', new_nav_id='', new_n
 
 
 def _sync_nav_id_to_import_store(service, uid, old_nav_id='', new_nav_id='', new_name=''):
-    """同步侧重建歌单后，同步更新导入历史里的 nav_id，防止两套 ID 漂移。"""
+    """同步侧重建歌单后，同步更新按用户隔离的导入历史里的 nav_id，防止两套 ID 漂移。"""
     if not uid or not new_nav_id or str(old_nav_id or '') == str(new_nav_id):
         return
-    path = store_path(service)
+    path = store_path(service, uid=uid)
     if not path.exists():
-        return
+        legacy = legacy_store_path(service)
+        if not legacy.exists():
+            return
+        path = legacy
     uid_str = str(uid)
     old_id = str(old_nav_id or '').strip()
     with _locked_store(path):
@@ -1304,14 +1420,21 @@ def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None, l
 
 def parse_stage(service, uid, url):
     """解析歌单并建立会话；小歌单直接一次算完。"""
-    platform, origin, playlist = _fetch_remote_playlist(url)
+    errors = []
+    platform, origin, playlist = _fetch_remote_playlist(url, error_holder=errors)
     if not playlist:
         import musicops_bridge
         engine_source = getattr(musicops_bridge, 'ENGINE_SOURCE', {}) or {}
-        if platform in engine_source:
+        qr_create_fn = getattr(musicops_bridge, 'engine_qr_create', None)
+        if platform in engine_source and callable(qr_create_fn):
             raise AccountError(
                 'need_login:' + platform,
                 '这个歌单需要先登录平台账号，登录后可继续解析。',
+            )
+        if any(_error_indicates_login_required(e) for e in errors):
+            raise AccountError(
+                'login_required',
+                '该歌单需要平台登录权限或为私有歌单，请先在 MusicOps 网页端配置对应平台 Cookie，或将歌单设为公开后重试。',
             )
         raise AccountError(
             'parse_failed',
@@ -1328,6 +1451,7 @@ def parse_stage(service, uid, url):
             'name': playlist['name'],
             'platform': platform,
             'source_id': playlist.get('source_id'),
+            'url': str(url or '').strip(),
             'tracks': tracks,
             'matched': [],
             'missing_targets': [],
@@ -1445,6 +1569,9 @@ def finalize_stage(service, uid, key, info=None):
         total = len(session.get('tracks') or [])
         data.setdefault('_pending', {})[skey] = {
             'name': session['name'],
+            'platform': session.get('platform') or '',
+            'source_id': session.get('source_id') or '',
+            'url': session.get('url') or '',
             'matched': [m['id'] for m in matched],
             'missing_targets': [t.get('target_id') for t in missing_targets if t.get('target_id')],
             'missing_tracks': missing_targets[:200],
@@ -1593,6 +1720,7 @@ def apply_stage(service, uid, key, mode, skip_auto_fill=False):
             new_nav_id=new_id,
             new_name=actual.get('name') or name,
             url=pending.get('url') or '',
+            import_key=key,
         )
     except Exception as err:
         logger.warning('同步 nav_id 到订阅同步库失败 %s: %s', key, err)
@@ -1794,7 +1922,12 @@ def handle(service, tg, data):
         return list_sync_stage(service, tg)
     if stage == 'sync_subscribed':
         pid = str(data.get('playlist_id', '')).strip() or None
-        return sync_subscribed_playlists(service, only_tg_id=tg, only_playlist_id=pid)
+        try:
+            wait_sec = float(data.get('lock_wait_seconds', 5.0))
+        except (ValueError, TypeError):
+            wait_sec = 5.0
+        wait_sec = max(0.0, min(30.0, wait_sec))
+        return sync_subscribed_playlists(service, only_tg_id=tg, only_playlist_id=pid, lock_wait_seconds=wait_sec)
     raise AccountError('invalid', '未知的导入操作。')
 
 

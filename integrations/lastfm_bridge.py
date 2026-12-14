@@ -213,8 +213,16 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         partial_roon = set()
         roon_path = Path(self.config['state_dir']) / 'roon-sync.sqlite'
         if roon_path.exists():
+            owner = None
+            preferred_admin = str(self.config.get('admin_username') or '').strip()
             with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as native:
-                owner = native.execute("SELECT id FROM user WHERE user_name='wsdbb72'").fetchone()
+                if preferred_admin:
+                    owner = native.execute('SELECT id FROM user WHERE user_name=? LIMIT 1', (preferred_admin,)).fetchone()
+                if owner is None:
+                    try:
+                        owner = native.execute('SELECT id FROM user WHERE is_admin=1 ORDER BY id LIMIT 1').fetchone()
+                    except sqlite3.OperationalError:
+                        owner = native.execute('SELECT id FROM user ORDER BY id LIMIT 1').fetchone()
             with contextlib.closing(sqlite3.connect('file:' + str(roon_path) + '?mode=ro', uri=True, timeout=5)) as source:
                 for track, payload in source.execute("SELECT track,payload FROM events WHERE track IS NOT NULL AND state IN ('writing','sent','uncertain')"):
                     try:
@@ -337,6 +345,7 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         with self.db() as db:
             for row in db.execute('SELECT * FROM users'):
                 users[row['uid']] = dict(row)
+        self.now_playing_error = None
         if not users:
             return
         active = {}
@@ -361,6 +370,7 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                 if admin_cred is None and admin_ids:
                     admin_cred = next((c for c in credentials if c[0] in admin_ids), None)
                 if admin_cred is None:
+                    self.now_playing_error = 'missing_admin_credential'
                     LOG.warning('No Navidrome admin credential available for now_playing; skipping')
             if admin_cred is not None:
                 # Native now-playing includes all users; filter strictly to authorized IDs.
@@ -629,6 +639,8 @@ def run(config):
     errors = {}
     try:
         bridge.now_playing()
+        if getattr(bridge, 'now_playing_error', None):
+            errors['now_playing'] = bridge.now_playing_error
     except Exception as error:
         errors['now_playing'] = type(error).__name__
         print('LASTFM_NOW_PLAYING', type(error).__name__, flush=True)

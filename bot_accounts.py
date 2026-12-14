@@ -86,16 +86,29 @@ class AccountUI:
     def _is_admin(self, uid, res=None) -> bool:
         if isinstance(res, dict) and isinstance(res.get('is_admin'), bool):
             return res['is_admin']
+        try:
+            uid_int = int(uid or 0)
+        except (ValueError, TypeError):
+            return False
+        if uid_int <= 0:
+            return False
         raw = os.environ.get('ADMIN_TG_ID', '')
+        try:
+            import musicops_bridge
+            return uid_int in musicops_bridge._parse_admin_ids(raw)
+        except Exception:
+            pass
         admin_ids = set()
-        for part in raw.split(','):
-            item = part.strip()
-            if not item or item == '0':
+        for part in re.split(r'[\s,;]+', raw.strip()):
+            if not part:
                 continue
-            if item.lstrip('-').isdigit() and int(item) == 0:
+            try:
+                val = int(part)
+            except (ValueError, TypeError):
                 continue
-            admin_ids.add(item)
-        return str(uid) in admin_ids
+            if val > 0:
+                admin_ids.add(val)
+        return uid_int in admin_ids
     def buttons(self,status=None):
         if status is not None:
             rows=[];n=status.get('navi',{});p=status.get('plex',{})
@@ -433,8 +446,14 @@ class AccountUI:
             if not res.get('ok'):
                 self.error(uid, res)
                 return True
+            if res.get('already_running'):
+                self.send(uid, '⏳ 已有后台一键刷新任务正在进行中，请稍候完成后再试。')
+                return True
             cnt = int(res.get('count') or 0)
-            self.send(uid, f'⚡ 已触发后台一键刷新 {cnt} 个订阅，发现的新专辑/曲目会自动入队去重、保留最高音质并完成全量刮削。')
+            if cnt == 0:
+                self.send(uid, '📭 当前没有可刷新的订阅。')
+            else:
+                self.send(uid, f'⚡ 已触发后台一键刷新 {cnt} 个订阅，发现的新专辑/曲目会自动入队去重、保留最高音质并完成全量刮削。')
             self._async_sync_user_sub_playlists(uid)
         elif action=='sub:once_track':
             self.flow(uid, 'once_track')
@@ -1120,7 +1139,7 @@ class AccountUI:
         pid = added.get('playlist_id') or ''
         lines = [
             f'✅ <b>已提交专辑{mode_txt}</b>',
-            f'专辑：{self.esc(name)}',
+            f'专辑：{self._preview(name, 160)}',
         ]
         if pid:
             lines.append(f'任务/订阅 ID：<code>{self.esc(pid)}</code>')
@@ -1157,8 +1176,11 @@ class AccountUI:
 
         def _worker():
             try:
-                res = self.client.call(uid, 'playlist_import', stage='sync_subscribed', playlist_id=playlist_id)
+                res = self.client.call(uid, 'playlist_import', stage='sync_subscribed', playlist_id=playlist_id, lock_wait_seconds=5.0)
                 if not res.get('ok'):
+                    return
+                if res.get('skipped') and res.get('reason') == 'busy':
+                    self.send(uid, '⏳ 后台同步任务正在运行中，本次订阅歌单增量同步已顺延至下一轮自动执行。')
                     return
                 total_added = int(res.get('total_added') or 0)
                 if total_added > 0:
@@ -1192,7 +1214,7 @@ class AccountUI:
         queued = added.get('queued') or 0
         lines = [
             f'✅ <b>已完成 MusicOps {label}{mode_txt}</b>',
-            f'名称：{self.esc(name)}',
+            f'名称：{self._preview(name, 160)}',
         ]
         if pid:
             lines.append(f'ID：<code>{self.esc(pid)}</code>')

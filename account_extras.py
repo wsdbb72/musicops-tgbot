@@ -4,6 +4,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import urllib.parse
 from pathlib import Path
 from activity import Activity
@@ -15,15 +16,25 @@ ACTIONS = {'radio', 'find', 'track_links', 'request_event', 'sync_status', 'sync
 
 
 def _parse_tg_ids(raw):
+    """与 musicops_bridge._parse_admin_ids 保持完全一致的管理员 ID 解析实现。"""
+    try:
+        import musicops_bridge
+        return musicops_bridge._parse_admin_ids(raw)
+    except Exception:
+        pass
     ids = set()
     if raw is None:
+        return ids
+    if isinstance(raw, int):
+        if raw > 0:
+            ids.add(raw)
         return ids
     if isinstance(raw, (list, tuple, set)):
         items = raw
     elif isinstance(raw, str):
-        items = raw.split(',')
+        items = re.split(r'[\s,;]+', raw.strip())
     else:
-        items = [raw]
+        return ids
     for item in items:
         text = str(item).strip()
         if not text:
@@ -47,15 +58,21 @@ def _admin_ids(service):
 
 
 def _call_bridge(fn, *args, config=None, **kwargs):
-    """兼容透传 config 参数给 musicops_bridge，函数不接受 config 时自动忽略。"""
+    """兼容透传可选参数给 musicops_bridge，按目标函数签名过滤不被接受的可选参数。"""
+    extra = dict(kwargs)
     if config is not None:
+        extra['config'] = config
+    if extra:
         try:
             params = inspect.signature(fn).parameters
-            if 'config' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                kwargs = {**kwargs, 'config': config}
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if not has_var_kw:
+                for opt_key in ('config', 'is_admin', 'tg_id'):
+                    if opt_key in extra and opt_key not in params:
+                        extra.pop(opt_key, None)
         except (TypeError, ValueError):
             pass
-    return fn(*args, **kwargs)
+    return fn(*args, **extra)
 
 
 def dispatch(service, tg, action, data):
@@ -100,7 +117,7 @@ def dispatch(service, tg, action, data):
         op = str(data.get('op', 'list')).strip().lower()
         try:
             if op == 'list':
-                rows = _call_bridge(musicops_bridge.list_subscriptions_for_user, tg, config=cfg)
+                rows = _call_bridge(musicops_bridge.list_subscriptions_for_user, tg, config=cfg, is_admin=is_admin)
                 items = []
                 for r in rows:
                     items.append({
@@ -136,6 +153,7 @@ def dispatch(service, tg, action, data):
                     target,
                     subscribe=sub,
                     display_name=str(data.get('display_name', '')).strip(),
+                    tg_id=tg,
                     config=cfg,
                 )
                 if sub and res.get('playlist_id'):
@@ -152,7 +170,7 @@ def dispatch(service, tg, action, data):
                 year = str(data.get('year', '')).strip()
                 mbid = str(data.get('mbid', '')).strip()
                 sub = bool(data.get('subscribe', False))
-                res = _call_bridge(musicops_bridge.process_album, artist, album, year, mbid, subscribe=sub, config=cfg)
+                res = _call_bridge(musicops_bridge.process_album, artist, album, year, mbid, subscribe=sub, tg_id=tg, config=cfg)
                 if sub and res.get('playlist_id'):
                     _call_bridge(musicops_bridge.record_sub_owner, res['playlist_id'], tg, config=cfg)
                 return {'added': res, 'kind': 'album', 'subscribe': sub}
@@ -160,7 +178,7 @@ def dispatch(service, tg, action, data):
                 pid = str(data.get('playlist_id', '')).strip()
                 if not pid:
                     raise AccountError('invalid', '缺少订阅 ID。')
-                if not (is_admin or _call_bridge(musicops_bridge.can_manage_sub, tg, pid, config=cfg)):
+                if not (is_admin or _call_bridge(musicops_bridge.can_manage_sub, tg, pid, config=cfg, is_admin=is_admin)):
                     raise AccountError('forbidden', '只能操作你自己的订阅。')
                 res = _call_bridge(musicops_bridge.check_subscription, pid, config=cfg)
                 return {'checked': res, 'playlist_id': pid}
@@ -198,12 +216,12 @@ def dispatch(service, tg, action, data):
                     config=cfg,
                 )
             if op == 'check_all':
-                return _call_bridge(musicops_bridge.check_all_subscriptions_for_user, tg, config=cfg)
+                return _call_bridge(musicops_bridge.check_all_subscriptions_for_user, tg, config=cfg, is_admin=is_admin)
             if op == 'delete':
                 pid = str(data.get('playlist_id', '')).strip()
                 if not pid:
                     raise AccountError('invalid', '缺少订阅 ID。')
-                if not (is_admin or _call_bridge(musicops_bridge.can_manage_sub, tg, pid, config=cfg)):
+                if not (is_admin or _call_bridge(musicops_bridge.can_manage_sub, tg, pid, config=cfg, is_admin=is_admin)):
                     raise AccountError('forbidden', '只能取消你自己的订阅。')
                 _call_bridge(musicops_bridge.delete_subscription, pid, tg_id=tg, is_admin=is_admin, config=cfg)
                 return {'deleted': True, 'playlist_id': pid}

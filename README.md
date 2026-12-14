@@ -28,11 +28,14 @@
 参考 `.env.example`：
 
 ```env
-MUSICOPS_URL=http://127.0.0.1:8787
+MUSICOPS_URL=http://127.0.0.1:8080
 MUSICOPS_TOKEN=your_musicops_api_token
+MUSIC_TELEGRAM_TOKEN=your_telegram_bot_token
 ADMIN_TG_ID=123456789
-STATE_DIR=/var/lib/musicops-tgbot
+STATE_DIR=/opt/navidrome-plex/state
 ```
+
+> `MUSICOPS_TOKEN` 留空时自动回退读取 `/opt/stack/musicops/config/web-password`；`ADMIN_TG_ID` 支持逗号、空格或分号分隔多个管理员 UID。
 
 ## 相关项目
 

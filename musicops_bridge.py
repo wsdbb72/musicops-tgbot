@@ -34,11 +34,13 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-BASE = 'http://127.0.0.1:8080'
+_DEFAULT_BASE = 'http://127.0.0.1:8080'
+BASE = os.environ.get('MUSICOPS_URL', '').strip().rstrip('/') or _DEFAULT_BASE
 PASSWORD_FILE = '/opt/stack/musicops/config/web-password'
-ALBUM_SUBS_FILE = Path('/opt/navidrome-plex/state/album-subscriptions.json')
-ARTIST_MB_SUBS_FILE = Path('/opt/navidrome-plex/state/artist-mb-subscriptions.json')
-SUB_OWNERS_FILE = Path('/opt/navidrome-plex/state/sub-owners.json')
+STATE_DIR = Path(os.environ.get('STATE_DIR', '').strip() or '/opt/navidrome-plex/state')
+ALBUM_SUBS_FILE = STATE_DIR / 'album-subscriptions.json'
+ARTIST_MB_SUBS_FILE = STATE_DIR / 'artist-mb-subscriptions.json'
+SUB_OWNERS_FILE = STATE_DIR / 'sub-owners.json'
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
 
 # 允许访问的已知音乐平台域名白名单（防 SSRF）
@@ -431,8 +433,20 @@ def _escape_lucene(text: str) -> str:
     return (text or '').replace('\\', '\\\\').replace('"', '\\"')
 
 
+def _resolve_base_url() -> str:
+    """解析 MusicOps 服务地址：优先显式覆盖的 BASE，其次读取环境变量 MUSICOPS_URL。"""
+    if BASE and BASE != _DEFAULT_BASE:
+        return BASE.rstrip('/')
+    env_url = os.environ.get('MUSICOPS_URL', '').strip().rstrip('/')
+    return env_url or _DEFAULT_BASE
+
+
 def _auth():
-    password = Path(PASSWORD_FILE).read_text(encoding='utf-8').strip()
+    env_token = os.environ.get('MUSICOPS_TOKEN', '').strip()
+    if env_token:
+        password = env_token
+    else:
+        password = Path(PASSWORD_FILE).read_text(encoding='utf-8').strip()
     return 'Basic ' + base64.b64encode(('musicops:' + password).encode('utf-8')).decode('ascii')
 
 
@@ -443,7 +457,7 @@ def _v1(path, payload=None, method=None, timeout=60):
         data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         headers['Content-Type'] = 'application/json'
     req = urllib.request.Request(
-        BASE + path,
+        _resolve_base_url() + path,
         data=data,
         headers=headers,
         method=method or ('POST' if data is not None else 'GET'),
@@ -660,40 +674,70 @@ def _itunes_countries_for(text: str):
     return ['US']
 
 
-def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str = ''):
-    """从海外 iTunes（港台/日/美区）完整遍历拉取歌手专辑/EP/单曲，避免被大陆音乐软件屏蔽导致漏歌。"""
+def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str = '', max_pages: int = 5):
+    """从海外 iTunes（港台/日/美区）分页拉取歌手专辑/EP/单曲，避免单页 limit=200 截断与大陆曲库屏蔽。"""
     out = []
     seen = set()
+    page_size = 200
     preferred = _itunes_countries_for(artist_name or '中文') if not itunes_artist_id else []
     countries = list(dict.fromkeys(list(preferred) + ['TW', 'HK', 'JP', 'US']))
-    for ccode in countries:
-        try:
-            if itunes_artist_id:
-                url = f'https://itunes.apple.com/lookup?id={urllib.parse.quote(itunes_artist_id)}&entity=album&country={ccode}&limit=200'
-            else:
-                params = urllib.parse.urlencode({'term': artist_name, 'entity': 'album', 'country': ccode, 'limit': '200'})
-                url = 'https://itunes.apple.com/search?' + params
+
+    def _consume_results(results, require_name_match: bool):
+        collections = 0
+        for it in (results or []):
+            if it.get('wrapperType') != 'collection':
+                continue
+            collections += 1
+            aname = str(it.get('artistName') or '').strip()
+            if require_name_match and artist_name:
+                # 仅保留真正匹配该歌手名（忽略简繁/大小写偏差时靠包含或前两字校验）
+                if aname.lower() != artist_name.lower() and artist_name[:2] not in aname and aname[:2] not in artist_name:
+                    continue
+            title = str(it.get('collectionName') or '').strip()
+            if not title:
+                continue
+            key = title.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            yr = str(it.get('releaseDate') or '')[:4]
+            ptype = 'Single' if 'single' in title.lower() else ('EP' if ' - ep' in title.lower() else 'Album')
+            out.append({'rgid': f"itunes-{it.get('collectionId','')}", 'title': title, 'year': yr, 'type': ptype})
+        return collections
+
+    def _search_paginated(ccode: str, term: str):
+        for page in range(max(1, int(max_pages))):
+            offset = page * page_size
+            params = urllib.parse.urlencode({
+                'term': term,
+                'entity': 'album',
+                'country': ccode,
+                'limit': str(page_size),
+                'offset': str(offset),
+            })
+            url = 'https://itunes.apple.com/search?' + params
             req = urllib.request.Request(url, headers={'User-Agent': UA})
             with urllib.request.urlopen(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode('utf-8', 'replace'))
-            for it in (data.get('results') or []):
-                if it.get('wrapperType') != 'collection':
-                    continue
-                aname = str(it.get('artistName') or '').strip()
-                if artist_name and not itunes_artist_id:
-                    # 仅保留真正匹配该歌手名（忽略简繁/大小写偏差时靠包含或前两字校验）
-                    if aname.lower() != artist_name.lower() and artist_name[:2] not in aname and aname[:2] not in artist_name:
-                        continue
-                title = str(it.get('collectionName') or '').strip()
-                if not title:
-                    continue
-                key = title.lower()
-                if key in seen:
-                    continue
-                seen.add(key)
-                yr = str(it.get('releaseDate') or '')[:4]
-                ptype = 'Single' if 'single' in title.lower() else ('EP' if ' - ep' in title.lower() else 'Album')
-                out.append({'rgid': f"itunes-{it.get('collectionId','')}", 'title': title, 'year': yr, 'type': ptype})
+            results = data.get('results') or []
+            _consume_results(results, require_name_match=True)
+            if len(results) < page_size:
+                break
+
+    for ccode in countries:
+        try:
+            if itunes_artist_id:
+                url = f'https://itunes.apple.com/lookup?id={urllib.parse.quote(itunes_artist_id)}&entity=album&country={ccode}&limit={page_size}'
+                req = urllib.request.Request(url, headers={'User-Agent': UA})
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    data = json.loads(resp.read().decode('utf-8', 'replace'))
+                results = data.get('results') or []
+                col_count = _consume_results(results, require_name_match=False)
+                # Apple /lookup 单次上限为 200 条且不支持 offset，触顶时通过 /search 分页补齐其余发行
+                if col_count >= page_size and artist_name:
+                    _search_paginated(ccode, artist_name)
+            elif artist_name:
+                _search_paginated(ccode, artist_name)
         except Exception:
             continue
     return out
@@ -1214,8 +1258,9 @@ def process_playlist(
     actual_subscribed = False
     sub_error = ''
     if subscribe and playlist_id:
-        # fetch 已携带 subscribe=True 建好订阅，先落盘 owner 避免后续 enqueue 失败形成孤儿订阅
-        _claim_sub_owner(expanded, playlist_id, tg_id)
+        # 先把拿到的 playlist_id 回填占位（尚不算正式 owner），待远端订阅确认建立后再原子登记 owner，
+        # 避免截断/预览歌单未建远端订阅时留下孤儿 owner 记录。
+        _record_pending_sub_claim(expanded, tg_id, pid=playlist_id)
         try:
             _v1(
                 '/v1/subscriptions',
@@ -1227,12 +1272,10 @@ def process_playlist(
                 timeout=30,
             )
             actual_subscribed = True
+            _claim_sub_owner(expanded, playlist_id, tg_id)
         except MusicOpsError as e:
             sub_error = str(e)
             logger.warning('同步订阅周期 interval_hours 失败 %s: %s', playlist_id, e)
-            # 仅当 fetch 响应明确表明已建好订阅时才认为订阅成功
-            if body.get('subscribed') is True or isinstance(body.get('subscription'), dict):
-                actual_subscribed = True
     enq = {}
     async_enq = False
     enqueue_target = job_id or playlist_id
@@ -1439,7 +1482,13 @@ def _album_cursor_key(alb: dict) -> str:
     return 'title:' + hashlib.sha1(f'{title}|{year}'.encode('utf-8')).hexdigest()[:12]
 
 
-def process_artist(artist_input: str, subscribe: bool = True, interval_hours: int = 24, display_name: str = ''):
+def process_artist(
+    artist_input: str,
+    subscribe: bool = True,
+    interval_hours: int = 24,
+    display_name: str = '',
+    tg_id: int = 0,
+):
     raw = (artist_input or '').strip()
     if not raw:
         raise MusicOpsError('请提供歌手名称或链接')
@@ -1495,6 +1544,7 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
 
         sub_id = 'mbartist-' + hashlib.sha1(raw.encode('utf-8')).hexdigest()[:12]
         if subscribe:
+            _record_pending_sub_claim(f'mbartist:{raw}', tg_id, pid=sub_id)
             def _upsert_sub(rows):
                 existing = next((r for r in rows if r.get('id') == sub_id), None)
                 new_rows = [r for r in rows if r.get('id') != sub_id]
@@ -1516,6 +1566,7 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
                 })
                 return new_rows
             _update_json_file(ARTIST_MB_SUBS_FILE, list, _upsert_sub)
+            _claim_sub_owner(f'mbartist:{raw}', sub_id, tg_id)
 
         if bg_albums:
             def _bg_submit_remaining(artist=art_name, rem=list(bg_albums), sid=sub_id, is_sub=bool(subscribe), init_q=queued, total_n=len(albums)):
@@ -1561,6 +1612,9 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
 
     if not subscribe:
         job_id = 'tg-artist-' + hashlib.sha1(f'{raw}:{time.time()}'.encode('utf-8')).hexdigest()[:10]
+        artist_source = detect_platform(raw) if raw.startswith(('http://', 'https://')) else ('netease' if raw.isdigit() else 'telegram')
+        if artist_source == 'unknown':
+            artist_source = 'telegram'
         _v1(
             '/v1/search',
             {
@@ -1571,10 +1625,21 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
                 'expected_artist': display_name or raw,
                 'expected_title': display_name or raw,
                 'synthetic': False,
+                'identity': {
+                    'evidence_id': 'tg-artist-' + job_id,
+                    'kind': 'catalog',
+                    'source': artist_source,
+                    'subject_id': raw,
+                    'tracklist_verified': False,
+                    'identity_confirmed': False,
+                    'payload': display_name or raw,
+                },
             },
             timeout=60,
         )
         return {'playlist_id': job_id, 'artist_id': raw, 'name': display_name or raw, 'queued': 1, 'subscribed': False}
+    claim_ref = f'artist:{raw}'
+    _record_pending_sub_claim(claim_ref, tg_id)
     body = _v1(
         '/v1/subscriptions',
         {'artist': raw, 'interval_hours': max(1, min(168, int(interval_hours or 12))), 'include_existing': True},
@@ -1583,6 +1648,7 @@ def process_artist(artist_input: str, subscribe: bool = True, interval_hours: in
     sub = body.get('subscription') or {}
     pid = sub.get('playlist_id') or ''
     if pid:
+        _claim_sub_owner(claim_ref, pid, tg_id)
         threading.Thread(target=lambda p=pid: _safe_check(p), daemon=True).start()
     return {'playlist_id': pid, 'artist_id': sub.get('artist_id') or raw, 'name': sub.get('name') or display_name or raw, 'queued': 0, 'subscribed': True}
 
@@ -1721,7 +1787,14 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
     return out[:limit]
 
 
-def process_album(artist: str, album: str, year: str = '', mbid: str = '', subscribe: bool = False):
+def process_album(
+    artist: str,
+    album: str,
+    year: str = '',
+    mbid: str = '',
+    subscribe: bool = False,
+    tg_id: int = 0,
+):
     artist = (artist or '').strip()
     album = (album or '').strip()
     year = (year or '').strip()
@@ -1751,6 +1824,7 @@ def process_album(artist: str, album: str, year: str = '', mbid: str = '', subsc
     sub_id = ''
     if subscribe:
         sub_id = 'album-' + hashlib.sha1(f'{artist.lower()}:{album.lower()}:{year}'.encode('utf-8')).hexdigest()[:10]
+        _record_pending_sub_claim(f'album:{sub_id}', tg_id, pid=sub_id)
 
         def _add_album_sub(rows):
             if not any(r.get('id') == sub_id for r in rows):
@@ -1768,6 +1842,7 @@ def process_album(artist: str, album: str, year: str = '', mbid: str = '', subsc
             return rows
 
         _update_json_file(ALBUM_SUBS_FILE, list, _add_album_sub)
+        _claim_sub_owner(f'album:{sub_id}', sub_id, tg_id)
     return {
         'playlist_id': sub_id or job_id,
         'name': f'{artist} - {album}' + (f' ({year})' if year else ''),
@@ -1946,6 +2021,75 @@ def _claim_sub_owner(url: str, pid: str, tg_id: int) -> None:
     _update_json_file(SUB_OWNERS_FILE, dict, _claim)
 
 
+def _extract_source_id_from_url(url: str) -> str:
+    """从歌单链接中提取平台侧 ID（用于对账时按 url 匹配远端订阅）。"""
+    u = str(url or '').strip()
+    if not u:
+        return ''
+    if u.startswith('artist:'):
+        return u.split(':', 1)[1].strip()
+    try:
+        parsed = urllib.parse.urlparse(u)
+        qs = urllib.parse.parse_qs(parsed.query)
+        for k in ('id', 'playlist_id', 'disstid', 'list'):
+            vals = qs.get(k) or []
+            if vals and vals[0].strip():
+                return vals[0].strip()
+        segs = [s for s in (parsed.path or '').split('/') if s]
+        if segs:
+            return segs[-1]
+    except Exception:
+        pass
+    return ''
+
+
+def _match_remote_pid_by_claim(claim: dict, remote: dict) -> str:
+    """当占位尚未记录 playlist_id 时，尝试按 url / artist / source_id 唯一匹配远端订阅。"""
+    claim_url = str(claim.get('url') or '').strip()
+    if not claim_url:
+        return ''
+    if claim_url.startswith('artist:'):
+        want_artist = claim_url.split(':', 1)[1].strip()
+        matches = [
+            pid for pid, row in remote.items()
+            if pid and isinstance(row, dict) and (
+                str(row.get('artist_id') or '').strip() == want_artist
+                or str(row.get('source_url') or '').strip() == want_artist
+                or str(row.get('url') or '').strip() == want_artist
+            )
+        ]
+        return matches[0] if len(matches) == 1 else ''
+
+    want_sid = _extract_source_id_from_url(claim_url)
+    matches = []
+    for pid, row in remote.items():
+        if not pid or not isinstance(row, dict):
+            continue
+        r_urls = [
+            str(row.get('url') or '').strip(),
+            str(row.get('source_url') or '').strip(),
+            str(row.get('playlist_url') or '').strip(),
+        ]
+        if any(ru and ru == claim_url for ru in r_urls):
+            matches.append(pid)
+            continue
+        if want_sid:
+            r_sids = [
+                str(row.get('source_id') or '').strip(),
+                str(row.get('remote_id') or '').strip(),
+            ]
+            if any(rs and rs == want_sid for rs in r_sids):
+                matches.append(pid)
+                continue
+            if any(ru and _extract_source_id_from_url(ru) == want_sid for ru in r_urls):
+                matches.append(pid)
+                continue
+            if pid == want_sid or pid.endswith('-' + want_sid) or pid.endswith('_' + want_sid):
+                matches.append(pid)
+                continue
+    return matches[0] if len(matches) == 1 else ''
+
+
 def reconcile_sub_owners(force: bool = False) -> dict:
     """对账中断遗留的订阅占位：远端订阅仍在就补回 owner，否则丢弃占位。
 
@@ -1978,16 +2122,17 @@ def reconcile_sub_owners(force: bool = False) -> dict:
                 return mapping
             claim = entries[key]
             pid = str(claim.get('playlist_id') or '').strip()
+            resolved_pid = pid if (pid and pid in remote) else ('' if pid else _match_remote_pid_by_claim(claim, remote))
             try:
                 at = float(claim.get('at') or 0)
             except Exception:
                 at = 0.0
-            if pid and pid in remote:
-                owners = _normalize_owner_ids(mapping.get(pid))
+            if resolved_pid and resolved_pid in remote:
+                owners = _normalize_owner_ids(mapping.get(resolved_pid))
                 missing = [u for u in _normalize_owner_ids(claim.get('tg_ids')) if u not in owners]
                 if missing:
                     owners.extend(missing)
-                    mapping[pid] = owners
+                    mapping[resolved_pid] = owners
                     result['kind'] = 'claimed'
                 else:
                     result['kind'] = 'confirmed'
@@ -2017,7 +2162,7 @@ def reconcile_sub_owners(force: bool = False) -> dict:
             claimed += 1
         if result['kind'] == 'dropped':
             dropped += 1
-    # 存量孤儿：远端订阅存在但没有任何 owner，且不是本次占位对象。无法安全猜测归属，
+    # 存量孤儿：远端/本地订阅存在但没有任何 owner，且不是本次占位对象。无法安全猜测归属，
     # 只记录日志（管理员在列表里仍能看到全部订阅），由管理员确认后再补 owner。
     current = _load_sub_owners()
     leftover = current.get(PENDING_CLAIM_KEY) if isinstance(current.get(PENDING_CLAIM_KEY), dict) else {}
@@ -2026,13 +2171,11 @@ def reconcile_sub_owners(force: bool = False) -> dict:
     for pid, row in remote.items():
         if not pid or pid in pending_pids:
             continue
-        if pid.startswith(('album-', 'mbartist-')) or str(row.get('platform') or '') in ('album', 'musicbrainz'):
-            continue
         if not _normalize_owner_ids(current.get(pid)):
             orphans.append(pid)
     if orphans:
         logger.warning(
-            '发现 %d 个没有 owner 的远端订阅，请人工确认归属：%s',
+            '发现 %d 个没有 owner 的订阅，请人工确认归属：%s',
             len(orphans),
             '、'.join(orphans[:5]),
         )
@@ -2071,9 +2214,12 @@ def delete_subscription(playlist_id: str, tg_id: int = 0, is_admin: bool = False
     pid = str(playlist_id).strip()
     uid = int(tg_id or 0)
     if uid > 0 and not is_admin:
-        # 先检查是否还有其他 owner：若有其他 owner，仅解除当前用户绑定，不删远端；
+        # 非管理员必须是该订阅的已登记 owner，严禁越权删除无 owner 或他人的订阅；
+        # 若有其他 owner，仅解除当前用户绑定，不删远端；
         # 若当前用户是最后一个 owner，则先删远端/本地订阅，成功后再移除 owner，避免远端删除失败形成孤儿订阅。
         current_owners = _normalize_owner_ids(_load_sub_owners().get(pid))
+        if uid not in current_owners:
+            raise MusicOpsError('只能取消你自己的订阅')
         other_owners = [o for o in current_owners if o != uid]
         if other_owners:
             remaining = _remove_sub_owner(pid, tg_id=uid)

@@ -214,7 +214,7 @@ def test_p2_1_nav_id_synced_between_import_and_sync_stores(tmp_path):
     updated_sync = json.loads(sync_path.read_text(encoding='utf-8'))
     assert updated_sync['items']['k1']['nav_pl_id'] == 'new-nav-id'
 
-    import_path = pi.store_path(svc)
+    import_path = pi.store_path(svc, uid='u1')
     import_path.write_text(json.dumps({
         'u1': {'netease:123': {'nav_id': 'new-nav-id', 'name': 'New'}}
     }), encoding='utf-8')

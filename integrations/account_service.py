@@ -613,6 +613,17 @@ class AccountService:
                 'pair_pending': bool(nav_ok and plex_ok and row.get('pair_state') != 'linked'),
                 'pair_error': row.get('pair_error'), 'daily_time': '北京时间每天 06:00'}
 
+    @staticmethod
+    def _enqueue_event(db, tg_id, kind):
+        """入队通知事件：若同类事件此前因超期/重试耗尽被淘汰（delivered=-1），重新入队时重置为待投递。"""
+        now = time.time()
+        db.execute(
+            'INSERT INTO events(tg_id,kind,delivered,attempts,next_at,created_at) VALUES (?,?,0,0,0,?) '
+            'ON CONFLICT(tg_id,kind) DO UPDATE SET delivered=0,attempts=0,next_at=0,created_at=excluded.created_at '
+            'WHERE events.delivered=-1',
+            (tg_id, kind, now),
+        )
+
     def commit_pair(self, tg_id):
         row = self.row(tg_id)
         if not row.get('nav_id') or not row.get('plex_id') or not row.get('server_token_enc'):
@@ -626,7 +637,7 @@ class AccountService:
                 # Identity verification and song access do not wait for recommendation I/O.
                 if self.status(tg_id)['ready']:
                     with self.db() as db:
-                        db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'binding_complete')", (tg_id,))
+                        self._enqueue_event(db, tg_id, 'binding_complete')
                 return False
             stored = load_bindings(self.config)
             old = stored.get(row['nav_id'])
@@ -646,7 +657,7 @@ class AccountService:
                     save_state(path, state)
             with self.db() as db:
                 db.execute("UPDATE accounts SET pair_state='linked',pair_error=NULL WHERE tg_id=?", (tg_id,))
-                db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'binding_complete')", (tg_id,))
+                self._enqueue_event(db, tg_id, 'binding_complete')
         self.trigger_daily()
         return True
 
@@ -855,10 +866,10 @@ class AccountService:
                 result = self._check_pending_pin_unlocked(tg_id)
                 if result.get('state') == 'confirm_invitation':
                     with self.db() as db:
-                        db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'plex_authorized')", (tg_id,))
+                        self._enqueue_event(db, tg_id, 'plex_authorized')
                 elif result.get('state') == 'accounts' and result.get('plex', {}).get('bound') and not result.get('ready'):
                     with self.db() as db:
-                        db.execute("INSERT OR IGNORE INTO events(tg_id,kind) VALUES (?,'plex_bound')", (tg_id,))
+                        self._enqueue_event(db, tg_id, 'plex_bound')
             except Exception as error:
                 LOG.warning('Invitation acceptance check deferred: %s', type(error).__name__)
         with self.db() as db:

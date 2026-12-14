@@ -42,7 +42,7 @@ def choose(candidates, history, limit=30):
 class Client:
     def __init__(self, base, username, password):
         self.base, self.username, self.password = base.rstrip('/'), username, password
-        self.timeout = 45
+        self.timeout = 120
 
     def call(self, method, **params):
         salt = secrets.token_hex(12)

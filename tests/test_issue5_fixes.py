@@ -620,3 +620,123 @@ def test_1_r16_itunes_artist_releases_paginates_beyond_200(monkeypatch):
     assert 0 in seen_offsets and 200 in seen_offsets
     assert len(releases) == 201
     assert any(r['title'] == 'Album 201' for r in releases)
+
+
+def test_sync_single_subscription_preserves_remote_order_and_user_extras(tmp_path, monkeypatch):
+    import integrations.playlist_import as pi
+
+    remote_tracks = [
+        {'title': 'Song A', 'artist': 'Artist A'},
+        {'title': 'Song B', 'artist': 'Artist B'},
+        {'title': 'Song C', 'artist': 'Artist C'},
+    ]
+    monkeypatch.setattr(
+        pi,
+        '_fetch_remote_playlist',
+        lambda url: ('netease', 'mock', {'name': 'My Sub', 'tracks': remote_tracks}),
+    )
+    # 模拟 Song B 刚入库：本地索引中有 s1, s2, s3；但旧歌单只含 [s3, s1, manual-extra]（乱序且缺 s2）。
+    monkeypatch.setattr(
+        pi,
+        '_load_nav_db_index',
+        lambda service, uid: {
+            'songa': [{'id': 's1', 'title': 'Song A', 'artist': 'Artist A', 'album': ''}],
+            'songb': [{'id': 's2', 'title': 'Song B', 'artist': 'Artist B', 'album': ''}],
+            'songc': [{'id': 's3', 'title': 'Song C', 'artist': 'Artist C', 'album': ''}],
+        },
+    )
+
+    calls = []
+
+    class FakeClient:
+        def call(self, op, **kwargs):
+            calls.append((op, kwargs))
+            if op == 'getPlaylist':
+                return {
+                    'playlist': {
+                        'id': 'pl-1',
+                        'name': 'My Sub',
+                        'public': False,
+                        'entry': [
+                            {'id': 's3', 'title': 'Song C', 'artist': 'Artist C'},
+                            {'id': 's1', 'title': 'Song A', 'artist': 'Artist A'},
+                            {'id': 'manual-9', 'title': 'Manual Extra', 'artist': 'Other'},
+                        ],
+                    }
+                }
+            if op == 'createPlaylist':
+                return {'playlist': {'id': kwargs.get('playlistId', 'pl-1')}}
+            return {}
+
+    monkeypatch.setattr(pi, 'client_for', lambda service, uid: FakeClient())
+
+    class DummyService:
+        config = {'state_dir': str(tmp_path)}
+
+    res = pi._sync_single_subscription(
+        DummyService(),
+        {'nav_uid': 'u1', 'url': 'https://music.163.com/playlist?id=1', 'nav_pl_id': 'pl-1', 'name': 'My Sub'},
+    )
+    assert res['status'] == 'ok'
+    assert res['added'] == 1
+    assert res['reordered'] is True
+    assert res['nav_count'] == 4
+
+    create_calls = [kw for op, kw in calls if op == 'createPlaylist']
+    assert len(create_calls) == 1
+    assert create_calls[0]['playlistId'] == 'pl-1'
+    # 严格按原歌单顺序 s1 -> s2 -> s3 排列，用户额外添加的 manual-9 保留在末尾。
+    assert create_calls[0]['songId'] == ['s1', 's2', 's3', 'manual-9']
+
+
+def test_sync_single_subscription_pure_tail_append_uses_update_playlist(tmp_path, monkeypatch):
+    import integrations.playlist_import as pi
+
+    remote_tracks = [
+        {'title': 'Song A', 'artist': 'Artist A'},
+        {'title': 'Song B', 'artist': 'Artist B'},
+    ]
+    monkeypatch.setattr(
+        pi,
+        '_fetch_remote_playlist',
+        lambda url: ('netease', 'mock', {'name': 'My Sub', 'tracks': remote_tracks}),
+    )
+    monkeypatch.setattr(
+        pi,
+        '_load_nav_db_index',
+        lambda service, uid: {
+            'songa': [{'id': 's1', 'title': 'Song A', 'artist': 'Artist A', 'album': ''}],
+            'songb': [{'id': 's2', 'title': 'Song B', 'artist': 'Artist B', 'album': ''}],
+        },
+    )
+
+    calls = []
+
+    class FakeClient:
+        def call(self, op, **kwargs):
+            calls.append((op, kwargs))
+            if op == 'getPlaylist':
+                return {
+                    'playlist': {
+                        'id': 'pl-2',
+                        'name': 'My Sub',
+                        'public': False,
+                        'entry': [{'id': 's1', 'title': 'Song A', 'artist': 'Artist A'}],
+                    }
+                }
+            return {}
+
+    monkeypatch.setattr(pi, 'client_for', lambda service, uid: FakeClient())
+
+    class DummyService:
+        config = {'state_dir': str(tmp_path)}
+
+    res = pi._sync_single_subscription(
+        DummyService(),
+        {'nav_uid': 'u1', 'url': 'https://music.163.com/playlist?id=2', 'nav_pl_id': 'pl-2', 'name': 'My Sub'},
+    )
+    assert res['status'] == 'ok'
+    assert res['added'] == 1
+    assert res['reordered'] is False
+    assert [op for op, _ in calls] == ['getPlaylist', 'updatePlaylist']
+    assert calls[1][1]['songIdToAdd'] == ['s2']

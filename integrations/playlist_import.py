@@ -918,28 +918,33 @@ def _fetch_remote_playlist(url, error_holder=None):
 
 
 def _build_entry_index(entries):
-    """构建已有 Navidrome 歌单曲目的标题→歌手 token 索引，避免重复 search3。"""
+    """构建已有 Navidrome 歌单曲目的标题→(歌手 token, song_id) 索引，避免重复 search3 并支持保序对齐。"""
     index = {}
     for entry in entries or []:
         t_norm = norm(entry.get('title'))
-        if not t_norm:
+        sid = str(entry.get('id') or '').strip()
+        if not t_norm or not sid:
             continue
-        index.setdefault(t_norm, []).append(_artist_tokens(entry.get('artist') or ''))
+        index.setdefault(t_norm, []).append((_artist_tokens(entry.get('artist') or ''), sid))
     return index
 
 
-def _track_already_in_playlist(track, entry_index):
+def _find_matching_entry_id(track, entry_index):
     t_norm = norm(track.get('title'))
     if not t_norm or t_norm not in entry_index:
-        return False
+        return None
     want_artist = norm(track.get('artist') or '')
     want_tokens = _artist_tokens(track.get('artist') or '')
-    for other_tokens in entry_index[t_norm]:
+    for other_tokens, sid in entry_index[t_norm]:
         if not want_artist or not other_tokens:
-            return True
+            return sid
         if any((wt in ot or ot in wt) for wt in want_tokens for ot in other_tokens):
-            return True
-    return False
+            return sid
+    return None
+
+
+def _track_already_in_playlist(track, entry_index):
+    return _find_matching_entry_id(track, entry_index) is not None
 
 
 def register_sync_stage(service, tg, uid, url, playlist_id='', name='', nav_pl_id=''):
@@ -1221,41 +1226,71 @@ def _sync_single_subscription(service, record):
     existing_id_set = set(existing_ids)
     entry_index = _build_entry_index(existing_entries)
 
-    # 2. 跳过已在歌单里的曲目，仅对新增或此前缺失曲目在库中检索（优先本地只读 SQLite 内存索引）
-    candidates = [t for t in remote_tracks if not _track_already_in_playlist(t, entry_index)]
-    new_raw_ids = []
-    if candidates:
+    # 2. 按原歌单严格顺序构造目标序列：已有条目优先复用原 song_id，未命中条目再检索曲库并按原索引回填。
+    ordered_slots = [None] * len(remote_tracks)
+    missing_indices = []
+    missing_tracks = []
+    for idx, t in enumerate(remote_tracks):
+        matched_sid = _find_matching_entry_id(t, entry_index)
+        if matched_sid:
+            ordered_slots[idx] = matched_sid
+        else:
+            missing_indices.append(idx)
+            missing_tracks.append(t)
+
+    if missing_tracks:
         local_index = _load_nav_db_index(service, nav_uid)
         if local_index is not None:
-            hits = [_search_in_index(local_index, t) for t in candidates]
+            hits = [_search_in_index(local_index, t) for t in missing_tracks]
         else:
             with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
-                hits = list(pool.map(lambda t: search_one(client, t), candidates))
-        for hit in hits:
+                hits = list(pool.map(lambda t: search_one(client, t), missing_tracks))
+        for idx, hit in zip(missing_indices, hits):
             if hit and hit.get('id'):
-                sid = str(hit['id'])
-                if sid not in existing_id_set:
-                    new_raw_ids.append(sid)
+                ordered_slots[idx] = str(hit['id'])
 
-    # 3. 结合已有歌单按 Plex guid 去重，仅保留真正需要追加的新曲目
-    to_add = []
-    if new_raw_ids:
-        combined, _ = dedupe_by_plex(service.config, existing_ids + new_raw_ids)
-        combined_new = combined[len(existing_ids):]
-        to_add = [sid for sid in combined_new if sid not in existing_id_set]
+    ordered_remote_ids = [sid for sid in ordered_slots if sid]
+    remote_id_set = set(ordered_remote_ids)
+    # 保留用户手动添加到私有歌单但不在原远程歌单匹配结果中的曲目（附加在末尾，不误删）。
+    extra_user_ids = [sid for sid in existing_ids if sid not in remote_id_set]
 
-    # 4. 增量写入 Navidrome 私有歌单（不覆盖用户已有内容）
-    added_count = 0
-    if to_add:
-        if not playlist_exists:
-            first_chunk = to_add[:WRITE_BATCH_SIZE]
-            res = client.call('createPlaylist', name=pl_name, songId=first_chunk, public='false')
+    # 3. 按原顺序结合已有条目按 Plex guid 去重，保证严格保序且无重复条目。
+    desired_ids = []
+    if ordered_remote_ids or extra_user_ids:
+        desired_ids, _ = dedupe_by_plex(service.config, ordered_remote_ids + extra_user_ids)
+
+    added_count = len([sid for sid in desired_ids if sid not in existing_id_set])
+    order_changed = bool(desired_ids) and (desired_ids != existing_ids)
+    reordered = False
+
+    # 4. 写入 Navidrome 私有歌单：纯尾部追加用 updatePlaylist，中间插入或乱序时用 createPlaylist(playlistId=...) 原地保序重写。
+    if desired_ids and order_changed:
+        is_pure_tail_append = (
+            playlist_exists
+            and nav_pl_id
+            and len(desired_ids) > len(existing_ids)
+            and desired_ids[:len(existing_ids)] == existing_ids
+        )
+        if is_pure_tail_append:
+            tail_ids = desired_ids[len(existing_ids):]
+            for offset in range(0, len(tail_ids), WRITE_BATCH_SIZE):
+                chunk = tail_ids[offset:offset + WRITE_BATCH_SIZE]
+                if chunk:
+                    client.call('updatePlaylist', playlistId=nav_pl_id, songIdToAdd=chunk)
+        else:
+            reordered = playlist_exists and bool(existing_ids)
+            first_chunk = desired_ids[:WRITE_BATCH_SIZE]
+            create_args = {'name': pl_name, 'songId': first_chunk, 'public': 'false'}
+            if playlist_exists and nav_pl_id:
+                create_args['playlistId'] = nav_pl_id
+            res = client.call('createPlaylist', **create_args)
             created_pl = (res or {}).get('playlist') or {}
-            nav_pl_id = str(created_pl.get('id') or '')
-            if not nav_pl_id:
-                raise AccountError('write_failed', 'Navidrome 未确认新歌单创建。')
-            for offset in range(WRITE_BATCH_SIZE, len(to_add), WRITE_BATCH_SIZE):
-                chunk = to_add[offset:offset + WRITE_BATCH_SIZE]
+            returned_id = str(created_pl.get('id') or nav_pl_id or '')
+            if not returned_id:
+                raise AccountError('write_failed', 'Navidrome 未确认歌单创建或重写。')
+            nav_pl_id = returned_id
+            for offset in range(WRITE_BATCH_SIZE, len(desired_ids), WRITE_BATCH_SIZE):
+                chunk = desired_ids[offset:offset + WRITE_BATCH_SIZE]
                 if chunk:
                     client.call('updatePlaylist', playlistId=nav_pl_id, songIdToAdd=chunk)
             try:
@@ -1263,21 +1298,16 @@ def _sync_single_subscription(service, record):
             except Exception:
                 pass
             playlist_exists = True
-        else:
-            for offset in range(0, len(to_add), WRITE_BATCH_SIZE):
-                chunk = to_add[offset:offset + WRITE_BATCH_SIZE]
-                if chunk:
-                    client.call('updatePlaylist', playlistId=nav_pl_id, songIdToAdd=chunk)
-        added_count = len(to_add)
 
-    final_nav_count = len(existing_ids) + added_count
+    final_nav_count = len(desired_ids) if order_changed else len(existing_ids)
     return {
         'status': 'ok',
         'nav_pl_id': nav_pl_id,
         'name': pl_name,
         'remote_count': len(remote_tracks),
-        'checked_candidates': len(candidates),
+        'checked_candidates': len(missing_tracks),
         'added': added_count,
+        'reordered': reordered,
         'nav_count': final_nav_count,
     }
 
@@ -1411,7 +1441,7 @@ def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None, l
                     logger.warning('同步 nav_id 到导入历史失败 %s: %s', key, err)
 
             added = int(res.get('added') or 0)
-            if added > 0:
+            if added > 0 or res.get('reordered'):
                 summary['updated'] += 1
                 summary['total_added'] += added
             summary['details'].append({'key': key, **res})
@@ -1940,7 +1970,7 @@ def _cli_main(argv=None):
     parser.add_argument('--sync-subscribed', required=True, help='account-config.json 路径')
     parser.add_argument('--tg-id', type=int, default=None, help='仅同步指定 Telegram UID')
     parser.add_argument('--playlist-id', default=None, help='仅同步指定订阅 playlist_id')
-    parser.add_argument('--lock-wait-seconds', type=float, default=0.0, help='等待 integration.lock 的最大秒数')
+    parser.add_argument('--lock-wait-seconds', type=float, default=180.0, help='等待 integration.lock 的最大秒数')
     args = parser.parse_args(argv)
 
     cfg_path = Path(args.sync_subscribed)

@@ -564,14 +564,50 @@ def search_one(client, track):
     return None
 
 
+def _load_catalog_map_index(state_dir: str):
+    """优先从轻量 state_dir/catalog-map.json 构建全库标题索引，避免扫描数百万字歌词的大体积 navidrome.db。"""
+    if not state_dir:
+        return None
+    catalog_path = Path(state_dir) / 'catalog-map.json'
+    if not catalog_path.exists():
+        return None
+    try:
+        data = json.loads(catalog_path.read_text(encoding='utf-8'))
+        nav_tracks = data.get('nav_tracks') or {}
+        items = data.get('items') or {}
+        if not isinstance(nav_tracks, dict) or not isinstance(items, dict):
+            return None
+        index = {}
+        for nav_id, plex_id in nav_tracks.items():
+            item = items.get(str(plex_id)) if plex_id is not None else None
+            if not isinstance(item, dict):
+                continue
+            title = item.get('title') or ''
+            t_norm = norm(title)
+            if not t_norm:
+                continue
+            index.setdefault(t_norm, []).append({
+                'id': str(nav_id),
+                'title': title,
+                'artist': item.get('artist') or '',
+                'album': '',
+            })
+        return index or None
+    except Exception as err:
+        logger.debug('读取 catalog-map.json 建索引失败，将回退 nav_db: %s', err)
+        return None
+
+
 def _load_nav_db_index(service, uid):
-    """若本机可只读访问 nav_db，按用户权限构建内存标题索引（30 秒缓存），4000 首匹配从数分钟降至 <1 秒。"""
-    nav_db = (getattr(service, 'config', None) or {}).get('nav_db')
+    """按用户权限构建内存标题索引（30 秒缓存）；全库权限优先直读 15MB catalog-map.json，受限用户回退只读 nav_db。"""
+    cfg = getattr(service, 'config', None) or {}
+    nav_db = cfg.get('nav_db')
     if not nav_db or not Path(nav_db).exists():
         return None
     now_mono = time.monotonic()
     try:
         db_uri = Path(nav_db).resolve().as_uri() + '?mode=ro'
+        has_all_libs = False
         with closing(sqlite3.connect(db_uri, uri=True, timeout=5)) as db:
             row = db.execute('SELECT is_admin FROM user WHERE id=?', (str(uid),)).fetchone()
             if row is None:
@@ -587,32 +623,44 @@ def _load_nav_db_index(service, uid):
                 if not libs:
                     return None
                 scope_key = tuple(libs)
+                try:
+                    all_lib_ids = {r[0] for r in db.execute('SELECT id FROM library').fetchall()}
+                    has_all_libs = bool(all_lib_ids) and set(libs) >= all_lib_ids
+                except sqlite3.Error:
+                    has_all_libs = False
+
             cache_key = (str(nav_db), scope_key)
             with _NAV_DB_INDEX_GUARD:
                 cached = _NAV_DB_INDEX_CACHE.get(cache_key)
                 if cached and cached[0] > now_mono:
                     return cached[1]
-            if is_admin:
-                rows = db.execute(
-                    'SELECT id, title, artist, album FROM media_file WHERE missing=0'
-                ).fetchall()
-            else:
-                placeholders = ','.join('?' for _ in libs)
-                rows = db.execute(
-                    f'SELECT id, title, artist, album FROM media_file WHERE missing=0 AND library_id IN ({placeholders})',
-                    libs,
-                ).fetchall()
-        index = {}
-        for sid, title, artist, album in rows:
-            t_norm = norm(title)
-            if not t_norm:
-                continue
-            index.setdefault(t_norm, []).append({
-                'id': str(sid),
-                'title': title or '',
-                'artist': artist or '',
-                'album': album or '',
-            })
+
+            index = None
+            if is_admin or has_all_libs:
+                index = _load_catalog_map_index(str(cfg.get('state_dir') or '').strip())
+
+            if index is None:
+                if is_admin:
+                    rows = db.execute(
+                        'SELECT id, title, artist, album FROM media_file WHERE missing=0'
+                    ).fetchall()
+                else:
+                    placeholders = ','.join('?' for _ in libs)
+                    rows = db.execute(
+                        f'SELECT id, title, artist, album FROM media_file WHERE missing=0 AND library_id IN ({placeholders})',
+                        libs,
+                    ).fetchall()
+                index = {}
+                for sid, title, artist, album in rows:
+                    t_norm = norm(title)
+                    if not t_norm:
+                        continue
+                    index.setdefault(t_norm, []).append({
+                        'id': str(sid),
+                        'title': title or '',
+                        'artist': artist or '',
+                        'album': album or '',
+                    })
         if not index:
             return None
         with _NAV_DB_INDEX_GUARD:

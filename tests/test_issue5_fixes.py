@@ -803,3 +803,56 @@ def test_sync_single_subscription_reads_existing_playlist_via_nav_db_without_htt
     assert calls[0][0] == 'createPlaylist'
     assert calls[0][1]['songId'] == ['s1', 's2']
 
+
+def test_load_nav_db_index_prefers_catalog_map_only_for_full_library_users(tmp_path):
+    import json
+    import sqlite3
+    import integrations.playlist_import as pi
+
+    pi._NAV_DB_INDEX_CACHE.clear()
+    db_path = tmp_path / 'navidrome.db'
+    con = sqlite3.connect(db_path)
+    con.executescript(
+        """
+        CREATE TABLE user (id TEXT PRIMARY KEY, is_admin INTEGER DEFAULT 0);
+        CREATE TABLE library (id INTEGER PRIMARY KEY);
+        CREATE TABLE user_library (user_id TEXT, library_id INTEGER);
+        CREATE TABLE media_file (id TEXT PRIMARY KEY, title TEXT, artist TEXT, album TEXT, missing INTEGER DEFAULT 0, library_id INTEGER DEFAULT 1);
+        INSERT INTO library (id) VALUES (1), (2);
+        INSERT INTO user (id, is_admin) VALUES ('u-admin', 1), ('u-full', 0), ('u-part', 0);
+        INSERT INTO user_library (user_id, library_id) VALUES ('u-full', 1), ('u-full', 2), ('u-part', 1);
+        INSERT INTO media_file (id, title, artist, album, missing, library_id) VALUES
+            ('sql-1', 'SQL Lib1 Song', 'Art1', 'Alb1', 0, 1),
+            ('sql-2', 'SQL Lib2 Song', 'Art2', 'Alb2', 0, 2);
+        """
+    )
+    con.commit()
+    con.close()
+
+    (tmp_path / 'catalog-map.json').write_text(
+        json.dumps(
+            {
+                'nav_tracks': {'cat-1': 'p1'},
+                'items': {'p1': {'guid': 'local://p1', 'title': 'Catalog Fast Song', 'artist': 'Fast Artist'}},
+            }
+        ),
+        encoding='utf-8',
+    )
+
+    class DummyService:
+        config = {'state_dir': str(tmp_path), 'nav_db': str(db_path)}
+
+    idx_admin = pi._load_nav_db_index(DummyService(), 'u-admin')
+    assert 'catalogfastsong' in idx_admin
+    assert 'sqllib1song' not in idx_admin
+
+    idx_full = pi._load_nav_db_index(DummyService(), 'u-full')
+    assert 'catalogfastsong' in idx_full
+
+    # 仅拥有部分曲库权限的用户不得越权读取 catalog-map，必须回退 SQLite 按 library_id 过滤。
+    idx_part = pi._load_nav_db_index(DummyService(), 'u-part')
+    assert 'sqllib1song' in idx_part
+    assert 'sqllib2song' not in idx_part
+    assert 'catalogfastsong' not in idx_part
+
+

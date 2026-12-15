@@ -220,7 +220,7 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
                         db.execute('INSERT INTO alerts VALUES(?,?,?,?)', (key, now, last, text))
                     return
             # 所有告警统一受 ALERT_COOLDOWN（6 小时）冷却限制，恢复后短时间复发不再刷屏
-            if last and now - last < self.ALERT_COOLDOWN and (row or key == 'host-pressure' or key.startswith('job:') or key.startswith('library:')):
+            if last and now - last < self.ALERT_COOLDOWN:
                 if not row:
                     # 冷却期内仍保留状态，避免后续判断丢失上下文
                     db.execute('INSERT INTO alerts VALUES(?,?,?,?)', (key, now, last, text))

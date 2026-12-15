@@ -701,6 +701,30 @@ def _itunes_countries_for(text: str):
     return ['US']
 
 
+def _itunes_artist_name_matches(wanted: str, candidate: str) -> bool:
+    """严格比对 iTunes 返回的艺人名，避免仅凭前两字把 Jason Mraz 混进 Jay。"""
+    a = ' '.join(unicodedata.normalize('NFKC', wanted or '').casefold().split())
+    b = ' '.join(unicodedata.normalize('NFKC', candidate or '').casefold().split())
+    if not a or not b:
+        return True
+    if a == b:
+        return True
+    for x, y in ((a, b), (b, a)):
+        if y.startswith(x) and len(y) > len(x) and y[len(x)] in ' \t-–—(（[/&,，、':
+            return True
+    # 简繁转换后长度相同且首字一致、仅个别字不同（如 周杰伦/周杰倫）。
+    if (
+        re.search(r'[\u4e00-\u9fff]', a)
+        and re.search(r'[\u4e00-\u9fff]', b)
+        and len(a) == len(b)
+        and a[0] == b[0]
+    ):
+        diff = sum(1 for ch1, ch2 in zip(a, b) if ch1 != ch2)
+        if diff <= max(1, len(a) // 3):
+            return True
+    return False
+
+
 def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str = '', max_pages: int = 25, return_meta: bool = False):
     """从海外 iTunes（港台/日/美区）分页拉取歌手专辑/EP/单曲，避免单页 limit=200 截断与大陆曲库屏蔽。
     返回列表；return_meta=True 时返回 {releases, truncated, reason, complete}。"""
@@ -721,8 +745,7 @@ def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str =
             collections += 1
             aname = str(it.get('artistName') or '').strip()
             if require_name_match and artist_name:
-                # 仅保留真正匹配该歌手名（忽略简繁/大小写偏差时靠包含或前两字校验）
-                if aname.lower() != artist_name.lower() and artist_name[:2] not in aname and aname[:2] not in artist_name:
+                if not _itunes_artist_name_matches(artist_name, aname):
                     continue
             title = str(it.get('collectionName') or '').strip()
             if not title:
@@ -749,8 +772,14 @@ def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str =
             })
             url = 'https://itunes.apple.com/search?' + params
             req = urllib.request.Request(url, headers={'User-Agent': UA})
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                data = json.loads(resp.read().decode('utf-8', 'replace'))
+            try:
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    data = json.loads(resp.read().decode('utf-8', 'replace'))
+            except Exception as exc:
+                truncated = True
+                if not truncated_reason:
+                    truncated_reason = f'iTunes 分页 {term} ({ccode}) 第 {page + 1} 页拉取失败：{exc}'
+                return
             results = data.get('results') or []
             _consume_results(results, require_name_match=True)
             if len(results) < page_size:
@@ -789,11 +818,21 @@ def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str =
                             truncated_reason = f'iTunes /lookup 达到单次 {page_size} 条上限且无法取得歌手名继续分页，结果可能不完整'
             elif artist_name:
                 _search_paginated(ccode, artist_name)
-        except Exception:
+        except Exception as exc:
+            truncated = True
+            if not truncated_reason:
+                truncated_reason = f'iTunes 区域 {ccode} 查询失败：{exc}'
             continue
     if return_meta:
         return {'releases': out, 'truncated': truncated, 'reason': truncated_reason, 'complete': not truncated}
     return out
+
+
+class _DiscographyList(list):
+    """发行目录列表，附带完整性元数据；保持列表接口兼容既有调用方。"""
+    truncated = False
+    reason = ''
+    complete = True
 
 
 def fetch_mb_artist_discography(mbid: str, artist_name: str = ''):
@@ -805,23 +844,36 @@ def fetch_mb_artist_discography(mbid: str, artist_name: str = ''):
             logger.warning('iTunes 发行目录可能不完整: %s', report.get('reason'))
         out = report['releases']
         out.sort(key=lambda x: (x['year'] or '9999', x['title'].lower()))
-        return out
+        result = _DiscographyList(out)
+        result.truncated = bool(report.get('truncated'))
+        result.reason = str(report.get('reason') or '')
+        result.complete = not result.truncated
+        return result
 
     bad_sec = {'Compilation', 'DJ-mix', 'Mixtape/Street', 'Remix', 'Interview', 'Spokenword', 'Live', 'Audio drama', 'Audiobook'}
     out = []
     seen = set()
+    truncated = False
+    truncated_reason = ''
+
+    def _mark_truncated(reason: str):
+        nonlocal truncated, truncated_reason
+        truncated = True
+        if not truncated_reason:
+            truncated_reason = reason
 
     def _collect(rtypes: str, max_pages: int = 10):
         page_size = 100
         offset = 0
-        for _ in range(max_pages):
+        for page in range(max_pages):
             try:
                 data = _mb_get('release-group', {'artist': mbid, 'type': rtypes, 'limit': str(page_size), 'offset': str(offset)})
-            except Exception:
+            except Exception as exc:
+                _mark_truncated(f'MusicBrainz {rtypes} 第 {page + 1} 页拉取失败：{exc}')
                 return
             groups = data.get('release-groups') or []
             if not groups:
-                break
+                return
             for g in groups:
                 sec = set(g.get('secondary-types') or [])
                 if sec & bad_sec:
@@ -838,7 +890,8 @@ def fetch_mb_artist_discography(mbid: str, artist_name: str = ''):
             offset += len(groups)
             total_count = int(data.get('release-group-count') or 0)
             if len(groups) < page_size or (total_count > 0 and offset >= total_count):
-                break
+                return
+        _mark_truncated(f'MusicBrainz {rtypes} 发行超过 {max_pages} 页上限，结果可能不完整')
 
     _collect('album|ep')
     # 若正规专辑/EP 不足 3 张（例如网络/独立/被封禁歌手以单曲为主），自动补充 Single + 海外 iTunes 发行
@@ -848,13 +901,18 @@ def fetch_mb_artist_discography(mbid: str, artist_name: str = ''):
             report = _fetch_itunes_artist_releases(artist_name=artist_name, return_meta=True)
             if report.get('truncated'):
                 logger.warning('iTunes 发行目录可能不完整: %s', report.get('reason'))
+                _mark_truncated(str(report.get('reason') or 'iTunes 发行目录可能不完整'))
             for it in report['releases']:
                 key = it['title'].lower()
                 if key not in seen:
                     seen.add(key)
                     out.append(it)
     out.sort(key=lambda x: (x['year'] or '9999', x['title'].lower()))
-    return out
+    result = _DiscographyList(out)
+    result.truncated = truncated
+    result.reason = truncated_reason
+    result.complete = not truncated
+    return result
 
 
 def list_subscriptions():
@@ -1553,11 +1611,16 @@ def process_artist(
         raise MusicOpsError('请提供歌手名称或链接')
     original_raw = raw
     is_mbid = bool(re.fullmatch(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', raw)) or raw.startswith('itunes-artist:')
-    url_host = (urllib.parse.urlparse(extract_url(raw)).hostname or '').lower().rstrip('.')
-    netease_artist_id = _extract_netease_artist_id(raw) if _host_matches(url_host, ('music.163.com',)) else ''
+    candidate_url = _with_scheme(extract_url(raw))
+    url_host = (urllib.parse.urlparse(candidate_url).hostname or '').lower().rstrip('.')
+    if _host_matches(url_host, ('163cn.tv', '163cn.link')):
+        candidate_url = _with_scheme(expand_short_url(candidate_url))
+        url_host = (urllib.parse.urlparse(candidate_url).hostname or '').lower().rstrip('.')
+    netease_artist_id = _extract_netease_artist_id(candidate_url) if _host_matches(url_host, ('music.163.com',)) else ''
     if netease_artist_id:
         raw = netease_artist_id
         url_host = ''
+    raw_was_url = bool(re.search(r'https?://', original_raw)) or bool(HOSTLIKE_RE.match(original_raw.strip()))
     host = url_host
     if not is_mbid and not re.fullmatch(r'\d{2,15}', raw) and not _host_matches(host, ('music.163.com',)):
         cands = search_artists(raw, limit=5)
@@ -1581,6 +1644,10 @@ def process_artist(
                 except Exception:
                     art_name = raw
         albums = fetch_mb_artist_discography(raw, artist_name=art_name)
+        disc_truncated = bool(getattr(albums, 'truncated', False)) or getattr(albums, 'complete', True) is False
+        disc_reason = str(getattr(albums, 'reason', '') or '')
+        if disc_truncated:
+            logger.warning('歌手 %s 发行目录可能不完整: %s', art_name, disc_reason)
         if not albums:
             trks = search_tracks(art_name, limit=8)
             seen_a = set()
@@ -1620,6 +1687,8 @@ def process_artist(
                 last_msg = f'MusicBrainz 正规专辑/EP 共 {len(albums)} 张，已入队 {queued} 张'
                 if bg_albums:
                     last_msg += f'（其余 {len(bg_albums)} 张后台入队中）'
+                if disc_truncated:
+                    last_msg += f'；发行目录可能不完整：{disc_reason or "达到分页上限或查询异常"}'
                 new_rows.append({
                     'id': sub_id,
                     'mbid': raw,
@@ -1672,6 +1741,8 @@ def process_artist(
             'background_queued': len(bg_albums),
             'subscribed': bool(subscribe),
             'source': 'musicbrainz',
+            'incomplete': disc_truncated,
+            'reason': disc_reason,
             'albums': [f"{a['title']} ({a['year']})" if a['year'] else a['title'] for a in albums[:10]],
         }
 
@@ -1683,7 +1754,7 @@ def process_artist(
         artist_source = ('netease' if subject_id.isdigit() else detect_platform(raw)) if not raw.startswith(('http://', 'https://')) else detect_platform(raw)
         if artist_source == 'unknown':
             artist_source = 'telegram'
-        query_value = display_name or (original_raw if original_raw != raw else raw)
+        query_value = display_name or (raw if raw_was_url or original_raw != raw else raw)
         _v1(
             '/v1/search',
             {
@@ -1929,6 +2000,8 @@ def check_subscription(playlist_id: str):
             raise MusicOpsError('未找到该歌手订阅')
         seen_set = set(target.get('seen_rgids') or [])
         albums = fetch_mb_artist_discography(target['mbid'], artist_name=target.get('name', ''))
+        disc_truncated = bool(getattr(albums, 'truncated', False)) or getattr(albums, 'complete', True) is False
+        disc_reason = str(getattr(albums, 'reason', '') or '')
         added_n = 0
         for alb in albums:
             ckey = _album_cursor_key(alb)
@@ -1947,12 +2020,18 @@ def check_subscription(playlist_id: str):
             for r in cur_rows:
                 if r.get('id') == pid:
                     r['seen_rgids'] = list(seen_set)
-                    r['last_result'] = f'已核查 MusicBrainz（正规共 {len(albums)} 张，新增入队 {added_n} 张）'
+                    msg = f'已核查 MusicBrainz（正规共 {len(albums)} 张，新增入队 {added_n} 张）'
+                    if disc_truncated:
+                        msg += f'；发行目录可能不完整：{disc_reason or "达到分页上限或查询异常"}'
+                    r['last_result'] = msg
                     break
             return cur_rows
 
         _update_json_file(ARTIST_MB_SUBS_FILE, list, _update_mb)
-        return {'ok': True, 'queued': added_n}
+        out = {'ok': True, 'queued': added_n, 'incomplete': disc_truncated}
+        if disc_truncated:
+            out['reason'] = disc_reason
+        return out
     if pid.startswith('album-'):
         rows = _load_album_subs()
         target = next((r for r in rows if r.get('id') == pid), None)
@@ -2076,10 +2155,19 @@ def _claim_sub_owner(url: str, pid: str, tg_id: int) -> None:
         mapping[pid] = owners
         pending = mapping.get(PENDING_CLAIM_KEY)
         if isinstance(pending, dict):
-            if key:
-                pending.pop(key, None)
+            # 同一链接并发订阅时占位会合并多个用户的 tg_ids，只清理当前用户；
+            # 其他用户的占位保留用于崩溃恢复，避免先完成者把后者的恢复依据删掉。
             for k, v in list(pending.items()):
-                if isinstance(v, dict) and str(v.get('playlist_id') or '') == pid:
+                if not isinstance(v, dict):
+                    continue
+                if not ((key and k == key) or str(v.get('playlist_id') or '') == pid):
+                    continue
+                remaining = [u for u in _normalize_owner_ids(v.get('tg_ids')) if u != uid]
+                if remaining:
+                    v['tg_ids'] = remaining
+                    if not v.get('playlist_id'):
+                        v['playlist_id'] = pid
+                else:
                     pending.pop(k, None)
             if pending:
                 mapping[PENDING_CLAIM_KEY] = pending
@@ -2625,14 +2713,16 @@ def process_media_url(raw_url: str, subscribe: bool = True, tg_id: int = 0, comp
     kind = detect_url_kind(url)
     if kind == 'playlist':
         res = process_playlist(url, subscribe=subscribe, platform=plat, complete_album=complete_album, tg_id=tg_id)
-        if subscribe and res.get('playlist_id'):
+        if subscribe and res.get('playlist_id') and res.get('subscribed') is True:
             record_sub_owner(res['playlist_id'], tg_id)
+        elif subscribe and res.get('subscribe_error'):
+            logger.warning('歌单订阅未建立，跳过登记 owner %s: %s', res.get('playlist_id'), res.get('subscribe_error'))
         res['media_kind'] = 'playlist'
         return res
     artist, title, year = _resolve_album_or_track_url(url, kind, plat)
     if kind == 'album':
-        res = process_album(artist, title, year, '', subscribe=subscribe)
-        if subscribe and res.get('playlist_id'):
+        res = process_album(artist, title, year, '', subscribe=subscribe, tg_id=tg_id)
+        if subscribe and res.get('playlist_id') and res.get('subscribed') is not False:
             record_sub_owner(res['playlist_id'], tg_id)
         res['media_kind'] = 'album'
         return res

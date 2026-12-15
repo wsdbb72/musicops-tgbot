@@ -137,8 +137,16 @@ class AccountUI:
                   keyboard=[[{'text':'私聊绑定账号','url':'https://t.me/'+self.bot_username+'?start=bind'}]])
     def error(self, chat_id, result):
         self.send(chat_id, self.esc(result.get('message') or '操作未完成，请稍后重试。'), keyboard=[[{'text':'查看账号状态','callback_data':'acct:status'}]])
-    def clear(self, uid):
-        self.passwords.pop(uid, None);self.state.remove('flow:'+str(uid))
+    def clear(self, uid, tombstone=True):
+        self.passwords.pop(uid, None)
+        key = 'flow:' + str(uid)
+        prev = self.state.get(key, allow_expired=True)
+        prev_step = prev.get('step', '') if isinstance(prev, dict) else ''
+        if tombstone and prev_step and prev_step != 'closed':
+            # 保留短期 tombstone：成功后/取消后迟到的密码或确认消息只被消费并删除，绝不当成点歌查询。
+            self.state.put(key, {'step': 'closed', 'prev_step': prev_step, 'until': time.time() + 120}, ttl=120)
+        else:
+            self.state.remove(key)
     def flow(self, uid, step, **data):
         self.passwords.pop(uid, None)
         self.state.put('flow:'+str(uid), {'step':step,'until':time.time()+900,**data}, ttl=900)
@@ -171,7 +179,7 @@ class AccountUI:
         else: lines.append('\n可分开绑定两端；两端都完成后才开放点歌。')
         if p.get('bound'):
             flow=self.state.get('flow:'+str(chat_id))
-            if flow and flow.get('step','').startswith('plex_'):self.clear(chat_id)
+            if flow and flow.get('step','').startswith('plex_'):self.clear(chat_id, tombstone=False)
         if message_id:return self.tg('editMessageText',chat_id=chat_id,message_id=message_id,text='\n'.join(lines),parse_mode='HTML',reply_markup={'inline_keyboard':self.buttons(result)})
         return self.send(chat_id, '\n'.join(lines), keyboard=self.buttons(result))
     def render_plex(self, uid, result, message_id=None):
@@ -276,6 +284,21 @@ class AccountUI:
                                '\nPlex：'+('已同步' if result.get('plex_ready') else '绑定并加入 Plex 音乐库后自动同步'))
             return True
         flow=self.state.get('flow:'+str(uid),allow_expired=True)
+        if flow and flow.get('step') == 'closed':
+            if time.time() <= float(flow.get('until') or 0):
+                url=self.playlist_link(raw)
+                if url:
+                    self.start_import(uid,url);return True
+                prev_step=str(flow.get('prev_step') or '')
+                if 'password' in prev_step or prev_step == 'signup_confirm':
+                    if msg.get('message_id'):
+                        try: self.tg('deleteMessage',chat_id=uid,message_id=msg.get('message_id'))
+                        except Exception: pass
+                else:
+                    self.send(uid,'上一次操作已结束，刚才的消息没有作为点歌提交；如需点歌请重新发送「歌手,歌名」。')
+                return True
+            self.clear(uid, tombstone=False)
+            flow=None
         if not flow:
             url=self.playlist_link(raw)
             if url:
@@ -284,7 +307,7 @@ class AccountUI:
         step=flow['step']
         if step.endswith('password') or step=='signup_confirm':self.tg('deleteMessage',chat_id=uid,message_id=msg.get('message_id'))
         if time.time()>flow['until']:
-            self.clear(uid);self.send(uid,'本次输入步骤已超时，请 /signup 或 /login 重新开始。刚才的内容没有作为点歌提交。');return True
+            self.clear(uid, tombstone=False);self.send(uid,'本次输入步骤已超时，请 /signup 或 /login 重新开始。刚才的内容没有作为点歌提交。');return True
         if raw.startswith('/'):
             self.send(uid,'你正在输入账号信息。请先 /cancel，再使用其他命令。');return True
         if step in ('signup_username','login_username'):
@@ -312,9 +335,9 @@ class AccountUI:
             if result.get('ok'):self.clear(uid);self.render_status(uid,result)
             else:self.error(uid,result)
         elif step=='sub_playlist':
-            self.clear(uid);self.ask_playlist_scope(uid, raw, subscribe=True)
+            self.clear(uid, tombstone=False);self.ask_playlist_scope(uid, raw, subscribe=True)
         elif step == 'once_track':
-            self.clear(uid)
+            self.clear(uid, tombstone=False)
             self.send(uid, f'🔎 正在跨区检索单曲「{self._preview(raw)}」（含港台/日/美区无审查目录）…')
             res = self.client.call(uid, 'musicops_sub', op='search_track', query=raw)
             if not res.get('ok'):
@@ -339,9 +362,9 @@ class AccountUI:
             self.send(uid, '\n'.join(lines), keyboard=kb)
             return True
         elif step=='once_playlist':
-            self.clear(uid);self.ask_playlist_scope(uid, raw, subscribe=False)
+            self.clear(uid, tombstone=False);self.ask_playlist_scope(uid, raw, subscribe=False)
         elif step=='direct_dl':
-            self.clear(uid)
+            self.clear(uid, tombstone=False)
             self.send(uid, f'🔎 正在 Qobuz 检索「{self._preview(raw)}」无损音频…')
             res = self.client.call(uid, 'musicops_sub', op='qobuz_search', query=raw)
             if not res.get('ok'):
@@ -360,13 +383,13 @@ class AccountUI:
             self.send(uid, '\n'.join(lines), keyboard=kb)
             return True
         elif step=='sub_artist':
-            self.clear(uid);self.do_sub_artist_flow(uid, raw, subscribe=True)
+            self.clear(uid, tombstone=False);self.do_sub_artist_flow(uid, raw, subscribe=True)
         elif step=='once_artist':
-            self.clear(uid);self.do_sub_artist_flow(uid, raw, subscribe=False)
+            self.clear(uid, tombstone=False);self.do_sub_artist_flow(uid, raw, subscribe=False)
         elif step=='sub_album':
-            self.clear(uid);self.do_sub_album_flow(uid, raw, subscribe=True)
+            self.clear(uid, tombstone=False);self.do_sub_album_flow(uid, raw, subscribe=True)
         elif step=='once_album':
-            self.clear(uid);self.do_sub_album_flow(uid, raw, subscribe=False)
+            self.clear(uid, tombstone=False);self.do_sub_album_flow(uid, raw, subscribe=False)
         elif step=='plex_email':
             result=self.client.call(uid,'plex_start',email=raw)
             if result.get('ok'):self.render_plex(uid,result)
@@ -434,7 +457,7 @@ class AccountUI:
             target=action.split(':',1)[1]
             res=self.client.call(uid,'unbind',target=target)
             if res.get('ok'):
-                self.clear(uid)
+                self.clear(uid, tombstone=False)
                 self.send(uid,'✅ '+self.esc(res.get('message') or '已解绑。'))
                 self.render_status(uid, res)
             else:

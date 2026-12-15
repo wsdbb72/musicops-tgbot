@@ -159,11 +159,13 @@ def _artist_tokens(artist: str) -> list:
     raw = (artist or '').strip()
     if not raw:
         return []
-    parts = re.split(r'\s*(?:/|、|,|，|&|feat\.?|ft\.?)\s*', raw, flags=re.I)
+    # feat/ft 仅在词边界匹配，避免把 Daft Punk、Feather 等艺人名从中间切开。
+    marked = re.sub(r'(?i)(?<![a-z0-9])(?:feat|ft)\.?(?![a-z0-9])', '\x00', raw)
+    parts = re.split(r'\s*(?:/|、|,|，|&|\x00)\s*', marked)
     out = []
     for p in parts:
         n = norm(p)
-        if n:
+        if n and n not in out:
             out.append(n)
     whole = norm(raw)
     if whole and whole not in out:
@@ -592,6 +594,9 @@ def fetch_qq(url):
         incomplete = True
         truncated = True
         reason = f'QQ 音乐歌单超过单次上限（{MAX_TRACKS} 首），已截断'
+    if not incomplete and declared and len(tracks) < int(declared):
+        incomplete = True
+        reason = f'QQ 音乐歌单声明 {declared} 首，实际只取到 {len(tracks)} 首，结果可能不完整'
     if not tracks:
         raise AccountError('empty', '歌单是空的，或 QQ 音乐拒绝了这次请求。')
     return {
@@ -665,7 +670,7 @@ def pick(songs, title, artist, album='', duration=None):
         return (
             -artist_score,
             -album_score,
-            0 if dur_diff is None else 1,
+            0 if dur_diff is not None else 1,
             dur_diff if dur_diff is not None else 0.0,
             index,
         )
@@ -1087,6 +1092,9 @@ def parse_via_musicops(url, platform, error_holder=None):
             error_holder.append(str(exc))
         return None
     tracks = normalize_targets(result.get('targets'))
+    if not incomplete and declared and len(tracks) < int(declared):
+        incomplete = True
+        reason = f'QQ 音乐歌单声明 {declared} 首，实际只取到 {len(tracks)} 首，结果可能不完整'
     if not tracks:
         if isinstance(error_holder, list) and result.get('reason'):
             error_holder.append(str(result.get('reason')))
@@ -1437,13 +1445,21 @@ def _load_nav_playlist_via_db(service, uid, nav_pl_id='', name=''):
         db_uri = Path(nav_db).resolve().as_uri() + '?mode=ro'
         with closing(sqlite3.connect(db_uri, uri=True, timeout=5)) as db:
             pl_row = None
+            miss_reason = 'missing'
             if target_id:
                 row = db.execute(
                     'SELECT id, name, public, owner_id, rules FROM playlist WHERE id = ?',
                     (target_id,),
                 ).fetchone()
-                if row and not bool(row[2]) and str(row[3] or '') == str(uid) and not str(row[4] or '').strip():
-                    pl_row = row
+                if row:
+                    if bool(row[2]):
+                        miss_reason = 'public'
+                    elif str(row[3] or '') != str(uid):
+                        miss_reason = 'not_owned'
+                    elif str(row[4] or '').strip():
+                        miss_reason = 'smart'
+                    else:
+                        pl_row = row
             else:
                 rows = db.execute(
                     'SELECT id, name, public, owner_id, rules FROM playlist '
@@ -1455,7 +1471,7 @@ def _load_nav_playlist_via_db(service, uid, nav_pl_id='', name=''):
                         pl_row = row
                         break
             if not pl_row:
-                return {'found': False, 'playlist': None}
+                return {'found': False, 'playlist': None, 'reason': miss_reason}
             pid, pname, pub, _, _ = pl_row
             track_rows = db.execute(
                 'SELECT m.id, m.title, m.artist '
@@ -1501,8 +1517,21 @@ def _sync_single_subscription(service, record):
     nav_pl_id = str(record.get('nav_pl_id') or '').strip()
     existing_entries = []
     playlist_exists = False
+    allow_name_lookup = False
 
-    # 1. 查找已有私有歌单（优先走只读 nav_db 避免大歌单 HTTP 超时；数据库未命中或过滤时仍须回退 HTTP 校验）
+    def _validate_pl(pl_obj):
+        if not pl_obj or not pl_obj.get('id'):
+            return False
+        if pl_obj.get('public'):
+            return False
+        if pl_obj.get('isSmart') or str(pl_obj.get('rules') or '').strip():
+            return False
+        owner = str(pl_obj.get('owner') or '').strip()
+        if owner and owner != nav_uid:
+            return False
+        return True
+
+    # 1. 查找已有私有歌单（优先只读 nav_db；数据库明确不可用/过滤时区分处理）
     if nav_pl_id:
         db_lookup = _load_nav_playlist_via_db(service, nav_uid, nav_pl_id=nav_pl_id)
         if db_lookup is not None and db_lookup.get('found') and db_lookup.get('playlist'):
@@ -1510,21 +1539,32 @@ def _sync_single_subscription(service, record):
             playlist_exists = True
             existing_entries = pl_obj.get('entry') or []
             pl_name = str(pl_obj.get('name') or pl_name)[:120]
+        elif db_lookup is not None and db_lookup.get('reason') in ('public', 'not_owned', 'smart'):
+            # 该 ID 确实存在但不是本用户的普通私有歌单，禁止回退 HTTP 后覆盖。
+            logger.warning('订阅歌单 %s 指向不可覆盖的歌单(%s)，改为新建私有歌单', nav_pl_id, db_lookup.get('reason'))
+            nav_pl_id = ''
         else:
             try:
                 pl_obj = (client.call('getPlaylist', id=nav_pl_id) or {}).get('playlist') or {}
-                if pl_obj.get('id') and not pl_obj.get('public'):
+                if _validate_pl(pl_obj):
                     playlist_exists = True
                     existing_entries = pl_obj.get('entry') or []
                     pl_name = str(pl_obj.get('name') or pl_name)[:120]
+                elif pl_obj.get('id'):
+                    logger.warning('订阅歌单 %s 为公开/智能/他人歌单，改为新建私有歌单', nav_pl_id)
+                    nav_pl_id = ''
             except Exception as e:
-                # 只有明确确认不存在时才回退按名称查找；超时/连接/服务端临时错误直接中止本轮，绝不重复建单
+                # 只有明确确认不存在时才继续；超时/连接/服务端临时错误直接中止本轮，绝不重复建单
                 msg = str(e).lower()
                 if not any(tok in msg for tok in ('not found', 'code=70', 'code":70', 'does not exist')):
                     raise RuntimeError(f'读取已有歌单 {nav_pl_id} 临时失败，跳过本轮防止重复建单: {e}') from e
-                playlist_exists = False
+                # 绑定 ID 已确认不存在：同名歌单可能是用户自建，不能按名称认领覆盖，直接新建。
+                nav_pl_id = ''
+    else:
+        # 绑定 ID 丢失后只有显式标记才允许按名称认领旧歌单
+        allow_name_lookup = bool(record.get('nav_claim_by_name'))
 
-    if not playlist_exists:
+    if not playlist_exists and allow_name_lookup:
         db_name_lookup = _load_nav_playlist_via_db(service, nav_uid, name=pl_name)
         if db_name_lookup is not None and db_name_lookup.get('found') and db_name_lookup.get('playlist'):
             pl_obj = db_name_lookup['playlist']
@@ -1538,13 +1578,18 @@ def _sync_single_subscription(service, record):
             for row in all_pls:
                 if row.get('public') or row.get('readonly') or row.get('isSmart'):
                     continue
+                owner = str(row.get('owner') or '').strip()
+                if owner and owner != nav_uid:
+                    continue
                 if str(row.get('name') or '').strip() == pl_name:
-                    nav_pl_id = str(row.get('id') or '')
-                    if nav_pl_id:
-                        pl_obj = (client.call('getPlaylist', id=nav_pl_id) or {}).get('playlist') or {}
-                        existing_entries = pl_obj.get('entry') or []
-                        playlist_exists = True
-                        break
+                    cand_id = str(row.get('id') or '')
+                    if cand_id:
+                        pl_obj = (client.call('getPlaylist', id=cand_id) or {}).get('playlist') or {}
+                        if _validate_pl(pl_obj):
+                            nav_pl_id = str(pl_obj.get('id') or cand_id)
+                            existing_entries = pl_obj.get('entry') or []
+                            playlist_exists = True
+                            break
 
     existing_ids = [str(x.get('id')) for x in existing_entries if x.get('id')]
     existing_id_set = set(existing_ids)
@@ -1851,11 +1896,21 @@ def match_stage(service, uid, key, batch=BATCH_SIZE):
     chunk = tracks[start:end]
 
     local_index = _load_nav_db_index(service, uid)
-    if local_index is not None and getattr(local_index, 'complete', True):
+    if local_index is not None:
         results = [_search_in_index(local_index, t) for t in chunk]
+        if not getattr(local_index, 'complete', True):
+            miss_idx = [i for i, hit in enumerate(results) if not (hit and hit.get('id'))]
+            if miss_idx:
+                client = client_for(service, uid)
+                with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
+                    fallback = list(pool.map(lambda i: search_one(client, chunk[i]), miss_idx))
+                for i, hit in zip(miss_idx, fallback):
+                    if hit and hit.get('id'):
+                        results[i] = hit
     else:
         client = client_for(service, uid)
-        results = _match_tracks_with_index(client, local_index, chunk)
+        with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
+            results = list(pool.map(lambda t: search_one(client, t), chunk))
 
     matched, missing = [], []
     for track, hit in zip(chunk, results):

@@ -531,6 +531,33 @@ def _with_scheme(u: str) -> str:
     return u
 
 
+def _extract_netease_artist_id(raw: str) -> str:
+    """从网易云歌手链接或纯数字 ID 中提取规范化歌手 ID；非歌手链接返回空串。"""
+    text = (raw or '').strip()
+    if re.fullmatch(r'\d{2,15}', text):
+        return text
+    url = extract_url(text)
+    parsed = urllib.parse.urlparse(_with_scheme(url))
+    host = (parsed.hostname or '').lower().rstrip('.')
+    if not _host_matches(host, ('music.163.com',)):
+        return ''
+    parts = [parsed]
+    if parsed.fragment:
+        parts.append(urllib.parse.urlparse(parsed.fragment))
+    for part in parts:
+        path = (part.path or '').lower()
+        qs = urllib.parse.parse_qs(part.query or '')
+        if '/artist' in path or path.startswith('artist'):
+            for vals in (qs.get('id') or []):
+                cand = str(vals).strip()
+                if re.fullmatch(r'\d{2,15}', cand):
+                    return cand
+            m = re.search(r'/artist/(\d{2,15})(?:/|$)', path)
+            if m:
+                return m.group(1)
+    return ''
+
+
 def detect_platform(raw_url: str) -> str:
     u = _with_scheme(extract_url(raw_url))
     host = (urllib.parse.urlparse(u).hostname or '').lower().rstrip('.')
@@ -674,13 +701,17 @@ def _itunes_countries_for(text: str):
     return ['US']
 
 
-def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str = '', max_pages: int = 5):
-    """从海外 iTunes（港台/日/美区）分页拉取歌手专辑/EP/单曲，避免单页 limit=200 截断与大陆曲库屏蔽。"""
+def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str = '', max_pages: int = 25, return_meta: bool = False):
+    """从海外 iTunes（港台/日/美区）分页拉取歌手专辑/EP/单曲，避免单页 limit=200 截断与大陆曲库屏蔽。
+    返回列表；return_meta=True 时返回 {releases, truncated, reason, complete}。"""
     out = []
     seen = set()
+    truncated = False
+    truncated_reason = ''
     page_size = 200
     preferred = _itunes_countries_for(artist_name or '中文') if not itunes_artist_id else []
     countries = list(dict.fromkeys(list(preferred) + ['TW', 'HK', 'JP', 'US']))
+    pages_budget = max(1, int(max_pages or 25))
 
     def _consume_results(results, require_name_match: bool):
         collections = 0
@@ -706,7 +737,8 @@ def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str =
         return collections
 
     def _search_paginated(ccode: str, term: str):
-        for page in range(max(1, int(max_pages))):
+        nonlocal truncated, truncated_reason
+        for page in range(pages_budget):
             offset = page * page_size
             params = urllib.parse.urlencode({
                 'term': term,
@@ -722,7 +754,10 @@ def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str =
             results = data.get('results') or []
             _consume_results(results, require_name_match=True)
             if len(results) < page_size:
-                break
+                return
+        truncated = True
+        if not truncated_reason:
+            truncated_reason = f'iTunes 歌手 {term} ({ccode}) 发行超过 {pages_budget} 页上限，结果可能不完整'
 
     for ccode in countries:
         try:
@@ -732,14 +767,32 @@ def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str =
                 with urllib.request.urlopen(req, timeout=6) as resp:
                     data = json.loads(resp.read().decode('utf-8', 'replace'))
                 results = data.get('results') or []
+                if not artist_name:
+                    for it in results:
+                        if it.get('wrapperType') == 'artist' and str(it.get('artistName') or '').strip():
+                            artist_name = str(it.get('artistName')).strip()
+                            break
+                    if not artist_name:
+                        for it in results:
+                            aname = str(it.get('artistName') or '').strip()
+                            if aname:
+                                artist_name = aname
+                                break
                 col_count = _consume_results(results, require_name_match=False)
                 # Apple /lookup 单次上限为 200 条且不支持 offset，触顶时通过 /search 分页补齐其余发行
-                if col_count >= page_size and artist_name:
-                    _search_paginated(ccode, artist_name)
+                if len(results) >= page_size or col_count >= page_size:
+                    if artist_name:
+                        _search_paginated(ccode, artist_name)
+                    else:
+                        truncated = True
+                        if not truncated_reason:
+                            truncated_reason = f'iTunes /lookup 达到单次 {page_size} 条上限且无法取得歌手名继续分页，结果可能不完整'
             elif artist_name:
                 _search_paginated(ccode, artist_name)
         except Exception:
             continue
+    if return_meta:
+        return {'releases': out, 'truncated': truncated, 'reason': truncated_reason, 'complete': not truncated}
     return out
 
 
@@ -747,7 +800,10 @@ def fetch_mb_artist_discography(mbid: str, artist_name: str = ''):
     """拉取歌手权威发行目录：优先 MusicBrainz Album/EP；若不足 3 张自动补齐 Single 及海外 iTunes 发行。"""
     if str(mbid).startswith('itunes-artist:'):
         aid = str(mbid).split(':', 1)[1]
-        out = _fetch_itunes_artist_releases(artist_name=artist_name, itunes_artist_id=aid)
+        report = _fetch_itunes_artist_releases(artist_name=artist_name, itunes_artist_id=aid, return_meta=True)
+        if report.get('truncated'):
+            logger.warning('iTunes 发行目录可能不完整: %s', report.get('reason'))
+        out = report['releases']
         out.sort(key=lambda x: (x['year'] or '9999', x['title'].lower()))
         return out
 
@@ -789,7 +845,10 @@ def fetch_mb_artist_discography(mbid: str, artist_name: str = ''):
     if len(out) < 3:
         _collect('single')
         if artist_name:
-            for it in _fetch_itunes_artist_releases(artist_name=artist_name):
+            report = _fetch_itunes_artist_releases(artist_name=artist_name, return_meta=True)
+            if report.get('truncated'):
+                logger.warning('iTunes 发行目录可能不完整: %s', report.get('reason'))
+            for it in report['releases']:
                 key = it['title'].lower()
                 if key not in seen:
                     seen.add(key)
@@ -1492,8 +1551,14 @@ def process_artist(
     raw = (artist_input or '').strip()
     if not raw:
         raise MusicOpsError('请提供歌手名称或链接')
+    original_raw = raw
     is_mbid = bool(re.fullmatch(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', raw)) or raw.startswith('itunes-artist:')
-    host = (urllib.parse.urlparse(extract_url(raw)).hostname or '').lower().rstrip('.')
+    url_host = (urllib.parse.urlparse(extract_url(raw)).hostname or '').lower().rstrip('.')
+    netease_artist_id = _extract_netease_artist_id(raw) if _host_matches(url_host, ('music.163.com',)) else ''
+    if netease_artist_id:
+        raw = netease_artist_id
+        url_host = ''
+    host = url_host
     if not is_mbid and not re.fullmatch(r'\d{2,15}', raw) and not _host_matches(host, ('music.163.com',)):
         cands = search_artists(raw, limit=5)
         if not cands:
@@ -1612,32 +1677,36 @@ def process_artist(
 
     if not subscribe:
         job_id = 'tg-artist-' + hashlib.sha1(f'{raw}:{time.time()}'.encode('utf-8')).hexdigest()[:10]
-        artist_source = detect_platform(raw) if raw.startswith(('http://', 'https://')) else ('netease' if raw.isdigit() else 'telegram')
+        subject_id = raw
+        if netease_artist_id or raw.isdigit():
+            subject_id = raw
+        artist_source = ('netease' if subject_id.isdigit() else detect_platform(raw)) if not raw.startswith(('http://', 'https://')) else detect_platform(raw)
         if artist_source == 'unknown':
             artist_source = 'telegram'
+        query_value = display_name or (original_raw if original_raw != raw else raw)
         _v1(
             '/v1/search',
             {
                 'job_id': job_id,
                 'batch_id': job_id,
                 'scene': 'upgrade',
-                'query': display_name or raw,
-                'expected_artist': display_name or raw,
-                'expected_title': display_name or raw,
+                'query': query_value,
+                'expected_artist': query_value,
+                'expected_title': query_value,
                 'synthetic': False,
                 'identity': {
                     'evidence_id': 'tg-artist-' + job_id,
                     'kind': 'catalog',
                     'source': artist_source,
-                    'subject_id': raw,
+                    'subject_id': subject_id,
                     'tracklist_verified': False,
                     'identity_confirmed': False,
-                    'payload': display_name or raw,
+                    'payload': display_name or query_value,
                 },
             },
             timeout=60,
         )
-        return {'playlist_id': job_id, 'artist_id': raw, 'name': display_name or raw, 'queued': 1, 'subscribed': False}
+        return {'playlist_id': job_id, 'artist_id': subject_id, 'name': display_name or query_value, 'queued': 1, 'subscribed': False}
     claim_ref = f'artist:{raw}'
     _record_pending_sub_claim(claim_ref, tg_id)
     body = _v1(

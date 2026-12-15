@@ -453,39 +453,6 @@ def run(config, force=False, user_filter=None):
                 # Recover managed playlists after interrupted state writes; do not adopt unrelated lists.
                 existing = next((p for p in owned if p.get('owner') == username and
                     p.get('name') in (name, '每日推荐 · Last.fm') and (p.get('comment') or '').startswith('[MusicOps Daily]')), None)
-            if existing is None:
-                # 仅在确认属于“本次/上次中断留下的私密半成品”时才认领同名无注释歌单，
-                # 避免误认领并覆盖用户自建的同名歌单。
-                expected_song_ids = {s['id'] for s in songs} | set(previous.get('song_ids') or [])
-                for cand in owned:
-                    if (
-                        cand.get('owner') != username
-                        or cand.get('name') != name
-                        or (cand.get('comment') or '').strip()
-                        or cand.get('public')
-                    ):
-                        continue
-                    created = str(cand.get('created') or '').strip()
-                    if created and created[:10] != day:
-                        continue
-                    try:
-                        detail = client.call('getPlaylist', id=cand['id']).get('playlist') or {}
-                    except Exception:
-                        continue
-                    if detail.get('public'):
-                        continue
-                    entries = detail.get('entry') or []
-                    if not entries:
-                        existing = cand
-                        break
-                    entry_ids = [e.get('id') for e in entries if isinstance(e, dict) and e.get('id')]
-                    if not entry_ids:
-                        existing = cand
-                        break
-                    overlap = sum(1 for eid in entry_ids if eid in expected_song_ids)
-                    if overlap * 2 >= len(entry_ids):
-                        existing = cand
-                        break
             args = {'songId': [song['id'] for song in songs]}
             if existing:
                 client.call('updatePlaylist', playlistId=existing['id'], public='false')

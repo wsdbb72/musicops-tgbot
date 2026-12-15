@@ -521,7 +521,7 @@ def test_p3_17_lastfm_favorites_respects_loved_pagination_budget(tmp_path, monke
         bridge.favorites('u1')
 
 
-def test_p3_18_daily_reclaims_uncommented_interrupted_playlist(tmp_path, monkeypatch):
+def test_p3_18_daily_does_not_reclaim_uncommented_playlist(tmp_path, monkeypatch):
     import daily as daily_mod
 
     nav_db = tmp_path / 'nav.db'
@@ -585,8 +585,8 @@ def test_p3_18_daily_reclaims_uncommented_interrupted_playlist(tmp_path, monkeyp
 
     daily_mod.run(cfg)
     assert len(create_calls) == 1
-    assert create_calls[0].get('playlistId') == 'pl-half-done'
-    assert 'name' not in create_calls[0]
+    assert 'playlistId' not in create_calls[0]
+    assert create_calls[0].get('name') == '每日推荐 · alice'
 
 
 def test_p3_19_auto_bind_reports_share_lookup_failure_not_unauthorized(tmp_path, monkeypatch):

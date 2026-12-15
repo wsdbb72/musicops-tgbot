@@ -691,6 +691,16 @@ def search_one(client, track):
     return None
 
 
+class _NavIndex(dict):
+    """内存曲库标题索引；complete=False 表示可能缺少未投影/未映射曲目，未命中时仍需回退检索。"""
+
+    def __init__(self, *args, complete=False, source='unknown', unmapped=0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.complete = bool(complete)
+        self.source = source
+        self.unmapped = int(unmapped or 0)
+
+
 def _load_catalog_map_index(state_dir: str):
     """优先从轻量 state_dir/catalog-map.json 构建全库标题索引，避免扫描数百万字歌词的大体积 navidrome.db。"""
     if not state_dir:
@@ -704,10 +714,12 @@ def _load_catalog_map_index(state_dir: str):
         items = data.get('items') or {}
         if not isinstance(nav_tracks, dict) or not isinstance(items, dict):
             return None
-        index = {}
+        index = _NavIndex(complete=False, source='catalog-map')
+        unmapped = 0
         for nav_id, plex_id in nav_tracks.items():
             item = items.get(str(plex_id)) if plex_id is not None else None
             if not isinstance(item, dict):
+                unmapped += 1
                 continue
             title = item.get('title') or ''
             t_norm = norm(title)
@@ -720,6 +732,10 @@ def _load_catalog_map_index(state_dir: str):
                 'album': item.get('album') or '',
                 'duration': _as_duration(item.get('duration')),
             })
+        index.unmapped = unmapped
+        # 只有投影显式声明完整且不存在未映射项时，才能把“未命中”当成“确定不在库中”。
+        explicit_complete = data.get('complete') is True or data.get('index_complete') is True
+        index.complete = bool(explicit_complete and unmapped == 0)
         return index or None
     except Exception as err:
         logger.debug('读取 catalog-map.json 建索引失败，将回退 nav_db: %s', err)
@@ -794,7 +810,7 @@ def _load_nav_db_index(service, uid):
                             'SELECT %s FROM media_file WHERE missing=0 AND library_id IN (%s)' % (query_cols, placeholders),
                             libs,
                         ).fetchall()
-                index = {}
+                index = _NavIndex(complete=True, source='nav_db')
                 for row in rows:
                     if with_duration:
                         sid, title, artist, album, duration = row
@@ -842,6 +858,23 @@ def _search_in_index(index, track):
         album=track.get('album') or '',
         duration=track.get('duration'),
     )
+
+
+def _match_tracks_with_index(client, local_index, tracks):
+    """先用内存索引批量匹配；索引可能不完整时，仅对未命中项回退 Subsonic search3。"""
+    if local_index is None:
+        with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
+            return list(pool.map(lambda t: search_one(client, t), tracks))
+    hits = [_search_in_index(local_index, t) for t in tracks]
+    if not getattr(local_index, 'complete', True):
+        miss_idx = [i for i, hit in enumerate(hits) if not (hit and hit.get('id'))]
+        if miss_idx:
+            with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
+                fallback = list(pool.map(lambda i: search_one(client, tracks[i]), miss_idx))
+            for i, hit in zip(miss_idx, fallback):
+                if hit and hit.get('id'):
+                    hits[i] = hit
+    return hits
 
 
 def client_for(service, uid):
@@ -1469,15 +1502,14 @@ def _sync_single_subscription(service, record):
     existing_entries = []
     playlist_exists = False
 
-    # 1. 查找已有私有歌单（优先走只读 nav_db 避免大歌单 HTTP 超时；严禁在异常时误判不存在而重复新建同名歌单）
+    # 1. 查找已有私有歌单（优先走只读 nav_db 避免大歌单 HTTP 超时；数据库未命中或过滤时仍须回退 HTTP 校验）
     if nav_pl_id:
         db_lookup = _load_nav_playlist_via_db(service, nav_uid, nav_pl_id=nav_pl_id)
-        if db_lookup is not None:
-            if db_lookup.get('found') and db_lookup.get('playlist'):
-                pl_obj = db_lookup['playlist']
-                playlist_exists = True
-                existing_entries = pl_obj.get('entry') or []
-                pl_name = str(pl_obj.get('name') or pl_name)[:120]
+        if db_lookup is not None and db_lookup.get('found') and db_lookup.get('playlist'):
+            pl_obj = db_lookup['playlist']
+            playlist_exists = True
+            existing_entries = pl_obj.get('entry') or []
+            pl_name = str(pl_obj.get('name') or pl_name)[:120]
         else:
             try:
                 pl_obj = (client.call('getPlaylist', id=nav_pl_id) or {}).get('playlist') or {}
@@ -1494,13 +1526,12 @@ def _sync_single_subscription(service, record):
 
     if not playlist_exists:
         db_name_lookup = _load_nav_playlist_via_db(service, nav_uid, name=pl_name)
-        if db_name_lookup is not None:
-            if db_name_lookup.get('found') and db_name_lookup.get('playlist'):
-                pl_obj = db_name_lookup['playlist']
-                nav_pl_id = str(pl_obj.get('id') or '')
-                if nav_pl_id:
-                    existing_entries = pl_obj.get('entry') or []
-                    playlist_exists = True
+        if db_name_lookup is not None and db_name_lookup.get('found') and db_name_lookup.get('playlist'):
+            pl_obj = db_name_lookup['playlist']
+            nav_pl_id = str(pl_obj.get('id') or '')
+            if nav_pl_id:
+                existing_entries = pl_obj.get('entry') or []
+                playlist_exists = True
         else:
             # 枚举已有歌单若失败，直接抛错中止本轮，绝不允许盲目 createPlaylist 造成重复歌单
             all_pls = ((client.call('getPlaylists') or {}).get('playlists') or {}).get('playlist') or []
@@ -1533,11 +1564,7 @@ def _sync_single_subscription(service, record):
 
     if missing_tracks:
         local_index = _load_nav_db_index(service, nav_uid)
-        if local_index is not None:
-            hits = [_search_in_index(local_index, t) for t in missing_tracks]
-        else:
-            with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
-                hits = list(pool.map(lambda t: search_one(client, t), missing_tracks))
+        hits = _match_tracks_with_index(client, local_index, missing_tracks)
         for idx, hit in zip(missing_indices, hits):
             if hit and hit.get('id'):
                 ordered_slots[idx] = str(hit['id'])
@@ -1824,12 +1851,11 @@ def match_stage(service, uid, key, batch=BATCH_SIZE):
     chunk = tracks[start:end]
 
     local_index = _load_nav_db_index(service, uid)
-    if local_index is not None:
+    if local_index is not None and getattr(local_index, 'complete', True):
         results = [_search_in_index(local_index, t) for t in chunk]
     else:
         client = client_for(service, uid)
-        with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
-            results = list(pool.map(lambda t: search_one(client, t), chunk))
+        results = _match_tracks_with_index(client, local_index, chunk)
 
     matched, missing = [], []
     for track, hit in zip(chunk, results):

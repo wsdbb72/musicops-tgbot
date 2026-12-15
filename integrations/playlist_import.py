@@ -83,6 +83,78 @@ def norm(value):
     return re.sub(r'[^\w\u4e00-\u9fff]+', '', text)
 
 
+_ASCII_L = r'(?<![a-z0-9])'
+_ASCII_R = r'(?![a-z0-9])'
+
+
+def _rx(body):
+    return re.compile(body, re.IGNORECASE)
+
+
+# 与 Go 侧 internal/songversion 保持一致：版本限定词按词边界识别，避免
+# Alive/Demons/Discover 之类的子串误判为 Live/Demo/Cover。
+_VERSION_PATTERNS = (
+    ('live', _rx(_ASCII_L + r'live' + _ASCII_R + r'|现场|現場|演唱会|演唱會')),
+    ('remix', _rx(_ASCII_L + r'remix(?:ed|es)?' + _ASCII_R + r'|' + _ASCII_L + r'mix' + _ASCII_R + r'|混音')),
+    ('instrumental', _rx(_ASCII_L + r'instrumental' + _ASCII_R + r'|' + _ASCII_L + r'off[- ]?vocal' + _ASCII_R + r'|伴奏|纯音乐|純音樂|无人声|無人聲')),
+    ('karaoke', _rx(_ASCII_L + r'karaoke' + _ASCII_R + r'|卡拉\s*ok')),
+    ('acoustic', _rx(_ASCII_L + r'acoustic' + _ASCII_R + r'|' + _ASCII_L + r'unplugged' + _ASCII_R + r'|不插电|不插電')),
+    ('cover', _rx(_ASCII_L + r'cover' + _ASCII_R + r'|翻唱|翻自')),
+    ('demo', _rx(_ASCII_L + r'demo' + _ASCII_R + r'|小样|小樣')),
+    ('spedup', _rx(_ASCII_L + r'sped[- ]?up' + _ASCII_R + r'|' + _ASCII_L + r'speed[- ]?up' + _ASCII_R + r'|加速')),
+    ('slowed', _rx(_ASCII_L + r'slowed' + _ASCII_R + r'|降速|慢速|减速|減速')),
+    ('pitch', _rx(_ASCII_L + r'down\s*pitch' + _ASCII_R + r'|' + _ASCII_L + r'up\s*pitch' + _ASCII_R + r'|降调|降調|升调|升調')),
+    ('nightcore', _rx(_ASCII_L + r'nightcore' + _ASCII_R)),
+    ('extended', _rx(_ASCII_L + r'extended' + _ASCII_R)),
+    ('radioedit', _rx(_ASCII_L + r'radio\s*(?:edit|version|mix)' + _ASCII_R + r'|电台版|電台版')),
+    ('edit', _rx(_ASCII_L + r'edit' + _ASCII_R)),
+    ('remaster', _rx(_ASCII_L + r'remaster(?:ed)?' + _ASCII_R + r'|重制|重製')),
+    ('tv', _rx(_ASCII_L + r'tv' + _ASCII_R + r'|电视版|電視版')),
+    ('anime', _rx(_ASCII_L + r'anime' + _ASCII_R + r'|动画版|動畫版|动漫版|動漫版')),
+    ('game', _rx(_ASCII_L + r'game' + _ASCII_R + r'|游戏版|遊戲版')),
+    ('piano', _rx(_ASCII_L + r'piano' + _ASCII_R + r'|钢琴版|鋼琴版|钢琴曲|鋼琴曲')),
+    ('guitar', _rx(_ASCII_L + r'guitar' + _ASCII_R + r'|吉他版')),
+    ('short', _rx(_ASCII_L + r'short' + _ASCII_R + r'|短版|片段')),
+    ('ringtone', _rx(_ASCII_L + r'ringtone' + _ASCII_R + r'|铃声|鈴聲')),
+    ('lang-en', _rx(_ASCII_L + r'english' + _ASCII_R + r'|英文版|英语版|英語版')),
+    ('lang-zh', _rx(_ASCII_L + r'mandarin' + _ASCII_R + r'|' + _ASCII_L + r'chinese' + _ASCII_R + r'|中文版|国语版|國語版|华语版|華語版')),
+    ('lang-yue', _rx(_ASCII_L + r'cantonese' + _ASCII_R + r'|粤语版|粵語版')),
+    ('lang-ja', _rx(_ASCII_L + r'japanese' + _ASCII_R + r'|日语版|日語版|日文版')),
+    ('lang-ko', _rx(_ASCII_L + r'korean' + _ASCII_R + r'|韩语版|韓語版|韩文版|韓文版')),
+)
+_SPEED_MULTIPLIER = _rx(_ASCII_L + r'(\d+(?:\.\d+)?)\s*x' + _ASCII_R)
+
+
+def version_tokens(title):
+    """提取标题中的版本限定词集合（live/remix/acoustic/伴奏/0.8x 等），用于严格版本比对。"""
+    text = unicodedata.normalize('NFKC', title or '').casefold()
+    if not text.strip():
+        return frozenset()
+    text = ' '.join(text.split())
+    tokens = set()
+    for name, pattern in _VERSION_PATTERNS:
+        if pattern.search(text):
+            tokens.add(name)
+    for match in _SPEED_MULTIPLIER.finditer(text):
+        try:
+            value = float(match.group(1))
+        except ValueError:
+            continue
+        if value.is_integer():
+            tokens.add('speed:%dx' % int(value))
+        else:
+            tokens.add('speed:%sx' % format(value, 'g'))
+    return frozenset(tokens)
+
+
+def _as_duration(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if number > 0 else 0.0
+
+
 def _artist_tokens(artist: str) -> list:
     raw = (artist or '').strip()
     if not raw:
@@ -355,12 +427,20 @@ def fetch_netease(url):
         if not title:
             return None
         artists = [a.get('name') for a in (track.get('ar') or []) if a.get('name')]
-        return {
+        raw_duration = track.get('dt') or track.get('duration') or 0
+        try:
+            duration = round(float(raw_duration) / 1000.0, 1) if raw_duration else 0
+        except (TypeError, ValueError):
+            duration = 0
+        item = {
             'title': title,
             'artist': ' / '.join(artists),
             'album': (track.get('al') or {}).get('name') or '',
             'id': str(track.get('id') or ''),
         }
+        if duration > 0:
+            item['duration'] = duration
+        return item
 
     # playlist/detail 的 tracks 只有首屏，完整顺序在 trackIds；
     # 缺的用 /api/v3/song/detail?c=[{"id":..}] 分批补（每批 200）。
@@ -497,7 +577,14 @@ def fetch_qq(url):
             artists = [a.get('name') for a in (song.get('singer') or []) if a.get('name')]
             album = (song.get('album') or {}).get('name') or ''
             if name:
-                tracks.append({'title': name, 'artist': ' / '.join(artists), 'album': album})
+                item = {'title': name, 'artist': ' / '.join(artists), 'album': album}
+                try:
+                    interval = float(song.get('interval') or 0)
+                except (TypeError, ValueError):
+                    interval = 0
+                if interval > 0:
+                    item['duration'] = interval
+                tracks.append(item)
         begin += len(songs)
         if declared and begin >= declared:
             break
@@ -520,45 +607,85 @@ def fetch_qq(url):
     }
 
 
-def pick(songs, title, artist):
-    """标题精确 + 歌手匹配；若原曲明确有歌手名，禁止盲目命中完全不同歌手的同名歌。"""
+def pick(songs, title, artist, album='', duration=None):
+    """标题 + 版本限定词 + 歌手匹配，并优先选择专辑/时长一致的候选。
+
+    norm() 会去掉括号内容，因此必须在原始标题上额外比对版本词，避免
+    (Live)/(Acoustic)/伴奏 等版本与录音室版互相误配。
+    """
     want_title = norm(title)
     if not want_title:
         return None
     want_artist = norm(artist)
     want_tokens = _artist_tokens(artist)
-    titles = [norm(s.get('title')) for s in songs]
-    artist_lists = [_artist_tokens(s.get('artist') or '') for s in songs]
-
-    # 1. 标题精确 + 歌手互相包含（支持多歌手部分重合）
-    for index, value in enumerate(titles):
-        if value != want_title:
+    want_versions = version_tokens(title)
+    want_album = norm(album) if album else ''
+    want_duration = _as_duration(duration)
+    ranked = []
+    for index, song in enumerate(songs):
+        if not isinstance(song, dict):
             continue
-        other_tokens = artist_lists[index]
-        if not want_artist or not other_tokens:
-            return songs[index]
-        if any((wt in ot or ot in wt) for wt in want_tokens for ot in other_tokens):
-            return songs[index]
+        if norm(song.get('title')) != want_title:
+            continue
+        if version_tokens(song.get('title')) != want_versions:
+            continue
+        other_tokens = _artist_tokens(song.get('artist') or '')
+        artist_score = 1
+        if want_artist and other_tokens:
+            if not any((wt in ot or ot in wt) for wt in want_tokens for ot in other_tokens):
+                continue
+            artist_score = 3 if any(wt == ot for wt in want_tokens for ot in other_tokens) else 2
+        elif want_artist:
+            # 候选缺少歌手信息时降级保留，但优先选择明确匹配的候选。
+            artist_score = 0
+        cand_album = norm(song.get('album')) if song.get('album') else ''
+        album_score = 0
+        if want_album and cand_album:
+            if want_album == cand_album:
+                album_score = 2
+            elif want_album in cand_album or cand_album in want_album:
+                album_score = 1
+        cand_duration = _as_duration(song.get('duration'))
+        dur_diff = None
+        if want_duration and cand_duration:
+            dur_diff = abs(want_duration - cand_duration)
+        ranked.append((index, artist_score, album_score, dur_diff, song))
+    if not ranked:
+        return None
+    if want_duration:
+        known = [item for item in ranked if item[3] is not None]
+        if known:
+            close = [item for item in known if item[3] <= 15.0]
+            if not close:
+                return None
+            ranked = close + [item for item in ranked if item[3] is None]
 
-    # 2. 兜底仅在原曲未提供歌手名时允许按标题命中，避免不同歌手同名歌张冠李戴
-    if not want_artist:
-        for index, value in enumerate(titles):
-            if value == want_title:
-                return songs[index]
-    return None
+    def _rank(item):
+        index, artist_score, album_score, dur_diff, _ = item
+        return (
+            -artist_score,
+            -album_score,
+            0 if dur_diff is None else 1,
+            dur_diff if dur_diff is not None else 0.0,
+            index,
+        )
+
+    ranked.sort(key=_rank)
+    return ranked[0][4]
 
 
 def search_one(client, track):
     title, artist = track['title'], track.get('artist', '')
+    album, duration = track.get('album', ''), track.get('duration')
     first = artist.split(' / ')[0].strip()
     queries = ('%s %s' % (title, first), title) if first else (title,)
     for query in queries:
         try:
-            result = client.call('search3', query=query, songCount=10, artistCount=0, albumCount=0)
+            result = client.call('search3', query=query, songCount=20, artistCount=0, albumCount=0)
         except Exception:
             continue
         songs = (result.get('searchResult3') or {}).get('song') or []
-        hit = pick(songs, title, artist)
+        hit = pick(songs, title, artist, album=album, duration=duration)
         if hit:
             return hit
     return None
@@ -590,7 +717,8 @@ def _load_catalog_map_index(state_dir: str):
                 'id': str(nav_id),
                 'title': title,
                 'artist': item.get('artist') or '',
-                'album': '',
+                'album': item.get('album') or '',
+                'duration': _as_duration(item.get('duration')),
             })
         return index or None
     except Exception as err:
@@ -640,18 +768,39 @@ def _load_nav_db_index(service, uid):
                 index = _load_catalog_map_index(str(cfg.get('state_dir') or '').strip())
 
             if index is None:
-                if is_admin:
-                    rows = db.execute(
-                        'SELECT id, title, artist, album FROM media_file WHERE missing=0'
-                    ).fetchall()
-                else:
-                    placeholders = ','.join('?' for _ in libs)
-                    rows = db.execute(
-                        f'SELECT id, title, artist, album FROM media_file WHERE missing=0 AND library_id IN ({placeholders})',
-                        libs,
-                    ).fetchall()
+                query_cols = 'id, title, artist, album'
+                with_duration = True
+                try:
+                    if is_admin:
+                        rows = db.execute(
+                            'SELECT %s, duration FROM media_file WHERE missing=0' % query_cols
+                        ).fetchall()
+                    else:
+                        placeholders = ','.join('?' for _ in libs)
+                        rows = db.execute(
+                            'SELECT %s, duration FROM media_file WHERE missing=0 AND library_id IN (%s)' % (query_cols, placeholders),
+                            libs,
+                        ).fetchall()
+                except sqlite3.Error:
+                    # 兼容旧库/测试库缺少 duration 列的情况。
+                    with_duration = False
+                    if is_admin:
+                        rows = db.execute(
+                            'SELECT %s FROM media_file WHERE missing=0' % query_cols
+                        ).fetchall()
+                    else:
+                        placeholders = ','.join('?' for _ in libs)
+                        rows = db.execute(
+                            'SELECT %s FROM media_file WHERE missing=0 AND library_id IN (%s)' % (query_cols, placeholders),
+                            libs,
+                        ).fetchall()
                 index = {}
-                for sid, title, artist, album in rows:
+                for row in rows:
+                    if with_duration:
+                        sid, title, artist, album, duration = row
+                    else:
+                        sid, title, artist, album = row
+                        duration = 0
                     t_norm = norm(title)
                     if not t_norm:
                         continue
@@ -660,6 +809,7 @@ def _load_nav_db_index(service, uid):
                         'title': title or '',
                         'artist': artist or '',
                         'album': album or '',
+                        'duration': _as_duration(duration),
                     })
         if not index:
             return None
@@ -685,7 +835,13 @@ def _search_in_index(index, track):
     songs = index.get(t_norm)
     if not songs:
         return None
-    return pick(songs, track.get('title') or '', track.get('artist') or '')
+    return pick(
+        songs,
+        track.get('title') or '',
+        track.get('artist') or '',
+        album=track.get('album') or '',
+        duration=track.get('duration'),
+    )
 
 
 def client_for(service, uid):
@@ -966,14 +1122,20 @@ def _fetch_remote_playlist(url, error_holder=None):
 
 
 def _build_entry_index(entries):
-    """构建已有 Navidrome 歌单曲目的标题→(歌手 token, song_id) 索引，避免重复 search3 并支持保序对齐。"""
+    """构建已有 Navidrome 歌单曲目的标题→候选索引，避免重复 search3 并支持保序对齐。"""
     index = {}
     for entry in entries or []:
         t_norm = norm(entry.get('title'))
         sid = str(entry.get('id') or '').strip()
         if not t_norm or not sid:
             continue
-        index.setdefault(t_norm, []).append((_artist_tokens(entry.get('artist') or ''), sid))
+        index.setdefault(t_norm, []).append({
+            'id': sid,
+            'title': entry.get('title') or '',
+            'artist': entry.get('artist') or '',
+            'album': entry.get('album') or '',
+            'duration': _as_duration(entry.get('duration')),
+        })
     return index
 
 
@@ -981,14 +1143,21 @@ def _find_matching_entry_id(track, entry_index):
     t_norm = norm(track.get('title'))
     if not t_norm or t_norm not in entry_index:
         return None
-    want_artist = norm(track.get('artist') or '')
-    want_tokens = _artist_tokens(track.get('artist') or '')
-    for other_tokens, sid in entry_index[t_norm]:
-        if not want_artist or not other_tokens:
-            return sid
-        if any((wt in ot or ot in wt) for wt in want_tokens for ot in other_tokens):
-            return sid
-    return None
+    candidates = entry_index[t_norm]
+    if candidates and not isinstance(candidates[0], dict):
+        # 兼容旧格式：(artist_tokens, sid)
+        candidates = [
+            {'id': sid, 'title': '', 'artist': '', 'album': '', 'duration': 0.0}
+            for _, sid in candidates
+        ]
+    hit = pick(
+        candidates,
+        track.get('title') or '',
+        track.get('artist') or '',
+        album=track.get('album') or '',
+        duration=track.get('duration'),
+    )
+    return str(hit['id']) if hit else None
 
 
 def _track_already_in_playlist(track, entry_index):

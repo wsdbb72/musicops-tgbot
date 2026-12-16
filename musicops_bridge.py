@@ -712,17 +712,49 @@ def _itunes_artist_name_matches(wanted: str, candidate: str) -> bool:
     for x, y in ((a, b), (b, a)):
         if y.startswith(x) and len(y) > len(x) and y[len(x)] in ' \t-–—(（[/&,，、':
             return True
-    # 简繁转换后长度相同且首字一致、仅个别字不同（如 周杰伦/周杰倫）。
+    # 简繁转换后长度相同且仅个别字不同（如 周杰伦/周杰倫）：仅接受已知简繁字对，
+    # 避免把“林俊杰/林俊峰”“张杰/张宇”这类同姓不同艺人误判为同一人。
     if (
         re.search(r'[\u4e00-\u9fff]', a)
         and re.search(r'[\u4e00-\u9fff]', b)
         and len(a) == len(b)
         and a[0] == b[0]
     ):
-        diff = sum(1 for ch1, ch2 in zip(a, b) if ch1 != ch2)
-        if diff <= max(1, len(a) // 3):
-            return True
+        diffs = [(ch1, ch2) for ch1, ch2 in zip(a, b) if ch1 != ch2]
+        if diffs and all((x, y) in _TRADSIMP_CHAR_PAIRS or (y, x) in _TRADSIMP_CHAR_PAIRS for x, y in diffs):
+            if len(diffs) <= max(1, len(a) // 3):
+                return True
     return False
+
+
+# 常见简繁字形对（仅用于艺人名匹配时容忍简繁差异）。
+_TRADSIMP_CHAR_PAIRS = {
+    ('伦', '倫'), ('杰', '傑'), ('华', '華'), ('东', '東'), ('陈', '陳'), ('张', '張'),
+    ('刘', '劉'), ('杨', '楊'), ('黄', '黃'), ('赵', '趙'), ('吴', '吳'), ('郑', '鄭'),
+    ('冯', '馮'), ('孙', '孫'), ('邓', '鄧'), ('萧', '蕭'), ('叶', '葉'), ('韩', '韓'),
+    ('罗', '羅'), ('谭', '譚'), ('许', '許'), ('谢', '謝'), ('艺', '藝'), ('龙', '龍'),
+    ('凤', '鳳'), ('飞', '飛'), ('云', '雲'), ('韵', '韻'), ('洁', '潔'), ('静', '靜'),
+    ('颖', '穎'), ('涛', '濤'), ('鹏', '鵬'), ('辉', '輝'), ('伟', '偉'), ('强', '強'),
+    ('宪', '憲'), ('庆', '慶'), ('国', '國'), ('爱', '愛'), ('丽', '麗'), ('诗', '詩'),
+    ('语', '語'), ('乐', '樂'), ('阳', '陽'), ('维', '維'), ('兴', '興'), ('达', '達'),
+    ('远', '遠'), ('进', '進'), ('铭', '銘'), ('锋', '鋒'), ('锦', '錦'), ('锐', '銳'),
+    ('钟', '鐘'), ('镇', '鎮'), ('颜', '顏'), ('顾', '顧'), ('韦', '韋'), ('陆', '陸'),
+    ('卢', '盧'), ('蒋', '蔣'), ('苏', '蘇'), ('邹', '鄒'), ('贺', '賀'), ('汤', '湯'),
+    ('毕', '畢'), ('时', '時'), ('齐', '齊'), ('贝', '貝'), ('计', '計'), ('谈', '談'),
+    ('庞', '龐'), ('纪', '紀'), ('项', '項'), ('蓝', '藍'), ('闵', '閔'), ('贾', '賈'),
+    ('娄', '婁'), ('骆', '駱'), ('万', '萬'), ('经', '經'), ('缪', '繆'), ('应', '應'),
+    ('单', '單'), ('诸', '諸'), ('钮', '鈕'), ('龚', '龔'), ('荣', '榮'), ('储', '儲'),
+    ('乌', '烏'), ('车', '車'), ('宫', '宮'), ('宁', '寧'), ('栾', '欒'), ('厉', '厲'),
+    ('蓟', '薊'), ('怀', '懷'), ('从', '從'), ('赖', '賴'), ('蔺', '藺'), ('乔', '喬'),
+    ('阴', '陰'), ('苍', '蒼'), ('双', '雙'), ('闻', '聞'), ('党', '黨'), ('贡', '貢'),
+    ('劳', '勞'), ('郦', '酈'), ('却', '卻'), ('寿', '壽'), ('边', '邊'), ('郏', '郟'),
+    ('农', '農'), ('温', '溫'), ('别', '別'), ('庄', '莊'), ('习', '習'), ('鱼', '魚'),
+    ('终', '終'), ('满', '滿'), ('广', '廣'), ('禄', '祿'), ('阙', '闕'), ('欧', '歐'),
+    ('师', '師'), ('巩', '鞏'), ('厍', '厙'), ('聂', '聶'), ('阚', '闞'), ('简', '簡'),
+    ('饶', '饒'), ('养', '養'), ('须', '須'), ('丰', '豐'), ('关', '關'), ('后', '後'),
+    ('红', '紅'), ('权', '權'), ('盖', '蓋'), ('伟', '偉'), ('纬', '緯'), ('玮', '瑋'),
+    ('莹', '瑩'), ('莺', '鶯'), ('樱', '櫻'), ('晓', '曉'), ('尧', '堯'), ('舜', '舜'),
+}
 
 
 def _fetch_itunes_artist_releases(artist_name: str = '', itunes_artist_id: str = '', max_pages: int = 25, return_meta: bool = False):
@@ -960,6 +992,8 @@ def _fetch_deezer_playlist(url: str, max_tracks: int = 2000):
     tracks = list(tracks_obj.get('data') or [])
     next_url = tracks_obj.get('next')
     pages = 0
+    incomplete = False
+    reason = ''
     while next_url and len(tracks) < max_tracks and pages < 40:
         pages += 1
         try:
@@ -972,12 +1006,18 @@ def _fetch_deezer_playlist(url: str, max_tracks: int = 2000):
                 page_data = json.loads(resp.read().decode('utf-8', 'replace'))
         except Exception as e:
             logger.warning('Deezer 歌单分页拉取中断（已拉取 %d 首）: %s', len(tracks), e)
+            incomplete = True
+            reason = f'Deezer 歌单分页拉取中断（已拉取 {len(tracks)} 首），结果可能不完整'
             break
         page_items = page_data.get('data') or []
         if not page_items:
             break
         tracks.extend(page_items)
         next_url = page_data.get('next')
+    if next_url:
+        incomplete = True
+        if not reason:
+            reason = f'Deezer 歌单超过 {max_tracks} 首上限或分页次数上限，结果可能不完整'
 
     lines = []
     for t in tracks[:max_tracks]:
@@ -987,7 +1027,10 @@ def _fetch_deezer_playlist(url: str, max_tracks: int = 2000):
             lines.append(f'{artist} - {title}')
     if not lines:
         raise MusicOpsError('Deezer 歌单为空或未公开')
-    return {'name': name, 'playlist_id': f'deezer-{pid}', 'lines': lines}
+    return {
+        'name': name, 'playlist_id': f'deezer-{pid}', 'lines': lines,
+        'incomplete': incomplete, 'truncated': incomplete, 'reason': reason,
+    }
 
 
 def _fetch_qobuz_playlist(url: str):
@@ -1061,6 +1104,7 @@ def _save_and_enqueue_lines(
     interval_hours: int,
     complete_album: bool = False,
     tg_id: int = 0,
+    extra_meta: dict = None,
 ):
     saved = _v1(
         '/v1/playlists',
@@ -1216,6 +1260,10 @@ def _save_and_enqueue_lines(
     }
     if sub_error:
         out['subscribe_error'] = sub_error
+    if isinstance(extra_meta, dict):
+        for k, v in extra_meta.items():
+            if v not in (None, ''):
+                out[k] = v
     return out
 
 
@@ -1319,7 +1367,7 @@ def process_playlist(
     complete_album: bool = False,
     tg_id: int = 0,
 ):
-    raw = extract_url(url_or_id)
+    raw = _with_scheme(extract_url(url_or_id))
     if not raw:
         raise MusicOpsError('请提供歌单链接或 ID')
     expanded = expand_short_url(raw)
@@ -1329,7 +1377,9 @@ def process_playlist(
     if plat == 'deezer':
         fb = _fetch_deezer_playlist(expanded)
         return _save_and_enqueue_lines(
-            fb['name'], fb['lines'], 'deezer', subscribe, interval_hours, complete_album=complete_album, tg_id=tg_id
+            fb['name'], fb['lines'], 'deezer', subscribe, interval_hours, complete_album=complete_album, tg_id=tg_id,
+            extra_meta={'complete': not fb.get('incomplete'), 'incomplete': bool(fb.get('incomplete')),
+                        'truncated': bool(fb.get('truncated')), 'reason': fb.get('reason') or ''},
         )
     if plat == 'qobuz':
         fb = _fetch_qobuz_playlist(expanded)
@@ -1497,6 +1547,20 @@ def process_playlist(
     }
     if sub_error:
         out['subscribe_error'] = sub_error
+    declared_body = body.get('track_count') or body.get('count')
+    body_truncated = bool(body.get('truncated') or body.get('incomplete') or body.get('complete') is False)
+    if declared_body and track_count and int(declared_body) > track_count:
+        body_truncated = True
+    if not body_truncated and body.get('state') not in (None, '', 'completed'):
+        body_truncated = True
+    if body_truncated:
+        out['complete'] = False
+        out['incomplete'] = True
+        out['truncated'] = True
+        if body.get('reason'):
+            out['reason'] = str(body.get('reason'))
+    elif body.get('complete') is True:
+        out['complete'] = True
     return out
 
 
@@ -2118,11 +2182,16 @@ def _record_pending_sub_claim(url: str, tg_id: int, pid: str = '') -> str:
         owners = _normalize_owner_ids(cur.get('tg_ids'))
         if uid not in owners:
             owners.append(uid)
+        per_user_pids = cur.get('playlist_ids') if isinstance(cur.get('playlist_ids'), dict) else {}
+        per_user_pids = {str(k): str(v) for k, v in per_user_pids.items() if str(v or '').strip()}
+        if pid:
+            per_user_pids[str(uid)] = pid
         pending[key] = {
             'url': cur.get('url') or u,
             'tg_ids': owners,
             'at': cur.get('at') or now,
             'playlist_id': pid or cur.get('playlist_id') or '',
+            'playlist_ids': per_user_pids,
         }
         mapping[PENDING_CLAIM_KEY] = pending
         return mapping
@@ -2163,10 +2232,15 @@ def _claim_sub_owner(url: str, pid: str, tg_id: int) -> None:
                 if not ((key and k == key) or str(v.get('playlist_id') or '') == pid):
                     continue
                 remaining = [u for u in _normalize_owner_ids(v.get('tg_ids')) if u != uid]
+                per_user_pids = v.get('playlist_ids') if isinstance(v.get('playlist_ids'), dict) else None
+                if isinstance(per_user_pids, dict):
+                    per_user_pids.pop(str(uid), None)
                 if remaining:
                     v['tg_ids'] = remaining
                     if not v.get('playlist_id'):
                         v['playlist_id'] = pid
+                    if isinstance(per_user_pids, dict):
+                        v['playlist_ids'] = per_user_pids
                 else:
                     pending.pop(k, None)
             if pending:
@@ -2278,30 +2352,64 @@ def reconcile_sub_owners(force: bool = False) -> dict:
                 result['kind'] = 'gone'
                 return mapping
             claim = entries[key]
-            pid = str(claim.get('playlist_id') or '').strip()
-            resolved_pid = pid if (pid and pid in remote) else ('' if pid else _match_remote_pid_by_claim(claim, remote))
+            legacy_pid = str(claim.get('playlist_id') or '').strip()
+            per_user_pids = claim.get('playlist_ids') if isinstance(claim.get('playlist_ids'), dict) else {}
+            tg_ids = _normalize_owner_ids(claim.get('tg_ids'))
             try:
                 at = float(claim.get('at') or 0)
             except Exception:
                 at = 0.0
-            if resolved_pid and resolved_pid in remote:
-                owners = _normalize_owner_ids(mapping.get(resolved_pid))
-                missing = [u for u in _normalize_owner_ids(claim.get('tg_ids')) if u not in owners]
-                if missing:
-                    owners.extend(missing)
-                    mapping[resolved_pid] = owners
-                    result['kind'] = 'claimed'
+            if not tg_ids:
+                entries.pop(key, None)
+                result['kind'] = 'dropped'
+            elif not per_user_pids and not legacy_pid:
+                resolved_pid = _match_remote_pid_by_claim(claim, remote)
+                if resolved_pid and resolved_pid in remote:
+                    owners = _normalize_owner_ids(mapping.get(resolved_pid))
+                    missing = [u for u in tg_ids if u not in owners]
+                    if missing:
+                        owners.extend(missing)
+                        mapping[resolved_pid] = owners
+                        result['kind'] = 'claimed'
+                    else:
+                        result['kind'] = 'confirmed'
+                    entries.pop(key, None)
+                elif now - at > PENDING_CLAIM_TTL:
+                    entries.pop(key, None)
+                    result['kind'] = 'dropped'
+                    logger.warning('订阅占位超时仍无法确认，请人工检查远端订阅：%s', claim.get('url'))
+            else:
+                any_claimed = False
+                any_dropped = False
+                keep_pending = False
+                for uid in tg_ids:
+                    pid = str(per_user_pids.get(str(uid)) or '').strip() or legacy_pid
+                    if not pid:
+                        # 同一链接多人并发订阅时，每个人必须认领自己记录的 playlist_id；
+                        # 缺少个人记录且无 legacy pid 时不能猜测归属。
+                        if now - at > PENDING_CLAIM_TTL:
+                            any_dropped = True
+                        else:
+                            keep_pending = True
+                        continue
+                    if pid in remote:
+                        owners = _normalize_owner_ids(mapping.get(pid))
+                        if uid not in owners:
+                            owners.append(uid)
+                            mapping[pid] = owners
+                            any_claimed = True
+                    else:
+                        any_dropped = True
+                if keep_pending:
+                    result['kind'] = 'claimed' if any_claimed else 'skip'
                 else:
-                    result['kind'] = 'confirmed'
-                entries.pop(key, None)
-            elif pid:
-                # 占位带 ID 但远端订阅已不存在：没有可认领的对象
-                entries.pop(key, None)
-                result['kind'] = 'dropped'
-            elif now - at > PENDING_CLAIM_TTL:
-                entries.pop(key, None)
-                result['kind'] = 'dropped'
-                logger.warning('订阅占位超时仍无法确认，请人工检查远端订阅：%s', claim.get('url'))
+                    entries.pop(key, None)
+                    if any_claimed:
+                        result['kind'] = 'claimed'
+                    elif any_dropped:
+                        result['kind'] = 'dropped'
+                    else:
+                        result['kind'] = 'confirmed'
             if entries:
                 mapping[PENDING_CLAIM_KEY] = entries
             else:
@@ -2372,16 +2480,33 @@ def delete_subscription(playlist_id: str, tg_id: int = 0, is_admin: bool = False
     uid = int(tg_id or 0)
     if uid > 0 and not is_admin:
         # 非管理员必须是该订阅的已登记 owner，严禁越权删除无 owner 或他人的订阅；
-        # 若有其他 owner，仅解除当前用户绑定，不删远端；
-        # 若当前用户是最后一个 owner，则先删远端/本地订阅，成功后再移除 owner，避免远端删除失败形成孤儿订阅。
-        current_owners = _normalize_owner_ids(_load_sub_owners().get(pid))
-        if uid not in current_owners:
-            raise MusicOpsError('只能取消你自己的订阅')
-        other_owners = [o for o in current_owners if o != uid]
-        if other_owners:
-            remaining = _remove_sub_owner(pid, tg_id=uid)
+        # 读取/判断/移除同桶 owner 必须在同一个原子更新回调内完成，避免两位 owner 并发取消
+        # 时都看到对方存在、各自只解除自己，最终留下零 owner 的远端孤儿订阅。
+        decision = {'action': 'last', 'remaining': 0}
+
+        def _detach_owner(mapping):
+            if not isinstance(mapping, dict):
+                mapping = {}
+            owners = _normalize_owner_ids(mapping.get(pid))
+            if uid not in owners:
+                decision['action'] = 'forbidden'
+                return mapping
+            remaining = [o for o in owners if o != uid]
             if remaining:
-                return {'ok': True, 'detached': True, 'remaining_owners': len(remaining)}
+                mapping[pid] = remaining
+                decision['action'] = 'detached'
+                decision['remaining'] = len(remaining)
+                return mapping
+            # 确认自己是最后一个 owner：先保留 owner 记录，待远端/本地删除成功后再移除，
+            # 删除失败也不会形成无 owner 订阅。
+            decision['action'] = 'last'
+            return mapping
+
+        _update_json_file(SUB_OWNERS_FILE, dict, _detach_owner)
+        if decision['action'] == 'forbidden':
+            raise MusicOpsError('只能取消你自己的订阅')
+        if decision['action'] == 'detached':
+            return {'ok': True, 'detached': True, 'remaining_owners': decision['remaining']}
     if pid.startswith('mbartist-'):
         _update_json_file(
             ARTIST_MB_SUBS_FILE,
@@ -2427,10 +2552,23 @@ def resolve_playlist(url, platform='auto', poll_seconds=240):
             'album': t.get('album') or '',
             'duration': t.get('duration') or 0,
         })
+    declared = body.get('track_count')
+    truncated = bool(body.get('truncated') or body.get('incomplete') or body.get('complete') is False)
+    reason = str(body.get('reason') or '')
+    if declared and len(targets) < int(declared):
+        truncated = True
+        if not reason:
+            reason = f'MusicOps 歌单声明 {declared} 首，实际只取到 {len(targets)} 首，结果可能不完整'
+    if not truncated and body.get('state') not in (None, '', 'completed'):
+        truncated = True
+        if not reason:
+            reason = 'MusicOps 解析状态未完成：' + str(body.get('state'))
     return {
         'state': 'completed',
-        'complete': True,
-        'reason': '',
+        'complete': not truncated,
+        'incomplete': truncated,
+        'truncated': truncated,
+        'reason': reason,
         'track_count': body.get('track_count') or len(targets),
         'name': body.get('name') or '',
         'playlist_id': body.get('id') or body.get('playlist_id') or '',
@@ -2708,7 +2846,7 @@ def _resolve_album_or_track_url(url: str, kind: str, plat: str):
 
 
 def process_media_url(raw_url: str, subscribe: bool = True, tg_id: int = 0, complete_album: bool = False):
-    url = expand_short_url(extract_url(raw_url))
+    url = expand_short_url(_with_scheme(extract_url(raw_url)))
     plat = detect_platform(url)
     kind = detect_url_kind(url)
     if kind == 'playlist':

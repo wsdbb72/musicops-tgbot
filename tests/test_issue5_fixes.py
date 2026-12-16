@@ -752,7 +752,7 @@ def test_sync_single_subscription_reads_existing_playlist_via_nav_db_without_htt
         """
         CREATE TABLE user (id TEXT PRIMARY KEY, is_admin INTEGER DEFAULT 0);
         CREATE TABLE user_library (user_id TEXT, library_id INTEGER);
-        CREATE TABLE media_file (id TEXT PRIMARY KEY, title TEXT, artist TEXT, album TEXT, missing INTEGER DEFAULT 0, library_id INTEGER DEFAULT 1);
+        CREATE TABLE media_file (id TEXT PRIMARY KEY, title TEXT, artist TEXT, album TEXT, duration REAL DEFAULT 0, missing INTEGER DEFAULT 0, library_id INTEGER DEFAULT 1);
         CREATE TABLE playlist (id TEXT PRIMARY KEY, name TEXT, public INTEGER DEFAULT 0, owner_id TEXT, rules TEXT DEFAULT '');
         CREATE TABLE playlist_tracks (id INTEGER, playlist_id TEXT, media_file_id TEXT);
         INSERT INTO user (id, is_admin) VALUES ('u1', 1);
@@ -817,7 +817,7 @@ def test_load_nav_db_index_prefers_catalog_map_only_for_full_library_users(tmp_p
         CREATE TABLE user (id TEXT PRIMARY KEY, is_admin INTEGER DEFAULT 0);
         CREATE TABLE library (id INTEGER PRIMARY KEY);
         CREATE TABLE user_library (user_id TEXT, library_id INTEGER);
-        CREATE TABLE media_file (id TEXT PRIMARY KEY, title TEXT, artist TEXT, album TEXT, missing INTEGER DEFAULT 0, library_id INTEGER DEFAULT 1);
+        CREATE TABLE media_file (id TEXT PRIMARY KEY, title TEXT, artist TEXT, album TEXT, duration REAL DEFAULT 0, missing INTEGER DEFAULT 0, library_id INTEGER DEFAULT 1);
         INSERT INTO library (id) VALUES (1), (2);
         INSERT INTO user (id, is_admin) VALUES ('u-admin', 1), ('u-full', 0), ('u-part', 0);
         INSERT INTO user_library (user_id, library_id) VALUES ('u-full', 1), ('u-full', 2), ('u-part', 1);

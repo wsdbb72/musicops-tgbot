@@ -142,8 +142,9 @@ class AccountUI:
         key = 'flow:' + str(uid)
         prev = self.state.get(key, allow_expired=True)
         prev_step = prev.get('step', '') if isinstance(prev, dict) else ''
-        if tombstone and prev_step and prev_step != 'closed':
-            # 保留短期 tombstone：成功后/取消后迟到的密码或确认消息只被消费并删除，绝不当成点歌查询。
+        if tombstone and prev_step in ('login_password', 'signup_password', 'signup_confirm'):
+            # 仅密码/确认步骤取消后保留短期 tombstone：迟到的密码或确认消息只被消费一次并删除，
+            # 不会当成点歌查询；普通输入步骤取消后直接清理，避免误吞后续点歌消息。
             self.state.put(key, {'step': 'closed', 'prev_step': prev_step, 'until': time.time() + 120}, ttl=120)
         else:
             self.state.remove(key)
@@ -286,6 +287,9 @@ class AccountUI:
         flow=self.state.get('flow:'+str(uid),allow_expired=True)
         if flow and flow.get('step') == 'closed':
             if time.time() <= float(flow.get('until') or 0):
+                if raw.startswith('/'):
+                    # /song、/queue 等命令始终交给主流程处理，不能被 tombstone 吞掉。
+                    return False
                 url=self.playlist_link(raw)
                 if url:
                     self.start_import(uid,url);return True
@@ -294,9 +298,11 @@ class AccountUI:
                     if msg.get('message_id'):
                         try: self.tg('deleteMessage',chat_id=uid,message_id=msg.get('message_id'))
                         except Exception: pass
-                else:
-                    self.send(uid,'上一次操作已结束，刚才的消息没有作为点歌提交；如需点歌请重新发送「歌手,歌名」。')
-                return True
+                    # 只消费一条迟到消息，之后恢复正常消息处理。
+                    self.clear(uid, tombstone=False)
+                    return True
+                self.clear(uid, tombstone=False)
+                return False
             self.clear(uid, tombstone=False)
             flow=None
         if not flow:
@@ -326,13 +332,13 @@ class AccountUI:
                 self.flow(uid,'signup_password',username=flow['username']);self.send(uid,'密码确认不一致或会话已重启，请重新设置密码。');return True
             self.send(uid,'正在创建普通账号并开通音乐库访问…')
             result=self.client.call(uid,'signup',username=flow['username'],password=password)
-            if result.get('ok'):self.clear(uid);self.render_status(uid,result)
+            if result.get('ok'):self.clear(uid, tombstone=False);self.render_status(uid,result)
             else:
                 self.flow(uid,'signup_password',username=flow['username']);self.error(uid,result)
         elif step=='login_password':
             self.send(uid,'正在验证 Navidrome 登录…')
             result=self.client.call(uid,'login',username=flow['username'],password=entered)
-            if result.get('ok'):self.clear(uid);self.render_status(uid,result)
+            if result.get('ok'):self.clear(uid, tombstone=False);self.render_status(uid,result)
             else:self.error(uid,result)
         elif step=='sub_playlist':
             self.clear(uid, tombstone=False);self.ask_playlist_scope(uid, raw, subscribe=True)
@@ -688,9 +694,11 @@ class AccountUI:
                     'music.youtube.com','youtube.com','youtu.be',
                     'qobuz.com','open.qobuz.com','deezer.com','deezer.page.link','link.deezer.com')
     def playlist_link(self,text):
-        match=re.search(r'https?://[^\s<>]+',text or '')
+        match=re.search(r'(?:https?://)?[A-Za-z0-9.-]+\.[A-Za-z]{2,}[^\s<>]*',text or '')
         if not match:return None
         url=match.group(0)
+        if not re.match(r'^https?://', url, re.I):
+            url='https://'+url
         from urllib.parse import urlparse
         host=(urlparse(url).hostname or '').lower().rstrip('.')
         if not host:return None
@@ -1235,10 +1243,16 @@ class AccountUI:
         name = display_name or added.get('name') or target
         pid = added.get('playlist_id') or ''
         queued = added.get('queued') or 0
+        sub_failed = bool(subscribe) and (added.get('subscribed') is False or bool(added.get('subscribe_error')))
+        header = f'✅ <b>已完成 MusicOps {label}{mode_txt}</b>'
+        if sub_failed:
+            header = f'⚠️ <b>MusicOps {label}已入库，但周期订阅创建失败</b>'
         lines = [
-            f'✅ <b>已完成 MusicOps {label}{mode_txt}</b>',
+            header,
             f'名称：{self._preview(name, 160)}',
         ]
+        if sub_failed:
+            lines.append('订阅未建立原因：' + self.esc(str(added.get('subscribe_error') or '上游未确认订阅')) + '。可稍后重新发送链接重试周期订阅。')
         if pid:
             lines.append(f'ID：<code>{self.esc(pid)}</code>')
         if added.get('track_count'):
@@ -1249,7 +1263,7 @@ class AccountUI:
         else:
             lines.append(f'已进入 MusicOps 下载入库队列（本次入队：{self.esc(queued)} 项），将按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。')
         kb = [[{'text': '📡 查看我的/全部订阅', 'callback_data': 'acct:sub:list'}]]
-        if subscribe and pid:
+        if subscribe and pid and not sub_failed:
             kb.insert(0, [{'text': '🔄 立即再次检查入库', 'callback_data': 'acct:sub:check:' + pid[:48]}])
         is_playlist_media = (kind == 'playlist' and added.get('media_kind', 'playlist') == 'playlist')
         sub_plat = str(added.get('platform') or '')
@@ -1267,7 +1281,7 @@ class AccountUI:
             url = norm_url
             self.send(uid, '📂 正在自动匹配并为你自己绑定的 <b>Navidrome</b> 账号创建/更新私有歌单（仅你可见，<b>Plex</b> 约 5 分钟自动同步）…')
             applied = self.start_import(uid, url, auto_apply=True, skip_auto_fill=True)
-            if subscribe and isinstance(applied, dict) and applied.get('nav_id'):
+            if subscribe and not sub_failed and isinstance(applied, dict) and applied.get('nav_id'):
                 reg = self.client.call(
                     uid, 'playlist_import', stage='register_sync',
                     url=url, playlist_id=pid,

@@ -22,9 +22,20 @@ def plex_xml(url, token, method='GET'):
         return ET.fromstring(response.read())
 
 
+try:
+    from service import norm
+except ImportError:  # 独立运行/测试环境没有顶层 service.py 时使用本地实现
+    import re as _re
+    import unicodedata as _unicodedata
+
+    def norm(value):
+        text = _unicodedata.normalize('NFKC', value or '').lower()
+        text = _re.sub(r'[\(\[\{（【].*?[\)\]\}）】]', ' ', text)
+        return _re.sub(r'[^\w\u4e00-\u9fff]+', '', text)
+
+
 def candidates(nav_users, plex_users):
     """Require a unique 1:1 match strictly by username (never by mutable display name)."""
-    from service import norm
     possibilities = {}
     for user in nav_users:
         uname = norm(user.get('username'))

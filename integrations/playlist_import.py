@@ -1092,12 +1092,15 @@ def parse_via_musicops(url, platform, error_holder=None):
             error_holder.append(str(exc))
         return None
     tracks = normalize_targets(result.get('targets'))
+    declared = result.get('track_count')
+    reason = str(result.get('reason') or '')
+    incomplete = bool(result.get('complete') is False or result.get('incomplete') or result.get('truncated'))
     if not incomplete and declared and len(tracks) < int(declared):
         incomplete = True
-        reason = f'QQ 音乐歌单声明 {declared} 首，实际只取到 {len(tracks)} 首，结果可能不完整'
+        reason = f'MusicOps 歌单声明 {declared} 首，实际只取到 {len(tracks)} 首，结果可能不完整'
     if not tracks:
-        if isinstance(error_holder, list) and result.get('reason'):
-            error_holder.append(str(result.get('reason')))
+        if isinstance(error_holder, list) and reason:
+            error_holder.append(reason)
         return None
     source_id = result.get('playlist_id') or ''
     if not source_id:
@@ -1108,10 +1111,12 @@ def parse_via_musicops(url, platform, error_holder=None):
     return {
         'name': result.get('name') or None,
         'tracks': tracks,
-        'declared': result.get('track_count'),
-        'complete': result.get('complete'),
+        'declared': declared,
+        'complete': not incomplete,
+        'incomplete': incomplete,
+        'truncated': bool(result.get('truncated')) or incomplete,
         'state': result.get('state'),
-        'reason': result.get('reason') or '',
+        'reason': reason,
         'source_id': source_id or str(int(time.time())),
     }
 
@@ -1374,7 +1379,12 @@ def _sync_nav_id_to_sync_store(service, uid, old_nav_id='', new_nav_id='', new_n
                 if rec_plat and rec_sid and _make_import_key(rec_plat, rec_sid) == imp_key:
                     matched = True
             elif want_sid and rec_url and _extract_source_id_from_import_url(rec_url) == want_sid:
-                matched = True
+                # 不同平台的歌单可能使用相同的纯数字 ID（如网易云 playlist?id=123 与 QQ 歌单 123），
+                # 必须同时比对平台，避免把另一条订阅的 nav_pl_id 误改到本次重建的歌单上。
+                rec_plat = platform_of(rec_url)
+                want_plat = platform_of(u) if u else ''
+                if not rec_plat or not want_plat or rec_plat == want_plat:
+                    matched = True
             if matched and str(rec.get('nav_pl_id') or '') != str(new_nav_id):
                 rec['nav_pl_id'] = str(new_nav_id)
                 if new_name:
@@ -1474,7 +1484,7 @@ def _load_nav_playlist_via_db(service, uid, nav_pl_id='', name=''):
                 return {'found': False, 'playlist': None, 'reason': miss_reason}
             pid, pname, pub, _, _ = pl_row
             track_rows = db.execute(
-                'SELECT m.id, m.title, m.artist '
+                'SELECT m.id, m.title, m.artist, m.album, m.duration, m.missing '
                 'FROM playlist_tracks pt '
                 'JOIN media_file m ON m.id = pt.media_file_id '
                 'WHERE pt.playlist_id = ? '
@@ -1488,9 +1498,12 @@ def _load_nav_playlist_via_db(service, uid, nav_pl_id='', name=''):
                     'name': str(pname or ''),
                     'public': bool(pub),
                     'entry': [
-                        {'id': str(sid), 'title': title or '', 'artist': artist or ''}
-                        for sid, title, artist in track_rows
-                        if sid
+                        {
+                            'id': str(sid), 'title': title or '', 'artist': artist or '',
+                            'album': album or '', 'duration': duration or 0,
+                        }
+                        for sid, title, artist, album, duration, missing in track_rows
+                        if sid and not missing
                     ],
                 },
             }
@@ -1648,16 +1661,23 @@ def _sync_single_subscription(service, record):
             create_args = {'name': pl_name, 'songId': first_chunk, 'public': 'false'}
             if playlist_exists and nav_pl_id:
                 create_args['playlistId'] = nav_pl_id
-            res = client.call('createPlaylist', **create_args)
-            created_pl = (res or {}).get('playlist') or {}
-            returned_id = str(created_pl.get('id') or nav_pl_id or '')
-            if not returned_id:
-                raise AccountError('write_failed', 'Navidrome 未确认歌单创建或重写。')
-            nav_pl_id = returned_id
-            for offset in range(WRITE_BATCH_SIZE, len(desired_ids), WRITE_BATCH_SIZE):
-                chunk = desired_ids[offset:offset + WRITE_BATCH_SIZE]
-                if chunk:
-                    client.call('updatePlaylist', playlistId=nav_pl_id, songIdToAdd=chunk)
+            rewrite_existing_id = nav_pl_id if (playlist_exists and nav_pl_id) else ''
+            try:
+                res = client.call('createPlaylist', **create_args)
+                created_pl = (res or {}).get('playlist') or {}
+                returned_id = str(created_pl.get('id') or nav_pl_id or '')
+                if not returned_id:
+                    raise AccountError('write_failed', 'Navidrome 未确认歌单创建或重写。')
+                nav_pl_id = returned_id
+                for offset in range(WRITE_BATCH_SIZE, len(desired_ids), WRITE_BATCH_SIZE):
+                    chunk = desired_ids[offset:offset + WRITE_BATCH_SIZE]
+                    if chunk:
+                        client.call('updatePlaylist', playlistId=nav_pl_id, songIdToAdd=chunk)
+            except Exception:
+                # 首块 createPlaylist(playlistId=...) 已清空旧内容时，分批追加失败不能留下被截断的歌单。
+                if rewrite_existing_id:
+                    _restore_playlist_after_failure(client, rewrite_existing_id, pl_name, existing_ids)
+                raise
             try:
                 client.call('updatePlaylist', playlistId=nav_pl_id, public='false')
             except Exception:
@@ -1675,6 +1695,23 @@ def _sync_single_subscription(service, record):
         'reordered': reordered,
         'nav_count': final_nav_count,
     }
+
+
+def _restore_playlist_after_failure(client, playlist_id, name, original_ids):
+    """歌单被原地重写后，后续分块追加失败时尽量恢复原曲目，避免留下被截断的歌单。"""
+    if not playlist_id or not original_ids:
+        return False
+    try:
+        first = list(original_ids[:WRITE_BATCH_SIZE])
+        client.call('createPlaylist', playlistId=playlist_id, name=name or 'playlist', songId=first, public='false')
+        for offset in range(WRITE_BATCH_SIZE, len(original_ids), WRITE_BATCH_SIZE):
+            chunk = list(original_ids[offset:offset + WRITE_BATCH_SIZE])
+            if chunk:
+                client.call('updatePlaylist', playlistId=playlist_id, songIdToAdd=chunk)
+        return True
+    except Exception as err:
+        logger.warning('歌单重写失败后恢复原曲目失败 %s: %s', playlist_id, err)
+        return False
 
 
 @contextmanager
@@ -2079,18 +2116,37 @@ def apply_stage(service, uid, key, mode, skip_auto_fill=False):
     first_chunk = songs[:WRITE_BATCH_SIZE]
     args = {'name': name, 'songId': first_chunk, 'public': 'false'}
     playlist_id = previous.get('nav_id') if mode == 'overwrite' else None
+    original_entries = []
+    original_name = name
     if playlist_id:
         args['playlistId'] = playlist_id
-    result = client.call('createPlaylist', **args)
-    playlist = (result or {}).get('playlist') or {}
-    new_id = playlist.get('id')
-    if not new_id:
-        raise AccountError('write_failed', 'Navidrome 没有确认歌单写入，请稍后重试。')
+        try:
+            existing_pl = client.call('getPlaylist', id=playlist_id).get('playlist') or {}
+            original_entries = [str(x.get('id')) for x in (existing_pl.get('entry') or []) if x.get('id')]
+            original_name = existing_pl.get('name') or name
+        except Exception:
+            original_entries = []
+    new_id = None
+    try:
+        result = client.call('createPlaylist', **args)
+        playlist = (result or {}).get('playlist') or {}
+        new_id = playlist.get('id')
+        if not new_id:
+            raise AccountError('write_failed', 'Navidrome 没有确认歌单写入，请稍后重试。')
 
-    for offset in range(WRITE_BATCH_SIZE, len(songs), WRITE_BATCH_SIZE):
-        chunk = songs[offset:offset + WRITE_BATCH_SIZE]
-        if chunk:
-            client.call('updatePlaylist', playlistId=new_id, songIdToAdd=chunk)
+        for offset in range(WRITE_BATCH_SIZE, len(songs), WRITE_BATCH_SIZE):
+            chunk = songs[offset:offset + WRITE_BATCH_SIZE]
+            if chunk:
+                client.call('updatePlaylist', playlistId=new_id, songIdToAdd=chunk)
+    except Exception:
+        if playlist_id:
+            _restore_playlist_after_failure(client, playlist_id, original_name, original_entries)
+        elif new_id:
+            try:
+                client.call('deletePlaylist', id=new_id)
+            except Exception as err:
+                logger.warning('清理未写完的新歌单失败 %s: %s', new_id, err)
+        raise
 
     # 显式锁定为「仅创建者可见」：既符合用户预期，也是 library_sync 同步到 Plex 的前提。
     try:

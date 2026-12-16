@@ -214,12 +214,47 @@ class AccountUI:
             text+='\n\n刚接受邀请可能需要几秒生效；重复检查不会重复发送邮件。'
             return reply(text,keyboard=[[{'text':'一键加入 Plex 音乐库' if result.get('specific_join_url') else '前往 Plex 接收邀请','url':result['join_url']}],
                                         [{'text':'已加入，检查绑定','callback_data':'acct:plex_check'}]])
+    def start_direct_dl(self, uid, query=''):
+        raw = (query or '').strip()
+        self.clear(uid, tombstone=False)
+        if not raw:
+            self.flow(uid, 'direct_dl')
+            self.send(uid, '⬇️ <b>Qobuz 直下无损音频（不入库）</b>\n请直接发送歌名或 <code>歌手 歌名</code>，我将从 Qobuz 拉取无损 FLAC 并直接发送到当前对话。\n\n也可以使用 <code>/download 歌手 歌名</code> 一步检索；/cancel 可取消。')
+            return
+        self.handle_direct_dl_query(uid, raw, auto_single=True)
+
+    def handle_direct_dl_query(self, uid, raw, auto_single=False):
+        raw = (raw or '').strip()
+        self.send(uid, f'🔎 正在 Qobuz 检索「{self._preview(raw)}」无损音频…')
+        res = self.client.call(uid, 'musicops_sub', op='qobuz_search', query=raw)
+        if not res.get('ok'):
+            self.error(uid, res); return
+        items = res.get('items') or []
+        if not items:
+            self.send(uid, 'Qobuz 未找到匹配的可用无损曲目，请换个关键词（推荐原版英文/繁体名）重试。'); return
+        if auto_single and len(items) == 1:
+            it = items[0]
+            self.send(uid, f'⏳ 正在从 Qobuz 拉取无损文件：<b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b>，稍候直接发送到当前对话…')
+            res = self.client.call(uid, 'musicops_sub', op='qobuz_dl', track_id=str(it.get('id','')), title=str(it.get('title','')), artist=str(it.get('artist','')))
+            if not res.get('ok'):
+                self.error(uid, res)
+            return
+        batch_id = secrets.token_hex(4)
+        self.state.put(f'qdl-cands:{uid}:{batch_id}', items, ttl=3600)
+        lines = ['⬇️ <b>Qobuz 直下无损文件（不入库，点选后直接发送到当前对话）：</b>']
+        kb = []
+        for i, it in enumerate(items):
+            spec = f'{it.get("bit_depth") or 16}bit/{it.get("sample_rate") or 44.1}kHz'
+            lines.append(f'{i+1}. <b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b> · 《{self.esc(it.get("album",""))}》 [{self.esc(spec)}]')
+            kb.append([{'text': f'⬇️ #{i+1} 直下 {str(it.get("title",""))[:20]} ({spec})', 'callback_data': f'acct:sub:qdl_pick:{i}:{batch_id}'}])
+        self.send(uid, '\n'.join(lines), keyboard=kb)
+
     def handle_message(self,msg):
         entered=msg.get('text') or '';raw=entered.strip();uid=(msg.get('from') or {}).get('id');chat=msg.get('chat') or {};chat_id=chat.get('id')
         if not uid or not raw:return False
         cmd=raw.split(None,1)[0].split('@')[0].lower() if raw.startswith('/') else ''
         args=raw.split(None,1)[1].strip().lower() if len(raw.split(None,1))>1 else ''
-        commands={'/signup','/login','/unbind','/解绑','/sub','/subscribe','/订阅','/status','/bindstatus','/cancel','/services','/daily','/start','/help','/menu','/find','/sync','/health','/stats','/lastfm','/import','/歌单'}
+        commands={'/signup','/login','/unbind','/解绑','/sub','/subscribe','/订阅','/download','/status','/bindstatus','/cancel','/services','/daily','/start','/help','/menu','/find','/sync','/health','/stats','/lastfm','/import','/歌单'}
         if chat.get('type','private')!='private':
             if cmd in commands: self.private_link(chat_id);return True
             return False
@@ -259,6 +294,7 @@ class AccountUI:
                 if cmd=='/help':text+='\n\n'+self.legacy_help
                 text+='\n\n🎵 /lastfm 绑定 Last.fm，同步双端听歌记录、查看个人榜单与喜欢。'
                 text+='\n📡 /sub 订阅歌单或歌手（自动走 MusicOps 无损下载入库）\n🔓 /unbind 解绑 Navidrome 或 Plex 账号'
+                text+='\n⬇️ /download 歌手 歌名：从 Qobuz 直接下载无损文件到当前对话（不入库）'
                 self.send(uid,text,keyboard=self.buttons(status if status.get('ok') else None))
             elif cmd=='/signup': self.start_navi(uid,True)
             elif cmd=='/login':
@@ -270,6 +306,9 @@ class AccountUI:
             elif cmd in ('/sub','/subscribe','/订阅'):
                 raw_args = raw.split(None,1)[1].strip() if len(raw.split(None,1))>1 else ''
                 self.handle_sub_command(uid, raw_args)
+            elif cmd=='/download':
+                raw_args = raw.split(None,1)[1].strip() if len(raw.split(None,1))>1 else ''
+                self.start_direct_dl(uid, raw_args)
             elif cmd in ('/status','/bindstatus'): self.render_status(uid,self.client.call(uid,'status'))
             elif cmd=='/cancel':
                 self.clear(uid);self.client.call(uid,'cancel');self.send(uid,'✅ 已取消当前操作。')
@@ -371,23 +410,7 @@ class AccountUI:
             self.clear(uid, tombstone=False);self.ask_playlist_scope(uid, raw, subscribe=False)
         elif step=='direct_dl':
             self.clear(uid, tombstone=False)
-            self.send(uid, f'🔎 正在 Qobuz 检索「{self._preview(raw)}」无损音频…')
-            res = self.client.call(uid, 'musicops_sub', op='qobuz_search', query=raw)
-            if not res.get('ok'):
-                self.error(uid, res); return True
-            items = res.get('items') or []
-            if not items:
-                self.send(uid, 'Qobuz 未找到匹配的可用无损曲目，请换个关键词（推荐原版英文/繁体名）重试。'); return True
-            batch_id = secrets.token_hex(4)
-            self.state.put(f'qdl-cands:{uid}:{batch_id}', items, ttl=3600)
-            lines = ['⬇️ <b>Qobuz 直下无损文件（不入库，直接发送音频文件）：</b>']
-            kb = []
-            for i, it in enumerate(items):
-                spec = f'{it.get("bit_depth") or 16}bit/{it.get("sample_rate") or 44.1}kHz'
-                lines.append(f'{i+1}. <b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b> · 《{self.esc(it.get("album",""))}》 [{self.esc(spec)}]')
-                kb.append([{'text': f'⬇️ #{i+1} 直下 {str(it.get("title",""))[:20]} ({spec})', 'callback_data': f'acct:sub:qdl_pick:{i}:{batch_id}'}])
-            self.send(uid, '\n'.join(lines), keyboard=kb)
-            return True
+            self.handle_direct_dl_query(uid, raw)
         elif step=='sub_artist':
             self.clear(uid, tombstone=False);self.do_sub_artist_flow(uid, raw, subscribe=True)
         elif step=='once_artist':
@@ -535,8 +558,7 @@ class AccountUI:
                     if reg.get('ok'):
                         self.send(uid, '🔄 已开启该订阅歌单的个人歌单长期自动同步：后续歌单新增及 MusicOps 新入库曲目都将自动增量同步到你的 Navidrome & Plex 私有歌单。')
         elif action=='sub:direct_dl':
-            self.flow(uid, 'direct_dl')
-            self.send(uid, '⬇️ <b>Qobuz 直下无损音频（不入库）</b>\n请发送歌名或 <code>歌手 歌名</code>，我将直接从 Qobuz 拉取无损 FLAC 文件发送给你。\n\n/cancel 可取消。')
+            self.start_direct_dl(uid)
         elif action.startswith('sub:qdl_pick:'):
             parts = action.split(':')
             idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
@@ -1306,6 +1328,7 @@ class AccountUI:
             '<b>快捷命令：</b>',
             '• 单次：<code>/sub once 链接</code> · <code>/sub once artist 歌手</code> · <code>/sub once album 歌手 - 专辑 [年份]</code>',
             '• 订阅：<code>/sub 链接</code> · <code>/sub artist 歌手</code> · <code>/sub album 歌手 - 专辑 [年份]</code>',
+            '• Qobuz 直下：<code>/download 歌手 歌名</code>（直接发送无损文件到当前对话，不入库）',
         ]
         kb = [
             [

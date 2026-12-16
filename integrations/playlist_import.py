@@ -173,6 +173,25 @@ def _artist_tokens(artist: str) -> list:
     return out
 
 
+_COMPILATION_LABELS = {'variousartists', 'variousartist', 'va', '群星', '合辑', '合集'}
+
+
+def _is_compilation_label(value) -> bool:
+    return norm(value or '') in _COMPILATION_LABELS
+
+
+def _is_compilation_song(song) -> bool:
+    """识别合辑候选，避免原专辑行被群星/Various Artists 合辑副本抢占。"""
+    if not isinstance(song, dict):
+        return False
+    if str(song.get('compilation') or '').strip().lower() in ('1', 'true', 'yes'):
+        return True
+    if _is_compilation_label(song.get('album_artist')):
+        return True
+    # catalog-map 对 Plex 合辑条目输出的是专辑艺人（群星 / Various Artists）。
+    return _is_compilation_label(song.get('artist'))
+
+
 def http_json(url, data=None, headers=None, timeout=25):
     request = urllib.request.Request(url, data=data, headers=headers or {})
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -654,7 +673,11 @@ def pick(songs, title, artist, album='', duration=None):
         dur_diff = None
         if want_duration and cand_duration:
             dur_diff = abs(want_duration - cand_duration)
-        ranked.append((index, artist_score, album_score, dur_diff, song))
+        # 目标行明确指定原专辑时，群星/Various Artists 合辑副本排在普通候选之后。
+        compilation_penalty = 0
+        if want_album and cand_album != want_album and _is_compilation_song(song):
+            compilation_penalty = 1
+        ranked.append((index, artist_score, album_score, dur_diff, compilation_penalty, song))
     if not ranked:
         return None
     if want_duration:
@@ -666,17 +689,18 @@ def pick(songs, title, artist, album='', duration=None):
             ranked = close + [item for item in ranked if item[3] is None]
 
     def _rank(item):
-        index, artist_score, album_score, dur_diff, _ = item
+        index, artist_score, album_score, dur_diff, compilation_penalty, _ = item
         return (
             -artist_score,
             -album_score,
+            compilation_penalty,
             0 if dur_diff is not None else 1,
             dur_diff if dur_diff is not None else 0.0,
             index,
         )
 
     ranked.sort(key=_rank)
-    return ranked[0][4]
+    return ranked[0][5]
 
 
 def search_one(client, track):
@@ -789,35 +813,39 @@ def _load_nav_db_index(service, uid):
                 index = _load_catalog_map_index(str(cfg.get('state_dir') or '').strip())
 
             if index is None:
-                query_cols = 'id, title, artist, album'
                 with_duration = True
-                try:
-                    if is_admin:
-                        rows = db.execute(
-                            'SELECT %s, duration FROM media_file WHERE missing=0' % query_cols
-                        ).fetchall()
-                    else:
-                        placeholders = ','.join('?' for _ in libs)
-                        rows = db.execute(
-                            'SELECT %s, duration FROM media_file WHERE missing=0 AND library_id IN (%s)' % (query_cols, placeholders),
-                            libs,
-                        ).fetchall()
-                except sqlite3.Error:
-                    # 兼容旧库/测试库缺少 duration 列的情况。
-                    with_duration = False
-                    if is_admin:
-                        rows = db.execute(
-                            'SELECT %s FROM media_file WHERE missing=0' % query_cols
-                        ).fetchall()
-                    else:
-                        placeholders = ','.join('?' for _ in libs)
-                        rows = db.execute(
-                            'SELECT %s FROM media_file WHERE missing=0 AND library_id IN (%s)' % (query_cols, placeholders),
-                            libs,
-                        ).fetchall()
+                with_compilation = True
+                rows = None
+                modes = (
+                    ('id, title, artist, album, album_artist, compilation, duration', True, True),
+                    ('id, title, artist, album, duration', True, False),
+                    ('id, title, artist, album', False, False),
+                )
+                for query_cols, with_duration, with_compilation in modes:
+                    try:
+                        if is_admin:
+                            rows = db.execute(
+                                'SELECT %s FROM media_file WHERE missing=0' % query_cols
+                            ).fetchall()
+                        else:
+                            placeholders = ','.join('?' for _ in libs)
+                            rows = db.execute(
+                                'SELECT %s FROM media_file WHERE missing=0 AND library_id IN (%s)' % (query_cols, placeholders),
+                                libs,
+                            ).fetchall()
+                        break
+                    except sqlite3.Error:
+                        rows = None
+                        continue
+                if rows is None:
+                    raise sqlite3.Error('media_file 缺少可用字段')
                 index = _NavIndex(complete=True, source='nav_db')
                 for row in rows:
-                    if with_duration:
+                    album_artist = ''
+                    compilation = 0
+                    if with_compilation:
+                        sid, title, artist, album, album_artist, compilation, duration = row
+                    elif with_duration:
                         sid, title, artist, album, duration = row
                     else:
                         sid, title, artist, album = row
@@ -830,6 +858,8 @@ def _load_nav_db_index(service, uid):
                         'title': title or '',
                         'artist': artist or '',
                         'album': album or '',
+                        'album_artist': album_artist or '',
+                        'compilation': compilation or 0,
                         'duration': _as_duration(duration),
                     })
         if not index:
@@ -1607,13 +1637,59 @@ def _sync_single_subscription(service, record):
     existing_ids = [str(x.get('id')) for x in existing_entries if x.get('id')]
     existing_id_set = set(existing_ids)
     entry_index = _build_entry_index(existing_entries)
+    existing_meta_by_id = {}
+    for entry in existing_entries or []:
+        sid = str(entry.get('id') or '').strip()
+        if not sid:
+            continue
+        existing_meta_by_id[sid] = {
+            'id': sid,
+            'title': entry.get('title') or '',
+            'artist': entry.get('artist') or '',
+            'album': entry.get('album') or '',
+            'album_artist': entry.get('album_artist') or '',
+            'compilation': entry.get('compilation') or 0,
+            'duration': _as_duration(entry.get('duration')),
+        }
 
     # 2. 按原歌单严格顺序构造目标序列：已有条目优先复用原 song_id，未命中条目再检索曲库并按原索引回填。
+    #    若已有条目专辑与远端目标不一致（例如先入库了群星合辑版、之后原专辑到库），
+    #    重新在曲库中挑选更合适的原专辑版本，避免旧匹配永久冻结。
+    local_index = None
+
+    def _local_library_index():
+        nonlocal local_index
+        if local_index is None:
+            local_index = _load_nav_db_index(service, nav_uid)
+        return local_index
+
     ordered_slots = [None] * len(remote_tracks)
     missing_indices = []
     missing_tracks = []
+    replaced_existing_ids = set()
     for idx, t in enumerate(remote_tracks):
         matched_sid = _find_matching_entry_id(t, entry_index)
+        if matched_sid:
+            want_album = norm(t.get('album') or '')
+            existing_meta = existing_meta_by_id.get(str(matched_sid)) or {}
+            if want_album and norm(existing_meta.get('album') or '') != want_album:
+                library_index = _local_library_index()
+                if library_index is not None:
+                    candidates = [existing_meta] if existing_meta else []
+                    for candidate in library_index.get(norm(t.get('title') or ''), []) or []:
+                        if str(candidate.get('id') or '') != str(matched_sid):
+                            candidates.append(candidate)
+                    if candidates:
+                        better = pick(
+                            candidates,
+                            t.get('title') or '',
+                            t.get('artist') or '',
+                            album=t.get('album') or '',
+                            duration=t.get('duration'),
+                        )
+                        if better and better.get('id') and str(better.get('id')) != str(matched_sid):
+                            replaced_existing_ids.add(str(matched_sid))
+                            matched_sid = str(better['id'])
         if matched_sid:
             ordered_slots[idx] = matched_sid
         else:
@@ -1621,16 +1697,16 @@ def _sync_single_subscription(service, record):
             missing_tracks.append(t)
 
     if missing_tracks:
-        local_index = _load_nav_db_index(service, nav_uid)
-        hits = _match_tracks_with_index(client, local_index, missing_tracks)
+        hits = _match_tracks_with_index(client, _local_library_index(), missing_tracks)
         for idx, hit in zip(missing_indices, hits):
             if hit and hit.get('id'):
                 ordered_slots[idx] = str(hit['id'])
 
     ordered_remote_ids = [sid for sid in ordered_slots if sid]
     remote_id_set = set(ordered_remote_ids)
-    # 保留用户手动添加到私有歌单但不在原远程歌单匹配结果中的曲目（附加在末尾，不误删）。
-    extra_user_ids = [sid for sid in existing_ids if sid not in remote_id_set]
+    # 保留用户手动添加到私有歌单但不在原远程歌单匹配结果中的曲目（附加在末尾，不误删）；
+    # 被重新匹配替换掉的旧版本不算手动附加，否则同一首歌会同时保留错误版本。
+    extra_user_ids = [sid for sid in existing_ids if sid not in remote_id_set and sid not in replaced_existing_ids]
 
     # 3. 按原顺序结合已有条目按 Plex guid 去重，保证严格保序且无重复条目。
     desired_ids = []

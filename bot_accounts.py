@@ -47,9 +47,25 @@ class State:
         with self.db() as db:
             return [r[0] for r in db.execute('SELECT key FROM kv WHERE key LIKE ? AND (expires=0 OR expires>?) ORDER BY key',(prefix+'%',time.time()))]
     def cleanup(self):
-        # Flow tombstones are retained so a late password is never interpreted as a song query.
+        # 保留未过期行与最近 1 小时内的 closed tombstone；其余过期 flow:% 行物理清理，避免状态库膨胀。
+        now = time.time()
+        cutoff = now - 3600
         with self.db() as db:
-            db.execute("DELETE FROM kv WHERE expires>0 AND expires<? AND key NOT LIKE 'flow:%'", (time.time()-3600,))
+            db.execute("DELETE FROM kv WHERE expires>0 AND expires<? AND key NOT LIKE 'flow:%'", (cutoff,))
+            rows = db.execute(
+                "SELECT key,value,expires FROM kv WHERE key LIKE 'flow:%' AND expires>0 AND expires<?", (now,)
+            ).fetchall()
+            for key, raw, expires in rows:
+                keep = False
+                if float(expires or 0) >= cutoff:
+                    try:
+                        value = json.loads(raw)
+                    except (TypeError, ValueError):
+                        value = None
+                    if isinstance(value, dict) and value.get('step') == 'closed':
+                        keep = float(value.get('until') or expires) >= cutoff
+                if not keep:
+                    db.execute('DELETE FROM kv WHERE key=?', (key,))
 
 class Client:
     def __init__(self):
@@ -65,7 +81,6 @@ class Client:
             return {'ok': False, 'code': 'temporary', 'message': '账号服务暂时未完成，请稍后重试。电台仍可正常收听。'}
 
 class AccountUI:
-    _qr_poll_sem = threading.BoundedSemaphore(16)
     _sync_pl_sem = threading.BoundedSemaphore(8)
     _sync_pl_lock = threading.Lock()
     _sync_pl_running = set()
@@ -225,6 +240,9 @@ class AccountUI:
 
     def handle_direct_dl_query(self, uid, raw, auto_single=False):
         raw = (raw or '').strip()
+        if not self.state.claim_once('qdl-debounce:' + str(uid), ttl=3):
+            self.send(uid, '⏳ 上一条 Qobuz 检索还在处理中，请稍候再试。')
+            return
         self.send(uid, f'🔎 正在 Qobuz 检索「{self._preview(raw)}」无损音频…')
         res = self.client.call(uid, 'musicops_sub', op='qobuz_search', query=raw)
         if not res.get('ok'):
@@ -327,7 +345,9 @@ class AccountUI:
         if flow and flow.get('step') == 'closed':
             if time.time() <= float(flow.get('until') or 0):
                 if raw.startswith('/'):
-                    # /song、/queue 等命令始终交给主流程处理，不能被 tombstone 吞掉。
+                    # /song、/queue 等命令始终交给主流程处理，不能被 tombstone 吞掉；
+                    # 同时立即清理 tombstone，避免后续正常点歌文本仍被当作迟到密码。
+                    self.clear(uid, tombstone=False)
                     return False
                 url=self.playlist_link(raw)
                 if url:
@@ -442,7 +462,25 @@ class AccountUI:
         if action.startswith('pl|'):
             try:_,mode,key=action.split('|',2)
             except ValueError:return True
-            self.apply_import(uid,key,mode);return True
+            once_key='pl-used:'+str(uid)+':'+key+':'+mode
+            if not self.state.claim_once(once_key,ttl=300):
+                self.send(uid,'⏳ 该歌单按钮已处理或正在处理，请勿重复点击。')
+                return True
+            message_id=(cq.get('message') or {}).get('message_id')
+            try:
+                result=self.apply_import(uid,key,mode)
+            except Exception:
+                self.state.remove(once_key)
+                self.error(uid,{'message':'歌单操作暂时未完成，请稍后重试。'})
+                return True
+            if result:
+                if message_id and chat.get('id'):
+                    try:self.tg('editMessageReplyMarkup',chat_id=chat['id'],message_id=message_id,reply_markup={'inline_keyboard':[]})
+                    except Exception:pass
+            else:
+                # 失败/未完成时释放 claim，保留原键盘供用户重试。
+                self.state.remove(once_key)
+            return True
         if action.startswith('lastfm:'):
             callback_id=cq.get('id')
             if callback_id and not self.state.claim_once('lastfm-callback:'+str(uid)+':'+str(callback_id)):return True
@@ -564,14 +602,27 @@ class AccountUI:
             idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
             batch_id = parts[3] if len(parts) > 3 else ''
             state_key = f'qdl-cands:{uid}:{batch_id}' if batch_id else ('qdl-cands:' + str(uid))
+            once_key = f'qdl-pick:{uid}:{batch_id}:{idx}'
+            if not self.state.claim_once(once_key, ttl=300):
+                self.send(uid, '⏳ 该曲目已提交下载，请勿重复点击。')
+                return True
             items = self.state.get(state_key) or []
             if 0 <= idx < len(items):
                 it = items[idx]
                 self.send(uid, f'⏳ 正在从 Qobuz 拉取无损文件：<b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b>，稍候直接发送到聊天窗口…')
                 res = self.client.call(uid, 'musicops_sub', op='qobuz_dl', track_id=str(it.get('id','')), title=str(it.get('title','')), artist=str(it.get('artist','')))
                 if not res.get('ok'):
+                    self.state.remove(once_key)
                     self.error(uid, res)
+                else:
+                    message_id = (cq.get('message') or {}).get('message_id')
+                    if message_id and chat.get('id'):
+                        try:
+                            self.tg('editMessageReplyMarkup', chat_id=chat['id'], message_id=message_id, reply_markup={'inline_keyboard': []})
+                        except Exception:
+                            pass
             else:
+                self.state.remove(once_key)
                 self.send(uid, '⚠️ 该直下列表已过期，请重新检索。')
         elif action.startswith('sub:pl_scope:'):
             parts = action.split(':')
@@ -737,78 +788,12 @@ class AccountUI:
                 return f'https://y.qq.com/n/ryqq/playlist/{raw}'
             return f'https://music.163.com/playlist?id={raw}'
         return raw
-    def send_photo(self,chat_id,data_url,caption=''):
-        """把 MusicOps 返回的 data:image/png;base64 直接当图片发给用户。"""
-        import base64
-        if not data_url or ',' not in data_url:return False
-        try:
-            raw=base64.b64decode(data_url.split(',',1)[1])
-            token=(os.environ.get('TG_TOKEN','') or os.environ.get('MUSIC_TELEGRAM_TOKEN','') or os.environ.get('TELEGRAM_BOT_TOKEN','')).strip()
-            if not token:
-                try:
-                    import musicops_bridge
-                    token=musicops_bridge._read_tg_bot_token()
-                except Exception:
-                    token=''
-            if not token:return False
-            r=requests.post('https://api.telegram.org/bot'+token+'/sendPhoto',
-                            data={'chat_id':chat_id,'caption':caption,'parse_mode':'HTML'},
-                            files={'photo':('login.png',raw,'image/png')},timeout=45)
-            return bool(r.json().get('ok'))
-        except Exception:
-            return False
     def offer_login(self,uid,url,platform):
-        """在 TG 里完成平台登录（扫码 / 粘贴 Cookie），成功后自动重试解析。"""
+        """聊天内扫码/Cookie 登录链路未接入底层实现，统一降级为 MusicOps 网页端登录提示。"""
         label={'netease':'网易云音乐','qqmusic':'QQ 音乐','qishui':'汽水音乐','kugou':'酷狗音乐',
                'kuwo':'酷我音乐','migu':'咪咕音乐','bilibili':'bilibili','applemusic':'Apple Music',
                'spotify':'Spotify','youtube':'YouTube Music'}.get(platform,platform)
-        poll_key=f'qr-poll:{uid}:{platform}'
-        if not self.state.claim_once(poll_key,ttl=240):
-            self.send(uid,'⏳ 已有进行中的 <b>'+self.esc(label)+'</b> 扫码登录，请扫描刚才的二维码，或稍候重试。')
-            return
-        claim_token = secrets.token_hex(8)
-        self.state.put(poll_key, claim_token, ttl=240)
-        def _release_claim():
-            if self.state.get(poll_key, allow_expired=True) == claim_token:
-                self.state.remove(poll_key)
-        if not self._qr_poll_sem.acquire(blocking=False):
-            _release_claim()
-            self.send(uid,'⏳ 当前扫码登录请求较多，请稍候片刻再重试。')
-            return
-        result=self.client.call(uid,'playlist_import',stage='qr_create',platform=platform)
-        if not result.get('ok'):
-            self._qr_poll_sem.release()
-            _release_claim()
-            self.send(uid,'这个歌单需要登录 <b>'+self.esc(label)+'</b>，但没能生成登录二维码：\n'
-                          +self.esc(result.get('message') or '平台暂不支持扫码')+
-                          '\n\n可以先在 MusicOps 网页端完成登录，再回来发链接。')
-            return
-        caption='请用 <b>'+self.esc(label)+'</b> App 扫码登录'
-        if result.get('url'):caption+='\n或点开：'+self.esc(result.get('url'))
-        if not self.send_photo(uid,result.get('image'),caption):
-            self.send(uid,'登录二维码已生成，但发送图片失败。可以先在 MusicOps 网页端登录。')
-        session=result.get('session_id') or ''
-        def poll():
-            try:
-                for _ in range(90):
-                    time.sleep(2)
-                    try:
-                        q=self.client.call(uid,'playlist_import',stage='qr_poll',platform=platform,session=session)
-                    except Exception:
-                        continue
-                    if not q.get('ok'):continue
-                    status=(q.get('status') or '').lower()
-                    if q.get('saved') or status in ('ok','success','confirmed'):
-                        _release_claim()
-                        self.send(uid,'✅ '+self.esc(label)+' 登录成功，继续解析歌单…')
-                        self.start_import(uid,url);return
-                    if status in ('expired','failed','cancelled'):
-                        self.send(uid,'登录已失效，请重新发一次歌单链接。');return
-                self.send(uid,'登录等待超时，请重新发一次歌单链接。')
-            finally:
-                _release_claim()
-                self._qr_poll_sem.release()
-        threading.Thread(target=poll,daemon=True).start()
+        self.send(uid,'这个歌单需要登录 <b>'+self.esc(label)+'</b>。当前版本暂不支持在聊天内扫码或粘贴 Cookie 登录，请先在 MusicOps 网页端登录对应平台，再回来重新发送歌单链接。')
     def start_import(self,uid,url,auto_apply=False,skip_auto_fill=False):
         self.send(uid,'🎧 正在解析歌单…')
         result=self.client.call(uid,'playlist_import',stage='parse',url=url)
@@ -910,20 +895,26 @@ class AccountUI:
             return self.tg('editMessageText',chat_id=uid,message_id=message_id,text=text,parse_mode='HTML',reply_markup={'inline_keyboard':keyboard})
         return self.send(uid,text,keyboard=keyboard)
     def apply_import(self,uid,key,mode,skip_auto_fill=False):
-        if mode=='cancel':return self.send(uid,'已取消，这次歌单没有改动。')
+        if mode=='cancel':
+            self.send(uid,'已取消，这次歌单没有改动。')
+            return {'ok':True,'cancelled':True}
         if mode=='ingest':
             self.send(uid,'正在把缺失曲目提交到 MusicOps 入库…')
             result=self.client.call(uid,'playlist_import',stage='ingest',key=key)
-            if not result.get('ok'):return self.error(uid,result)
+            if not result.get('ok'):
+                self.error(uid,result)
+                return False
             self.send(uid,'✅ 已提交 <b>'+str(result.get('submitted',0))+'</b> 首到 MusicOps\n\n'
                           'MusicOps 会按它自己的流程搜索音源 → 下载 → 整理入库。\n'
                           '入库完成后重新发一次歌单链接，就能把这几首也放进歌单。',
                       keyboard=[[{'text':'查看我的歌单同步','callback_data':'acct:sync'}]])
-            return
+            return {'ok':True,'submitted':int(result.get('submitted',0) or 0)}
         self.send(uid,'正在写入你绑定的 Navidrome 私有歌单…')
         apply_mode='overwrite' if mode in ('over','overwrite') else 'new'
         result=self.client.call(uid,'playlist_import',stage='apply',mode=apply_mode,key=key,skip_auto_fill=bool(skip_auto_fill))
-        if not result.get('ok'):return self.error(uid,result)
+        if not result.get('ok'):
+            self.error(uid,result)
+            return False
         verb='覆盖' if result.get('mode')=='overwrite' else '创建'
         extra=''
         if result.get('deduped'):

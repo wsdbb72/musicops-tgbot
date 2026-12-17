@@ -9,6 +9,7 @@ import urllib.parse
 from pathlib import Path
 from activity import Activity
 from daily import Client, account_for, accounts, save_state
+from playlist_import import load_catalog_map_cached
 
 
 LOG = logging.getLogger('account_extras')
@@ -253,13 +254,7 @@ def dispatch(service, tg, action, data):
             if not query:
                 raise AccountError('invalid', '用法：/find 歌名或歌手，只查找，不会点歌。')
             songs = client.call('search3', query=query, songCount=5, artistCount=0, albumCount=0).get('searchResult3', {}).get('song', [])
-        map_path = Path(cfg['state_dir']) / 'catalog-map.json'
-        projection = {}
-        if map_path.exists():
-            try:
-                projection = json.loads(map_path.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                projection = {}
+        projection = load_catalog_map_cached(cfg.get('state_dir', ''))
         nav_tracks = projection.get('nav_tracks') if isinstance(projection, dict) else {}
         if not isinstance(nav_tracks, dict):
             nav_tracks = {}
@@ -268,6 +263,8 @@ def dispatch(service, tg, action, data):
             machine = service.gateway.machine()
         except Exception:
             LOG.warning('Plex machine id unavailable during %s; returning Navidrome links only', action)
+        nav_base = str(cfg.get('nav_public_url') or cfg.get('nav_url') or 'http://127.0.0.1:4533').strip().rstrip('/')
+        plex_base = str(cfg.get('plex_public_url') or cfg.get('plex_url') or '').strip().rstrip('/')
         results = []
         for song in songs:
             n = song['id']
@@ -275,9 +272,9 @@ def dispatch(service, tg, action, data):
             album = song.get('albumId')
             links = {}
             if album:
-                links['navi'] = 'https://mnavi.julao.de/app/#/album/' + urllib.parse.quote(album, safe='') + '/show'
-            if p and machine:
-                links['plex'] = 'https://mplex.julao.de/web/index.html#!/server/' + urllib.parse.quote(str(machine), safe='') + '/details?key=' + urllib.parse.quote('/library/metadata/' + str(p), safe='')
+                links['navi'] = nav_base + '/app/#/album/' + urllib.parse.quote(album, safe='') + '/show'
+            if p and machine and plex_base:
+                links['plex'] = plex_base + '/web/index.html#!/server/' + urllib.parse.quote(str(machine), safe='') + '/details?key=' + urllib.parse.quote('/library/metadata/' + str(p), safe='')
             results.append({'title': song.get('title', ''), 'artist': song.get('artist', ''), 'album': song.get('album', ''), 'links': links})
         return {'songs': results}
     if not service.status(tg, validate=True)['ready']:

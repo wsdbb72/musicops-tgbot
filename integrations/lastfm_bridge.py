@@ -18,6 +18,8 @@ from daily import account_for, accounts, Client, save_state
 LOG = logging.getLogger('lastfm-bridge')
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS = set()
+_API_RATE_LOCK = threading.Lock()
+_API_LAST_REQUEST = 0.0
 
 
 class APIError(Exception):
@@ -100,10 +102,13 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             db.close()
 
     def api(self, method, session=None, **params):
-        delay = 0.4 - (time.monotonic() - getattr(self, '_last_request', 0))
-        if delay > 0:
-            time.sleep(delay)
-        self._last_request = time.monotonic()
+        global _API_LAST_REQUEST
+        # 模块级锁 + 上次请求时间：跨实例/跨线程共享 0.4s 限流，避免每次新建 Bridge 后绕过限流。
+        with _API_RATE_LOCK:
+            delay = 0.4 - (time.monotonic() - _API_LAST_REQUEST)
+            if delay > 0:
+                time.sleep(delay)
+            _API_LAST_REQUEST = time.monotonic()
         values = {'method': method, 'api_key': self.config['lastfm_api_key'], **params}
         if session:
             values['sk'] = session
@@ -269,21 +274,40 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                 return False
             return bool(nav.execute("SELECT 1 FROM user_props WHERE user_id=? AND key='LastFMSessionKey' AND value!=''", (uid,)).fetchone())
 
+    def native_uids(self):
+        with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as nav:
+            if not nav.execute("SELECT 1 FROM sqlite_master WHERE name='user_props'").fetchone():
+                return set()
+            return {r[0] for r in nav.execute("SELECT DISTINCT user_id FROM user_props WHERE key='LastFMSessionKey' AND value!=''")}
+
     def deliver(self):
+        # Navidrome 原生 scrobbler 已接管的账号不能由桥接重复提交；旧记录若每 15 分钟回到队列，
+        # 会占满每批 20 条名额，把其他账号真实待提交的听歌日志永久饿死。
+        natives = self.native_uids()
+        if natives:
+            with self.db() as db:
+                db.execute(
+                    "UPDATE outbox SET state='native',error='native_scrobbler_active',next=0 "
+                    "WHERE state IN ('pending','uncertain') AND uid IN (" + ','.join('?' for _ in natives) + ")",
+                    tuple(sorted(natives)),
+                )
         with self.db() as db:
             rows = [dict(r) for r in db.execute(
                 "SELECT * FROM outbox WHERE state IN ('pending','uncertain') AND next<=? ORDER BY stamp LIMIT 20",
                 (time.time(),),
             )]
+        native_cache = {}
         for row in rows:
             user = self.user(row['uid'])
             if not user:
                 with self.db() as db:
                     db.execute('DELETE FROM outbox WHERE id=?', (row['id'],))
                 continue
-            if self.native_linked(row['uid']):
+            if row['uid'] not in native_cache:
+                native_cache[row['uid']] = self.native_linked(row['uid'])
+            if native_cache[row['uid']]:
                 with self.db() as db:
-                    db.execute("UPDATE outbox SET next=?,error='native_scrobbler_active' WHERE id=?", (time.time() + 900, row['id']))
+                    db.execute("UPDATE outbox SET state='native',error='native_scrobbler_active' WHERE id=?", (row['id'],))
                 continue
             with self.db() as db:
                 claimed = db.execute(
@@ -295,18 +319,27 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             song = json.loads(row['track'])
             try:
                 # Also prevents a client/native scrobbler from double submitting.
-                recent = self.api(
-                    'user.getRecentTracks',
-                    user=user['name'],
-                    limit=50,
-                    **{'from': row['stamp'] - 2, 'to': row['stamp'] + 2},
-                )
-                exists = any(
-                    int(t.get('date', {}).get('uts', 0)) == row['stamp']
-                    and norm(t.get('name')) == norm(song['track'])
-                    and norm(t.get('artist', {}).get('#text')) == norm(song['artist'])
-                    for t in items(recent.get('recenttracks', {}).get('track'))
-                )
+                recent = None
+                try:
+                    recent = self.api(
+                        'user.getRecentTracks',
+                        user=user['name'],
+                        limit=50,
+                        **{'from': row['stamp'] - 2, 'to': row['stamp'] + 2},
+                    )
+                except APIError as error:
+                    # Last.fm 已将 user.getRecentTracks 改为 Pro 专属(错误 33)；查重不可用时直接提交，
+                    # 不能让一个可选的查重步骤把全部听歌日志永久卡在队列里。
+                    if error.code != 33:
+                        raise
+                exists = False
+                if recent is not None:
+                    exists = any(
+                        int(t.get('date', {}).get('uts', 0)) == row['stamp']
+                        and norm(t.get('name')) == norm(song['track'])
+                        and norm(t.get('artist', {}).get('#text')) == norm(song['artist'])
+                        for t in items(recent.get('recenttracks', {}).get('track'))
+                    )
                 if exists:
                     state = 'already_present'
                 else:
@@ -335,7 +368,7 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         cutoff = time.time() - self.OUTBOX_RETENTION_SECONDS
         with self.db() as db:
             db.execute(
-                "DELETE FROM outbox WHERE state IN ('done','sent','already_present','ignored','failed') AND stamp<?",
+                "DELETE FROM outbox WHERE state IN ('done','sent','already_present','ignored','failed','native') AND stamp<?",
                 (cutoff,),
             )
 
@@ -515,6 +548,22 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                 db.execute('INSERT OR REPLACE INTO kv VALUES(?,?)', (storage, json.dumps({'local': target, 'remote': target})))
             changed += 1
 
+    def local_recent(self, uid, name, limit=10):
+        # Last.fm 的 user.getRecentTracks 已要求 Pro，最近播放改用本地 Navidrome 听歌记录。
+        try:
+            with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as nav:
+                rows = nav.execute(
+                    'SELECT m.title, m.artist FROM scrobbles s JOIN media_file m ON m.id=s.media_file_id '
+                    'WHERE s.user_id=? ORDER BY s.submission_time DESC, s.id DESC LIMIT ?',
+                    (uid, limit),
+                ).fetchall()
+        except Exception:
+            return None
+        lines = ['Last.fm · ' + name + ' · 最近播放（本地听歌记录）']
+        for i, (title, artist) in enumerate(rows, 1):
+            lines.append(str(i) + '. ' + str(title or '') + (' · ' + str(artist) if artist else ''))
+        return '\n'.join(lines) if len(lines) > 1 else lines[0] + '\n暂无记录。'
+
     def dashboard(self, uid, view='status'):
         user = self.user(uid)
         if not user:
@@ -535,6 +584,10 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             }
             warning = '\n检测到 Navidrome 自带 Last.fm 授权，本桥已暂停重复提交；请只保留一条记录提交路径。' if self.native_linked(uid) else ''
             return 'Last.fm：' + user['name'] + '\n正在播放约30秒检查；听歌记录通过现有 Plex → Navidrome 同步后提交。\n喜欢每15分钟分批双向同步，首次合并。\n提交状态：' + ('；'.join(labels.get(k, k) + ' ' + str(v) for k, v in s['deliveries'].items()) or '等待授权后的新增播放') + '\n只同步授权后的真实新增记录，不按历史播放次数补造记录。' + warning
+        if view == 'recent':
+            local = self.local_recent(uid, user['name'])
+            if local is not None:
+                return local
         methods = {
             'recent': ('user.getRecentTracks', 'recenttracks', 'track'),
             'tracks': ('user.getTopTracks', 'toptracks', 'track'),

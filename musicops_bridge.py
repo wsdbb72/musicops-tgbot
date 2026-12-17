@@ -681,14 +681,58 @@ def _save_mb_artist_subs(rows):
     _save_json_file(ARTIST_MB_SUBS_FILE, rows)
 
 
+_MB_MIN_INTERVAL = 1.0
+_MB_CACHE_TTL = 300.0
+_MB_CACHE_MAX = 256
+_MB_BACKOFF_SECONDS = 5.0
+_MB_LOCK = threading.Lock()
+_MB_GUARD = threading.Lock()
+_MB_LAST_REQUEST = 0.0
+_MB_BACKOFF_UNTIL = 0.0
+_MB_CACHE = {}
+
+
 def _mb_get(path, params):
-    url = 'https://musicbrainz.org/ws/2/' + path + '?' + urllib.parse.urlencode({**params, 'fmt': 'json'})
+    """MusicBrainz 查询：进程级节流（约 1 req/s）+ 短期缓存 + 失败退避。"""
+    global _MB_LAST_REQUEST, _MB_BACKOFF_UNTIL
+    cache_key = (path, tuple(sorted((str(k), str(v)) for k, v in (params or {}).items())))
+    now = time.monotonic()
+    with _MB_GUARD:
+        cached = _MB_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return cached[1]
+        if now < _MB_BACKOFF_UNTIL:
+            raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
+    url = 'https://musicbrainz.org/ws/2/' + path + '?' + urllib.parse.urlencode({**(params or {}), 'fmt': 'json'})
     req = urllib.request.Request(url, headers={'User-Agent': 'MusicOpsBot/1.0 (https://github.com/wsdbb72/MusicOps)'})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode('utf-8', 'replace'))
-    except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError) as e:
-        raise MusicOpsError(f'MusicBrainz 查询失败：{e}')
+    with _MB_LOCK:
+        now = time.monotonic()
+        with _MB_GUARD:
+            cached = _MB_CACHE.get(cache_key)
+            if cached and cached[0] > now:
+                return cached[1]
+            if now < _MB_BACKOFF_UNTIL:
+                raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
+        wait = _MB_MIN_INTERVAL - (now - _MB_LAST_REQUEST)
+        if wait > 0:
+            time.sleep(wait)
+        _MB_LAST_REQUEST = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode('utf-8', 'replace'))
+        except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError) as e:
+            with _MB_GUARD:
+                _MB_BACKOFF_UNTIL = time.monotonic() + _MB_BACKOFF_SECONDS
+            raise MusicOpsError(f'MusicBrainz 查询失败：{e}')
+    with _MB_GUARD:
+        if len(_MB_CACHE) >= _MB_CACHE_MAX:
+            expired = [k for k, v in _MB_CACHE.items() if v[0] <= time.monotonic()]
+            for k in expired:
+                _MB_CACHE.pop(k, None)
+            while len(_MB_CACHE) >= _MB_CACHE_MAX:
+                _MB_CACHE.pop(next(iter(_MB_CACHE)))
+        _MB_CACHE[cache_key] = (time.monotonic() + _MB_CACHE_TTL, data)
+    return data
 
 
 def _itunes_countries_for(text: str):
@@ -1096,6 +1140,18 @@ def _extract_queued_count(enq: dict, fallback: int = 0) -> int:
     return fallback
 
 
+def _ascii_save_name(platform: str, remote_id: str, display_name: str) -> str:
+    """为兜底保存生成 MusicOps playlistSlug 可接受的 ASCII 唯一名，避免中文名 400 与同名覆盖。"""
+    plat = re.sub(r'[^a-z0-9]+', '', str(platform or 'playlist').lower()) or 'playlist'
+    rid = re.sub(r'[^a-z0-9]+', '', str(remote_id or '').lower())
+    if rid:
+        suffix = f'{plat}_{rid}'
+    else:
+        digest = hashlib.sha1(f'{plat}:{display_name or ""}'.encode('utf-8')).hexdigest()[:10]
+        suffix = f'{plat}_{digest}'
+    return ('fb_' + suffix)[:64]
+
+
 def _save_and_enqueue_lines(
     name: str,
     lines: list,
@@ -1105,11 +1161,14 @@ def _save_and_enqueue_lines(
     complete_album: bool = False,
     tg_id: int = 0,
     extra_meta: dict = None,
+    remote_id: str = '',
+    subscribe_remote: bool = False,
 ):
+    save_name = _ascii_save_name(plat, remote_id, name)
     saved = _v1(
         '/v1/playlists',
         {
-            'name': name,
+            'name': save_name,
             'content': '\n'.join(lines),
             'text_order': 'artist-title',
         },
@@ -1162,15 +1221,16 @@ def _save_and_enqueue_lines(
         # 先写占位（已知 playlist_id），再建远端订阅；中途退出也能对账补回 owner
         _record_pending_sub_claim('', tg_id, pid=pid)
         try:
-            _v1(
-                '/v1/subscriptions',
-                {
-                    'playlist_id': pid,
-                    'interval_hours': max(1, min(168, int(interval_hours or 6))),
-                    'include_existing': False,
-                },
-                timeout=30,
-            )
+            sub_payload = {
+                'playlist_id': pid,
+                'interval_hours': max(1, min(168, int(interval_hours or 6))),
+                'include_existing': False,
+            }
+            # 仅明确支持远端刷新的平台传 platform/remote_id；Deezer/Qobuz 兜底保持静态订阅语义。
+            if subscribe_remote and plat and remote_id:
+                sub_payload['platform'] = str(plat)
+                sub_payload['remote_id'] = str(remote_id)
+            _v1('/v1/subscriptions', sub_payload, timeout=30)
             _claim_sub_owner('', pid, tg_id)
             sub_ok = True
         except MusicOpsError as e:
@@ -1378,13 +1438,15 @@ def process_playlist(
         fb = _fetch_deezer_playlist(expanded)
         return _save_and_enqueue_lines(
             fb['name'], fb['lines'], 'deezer', subscribe, interval_hours, complete_album=complete_album, tg_id=tg_id,
+            remote_id=str(fb.get('playlist_id') or ''),
             extra_meta={'complete': not fb.get('incomplete'), 'incomplete': bool(fb.get('incomplete')),
                         'truncated': bool(fb.get('truncated')), 'reason': fb.get('reason') or ''},
         )
     if plat == 'qobuz':
         fb = _fetch_qobuz_playlist(expanded)
         return _save_and_enqueue_lines(
-            fb['name'], fb['lines'], 'qobuz', subscribe, interval_hours, complete_album=complete_album, tg_id=tg_id
+            fb['name'], fb['lines'], 'qobuz', subscribe, interval_hours, complete_album=complete_album, tg_id=tg_id,
+            remote_id=str(fb.get('playlist_id') or ''),
         )
     if subscribe:
         # 建远端订阅前先写占位，进程中途退出也能在对账时补回 owner
@@ -1414,7 +1476,8 @@ def process_playlist(
         # 汽水音乐 HTML _ROUTER_DATA 兜底：保存为歌单并触发入库
         fb = _fetch_qishui_fallback(expanded)
         return _save_and_enqueue_lines(
-            fb['name'], fb['lines'], 'qishui', subscribe, interval_hours, complete_album=complete_album, tg_id=tg_id
+            fb['name'], fb['lines'], 'qishui', subscribe, interval_hours, complete_album=complete_album, tg_id=tg_id,
+            remote_id=str(fb.get('playlist_id') or ''), subscribe_remote=True,
         )
 
     playlist_id = body.get('id') or body.get('playlist_id') or ''
@@ -1931,25 +1994,36 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
         except Exception:
             pass
 
-    # 2. Deezer Search API 补充
+    # 2. Deezer Search API 补充（发行年份详情并发补齐，避免串行 N+1 拖慢交互）
     if len(out) < limit:
         try:
             params = urllib.parse.urlencode({'q': full_q, 'limit': '8'})
             req = urllib.request.Request('https://api.deezer.com/search/album?' + params, headers={'User-Agent': UA})
             with urllib.request.urlopen(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode('utf-8', 'replace'))
-            for item in (data.get('data') or [])[:limit]:
+            dz_items = (data.get('data') or [])[:limit]
+
+            def _deezer_year(item):
+                yr = str(item.get('release_date') or '')[:4]
                 did = item.get('id', '')
-                yr = ''
-                if did:
-                    try:
-                        dreq = urllib.request.Request(f'https://api.deezer.com/album/{did}', headers={'User-Agent': UA})
-                        with urllib.request.urlopen(dreq, timeout=4) as dresp:
-                            dd = json.loads(dresp.read().decode('utf-8', 'replace'))
-                            yr = str(dd.get('release_date') or '')[:4]
-                    except Exception:
-                        pass
-                _add(f"deezer-{did}", (item.get('artist') or {}).get('name'), item.get('title'), yr, item.get('nb_tracks'), '')
+                if yr or not did:
+                    return yr
+                try:
+                    dreq = urllib.request.Request(f'https://api.deezer.com/album/{did}', headers={'User-Agent': UA})
+                    with urllib.request.urlopen(dreq, timeout=4) as dresp:
+                        dd = json.loads(dresp.read().decode('utf-8', 'replace'))
+                        return str(dd.get('release_date') or '')[:4]
+                except Exception:
+                    return ''
+
+            if dz_items:
+                with ThreadPoolExecutor(max_workers=min(4, len(dz_items))) as pool:
+                    years = list(pool.map(_deezer_year, dz_items))
+            else:
+                years = []
+            for item, yr in zip(dz_items, years):
+                did = item.get('id', '')
+                _add(f'deezer-{did}', (item.get('artist') or {}).get('name'), item.get('title'), yr, item.get('nb_tracks'), '')
         except Exception:
             pass
 
@@ -1963,13 +2037,7 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
     if year and re.fullmatch(r'\d{4}', year):
         parts.append(f'date:{year}*')
     try:
-        params = urllib.parse.urlencode({'query': ' AND '.join(parts), 'fmt': 'json', 'limit': '8'})
-        req = urllib.request.Request(
-            'https://musicbrainz.org/ws/2/release/?' + params,
-            headers={'User-Agent': 'MusicOpsBot/1.0 (https://github.com/wsdbb72/MusicOps)'},
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode('utf-8', 'replace'))
+        data = _mb_get('release/', {'query': ' AND '.join(parts), 'limit': '8'})
         for rel in (data.get('releases') or []):
             credits = rel.get('artist-credit') or []
             art_name = ''.join(
@@ -3112,8 +3180,6 @@ def _send_tg_audio_file(chat_id: int, file_path: str, title: str, performer: str
     token = _read_tg_bot_token()
     if not token:
         raise RuntimeError('missing MUSIC_TELEGRAM_TOKEN')
-    with open(file_path, 'rb') as fp:
-        audio_bytes = fp.read()
     ext = os.path.splitext(file_path)[1].lower()
     ctype = 'audio/mpeg' if ext == '.mp3' else ('audio/flac' if ext == '.flac' else 'application/octet-stream')
     fields = {
@@ -3122,31 +3188,52 @@ def _send_tg_audio_file(chat_id: int, file_path: str, title: str, performer: str
         'performer': performer or 'Unknown',
         'caption': caption or '',
     }
-    body, content_type = _build_multipart_form_data(
-        fields=fields,
-        files={'audio': (os.path.basename(file_path), audio_bytes, ctype)},
-    )
-    req = urllib.request.Request(
-        f'https://api.telegram.org/bot{token}/sendAudio',
-        data=body,
-        headers={
-            'Content-Type': content_type,
-            'Content-Length': str(len(body)),
-        },
-        method='POST',
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            raw = resp.read().decode('utf-8', 'replace')
-            res = json.loads(raw) if raw.strip() else {}
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode('utf-8', 'replace')
+    # 将 multipart 写入临时文件并分块拷贝音频，避免整文件与请求体同时驻留内存。
+    boundary = '----MusicOpsBoundary' + uuid.uuid4().hex
+    with tempfile.TemporaryFile() as body_fp:
+        for k, v in fields.items():
+            safe_key = str(k).replace('\r', '').replace('\n', '').replace('"', '')
+            body_fp.write(f'--{boundary}\r\n'.encode('ascii'))
+            body_fp.write(f'Content-Disposition: form-data; name="{safe_key}"\r\n\r\n'.encode('utf-8'))
+            body_fp.write(str(v if v is not None else '').encode('utf-8'))
+            body_fp.write(b'\r\n')
+        safe_fname = os.path.basename(str(file_path or 'audio.flac')).replace('\r', '').replace('\n', '').replace('"', '_')
+        body_fp.write(f'--{boundary}\r\n'.encode('ascii'))
+        body_fp.write(
+            f'Content-Disposition: form-data; name="audio"; filename="{safe_fname}"\r\n'.encode('utf-8')
+        )
+        body_fp.write(f'Content-Type: {ctype}\r\n\r\n'.encode('ascii'))
+        with open(file_path, 'rb') as src:
+            while True:
+                chunk = src.read(64 * 1024)
+                if not chunk:
+                    break
+                body_fp.write(chunk)
+        body_fp.write(b'\r\n')
+        body_fp.write(f'--{boundary}--\r\n'.encode('ascii'))
+        body_size = body_fp.tell()
+        body_fp.seek(0)
+        req = urllib.request.Request(
+            f'https://api.telegram.org/bot{token}/sendAudio',
+            data=body_fp,
+            headers={
+                'Content-Type': f'multipart/form-data; boundary={boundary}',
+                'Content-Length': str(body_size),
+            },
+            method='POST',
+        )
         try:
-            err_body = json.loads(raw)
-            desc = err_body.get('description') or f'HTTP {e.code}'
-        except Exception:
-            desc = f'HTTP {e.code}'
-        raise RuntimeError(desc)
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                raw = resp.read().decode('utf-8', 'replace')
+                res = json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode('utf-8', 'replace')
+            try:
+                err_body = json.loads(raw)
+                desc = err_body.get('description') or f'HTTP {e.code}'
+            except Exception:
+                desc = f'HTTP {e.code}'
+            raise RuntimeError(desc)
     if not res.get('ok'):
         raise RuntimeError(res.get('description') or 'Telegram sendAudio failed')
     return True
@@ -3185,46 +3272,75 @@ def _sanitize_log_value(val, max_len: int = 200) -> str:
     return re.sub(r'[\r\n\x00-\x1f\x7f]+', ' ', str(val or '')).strip()[:max_len]
 
 
+_QDL_SEM = threading.BoundedSemaphore(2)
+_QDL_MAX_HD_BYTES = 48 * 1024 * 1024
+_QDL_MAX_BYTES = 49 * 1024 * 1024
+
+
+def _qobuz_download_to_file(url: str, part_path: str, max_bytes: int):
+    """流式下载 Qobuz 直下文件到磁盘，超限提前中止；返回 (headers, bytes_written, too_large)。"""
+    req = urllib.request.Request(url, headers={'Authorization': _auth()})
+    total = 0
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        hdrs = dict(resp.headers.items())
+        cl = resp.headers.get('Content-Length')
+        if cl and str(cl).strip().isdigit() and int(str(cl).strip()) > max_bytes:
+            return hdrs, int(str(cl).strip()), True
+        with open(part_path, 'wb') as f:
+            while True:
+                chunk = resp.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return hdrs, total, True
+                f.write(chunk)
+    return hdrs, total, False
+
+
 def qobuz_direct_send_async(chat_id: int, track_id: str, title: str = '', artist: str = ''):
     """后台通过 MusicOps /v1/qobuz/direct-download 拉取无损文件并直接发送到 TG（不走入库流程）。"""
     if not _read_tg_bot_token():
         raise MusicOpsError('未配置 Telegram Bot Token（MUSIC_TELEGRAM_TOKEN / TG_TOKEN），无法直发音频文件，请联系管理员配置。')
+    if not _QDL_SEM.acquire(blocking=False):
+        raise MusicOpsError('当前 Qobuz 直下任务较多，请稍候再试。')
 
     def _worker():
         try:
-            # 优先 Hi-Res (27)，若超过 TG 50MB 限制自动回退 16bit FLAC (6)
-            chosen_fmt = 27
-            raw = b''
-            hdrs = {}
-            for fmt_id in (27, 6):
-                url = BASE.rstrip('/') + '/v1/qobuz/direct-download?' + urllib.parse.urlencode({'track_id': track_id, 'format_id': str(fmt_id)})
-                req = urllib.request.Request(url, headers={'Authorization': _auth()})
-                with urllib.request.urlopen(req, timeout=120) as resp:
-                    raw = resp.read()
-                    hdrs = dict(resp.headers.items())
-                chosen_fmt = fmt_id
-                if len(raw) <= 48 * 1024 * 1024:
-                    break
-            if not raw:
-                _send_tg_text(chat_id, '❌ Qobuz 下载返回空文件，请稍后重试。')
-                return
-            if len(raw) > 49 * 1024 * 1024:
-                esc_artist = html.escape(str(artist or ''))
-                esc_title = html.escape(str(title or ''))
-                _send_tg_text(
-                    chat_id,
-                    f'⚠️ <b>{esc_artist} - {esc_title}</b> 无损文件体积 {len(raw)/1024/1024:.1f} MB 超过 Telegram Bot 50MB 单文件上限，请改用直链接口下载。',
-                )
-                return
             safe_name = re.sub(r'[\\/:*?"<>|]+', '_', f'{artist} - {title}'.strip(' -') or f'qobuz-{track_id}')[:100]
-            ext = '.mp3' if 'mpeg' in str(hdrs.get('Content-Type', '')).lower() else '.flac'
             with tempfile.TemporaryDirectory(prefix='qdl_') as tmp_dir:
+                chosen_fmt = 27
+                size = 0
+                hdrs = {}
+                part_path = os.path.join(tmp_dir, 'download.part')
+                # 优先 Hi-Res (27)，超过 TG 50MB 限制自动回退 16bit FLAC (6)；全程流式落盘。
+                for fmt_id in (27, 6):
+                    limit = _QDL_MAX_HD_BYTES if fmt_id == 27 else _QDL_MAX_BYTES
+                    url = _resolve_base_url() + '/v1/qobuz/direct-download?' + urllib.parse.urlencode(
+                        {'track_id': track_id, 'format_id': str(fmt_id)}
+                    )
+                    hdrs, size, too_large = _qobuz_download_to_file(url, part_path, limit)
+                    chosen_fmt = fmt_id
+                    if too_large and fmt_id == 27:
+                        continue
+                    break
+                if size <= 0:
+                    _send_tg_text(chat_id, '❌ Qobuz 下载返回空文件，请稍后重试。')
+                    return
+                if size > _QDL_MAX_BYTES:
+                    esc_artist = html.escape(str(artist or ''))
+                    esc_title = html.escape(str(title or ''))
+                    _send_tg_text(
+                        chat_id,
+                        f'⚠️ <b>{esc_artist} - {esc_title}</b> 无损文件体积 {size/1024/1024:.1f} MB 超过 Telegram Bot 50MB 单文件上限，请改用直链接口下载。',
+                    )
+                    return
+                ext = '.mp3' if 'mpeg' in str(hdrs.get('Content-Type', '')).lower() else '.flac'
                 named_path = os.path.join(tmp_dir, safe_name + ext)
-                with open(named_path, 'wb') as f:
-                    f.write(raw)
+                os.replace(part_path, named_path)
                 bd = hdrs.get('X-MusicOps-Bit-Depth') or ('24' if chosen_fmt == 27 else '16')
                 sr = hdrs.get('X-MusicOps-Sample-Rate') or '44.1'
-                cap = f'⬇️ Qobuz 直下（未入库） · {bd}bit/{sr}kHz · {len(raw)/1024/1024:.1f} MB'
+                cap = f'⬇️ Qobuz 直下（未入库） · {bd}bit/{sr}kHz · {size/1024/1024:.1f} MB'
                 _send_tg_audio_file(chat_id, named_path, title or safe_name, artist or 'Qobuz', caption=cap)
         except Exception as e:
             logger.warning(
@@ -3233,6 +3349,12 @@ def qobuz_direct_send_async(chat_id: int, track_id: str, title: str = '', artist
                 _sanitize_log_value(e, 300),
             )
             _send_tg_text(chat_id, f'❌ Qobuz 直下失败：{html.escape(str(e))}')
+        finally:
+            _QDL_SEM.release()
 
-    threading.Thread(target=_worker, daemon=True).start()
+    try:
+        threading.Thread(target=_worker, daemon=True).start()
+    except Exception:
+        _QDL_SEM.release()
+        raise
     return {'ok': True, 'queued': True}

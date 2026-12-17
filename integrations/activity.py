@@ -3,6 +3,7 @@ import contextlib
 import datetime as dt
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -17,6 +18,28 @@ class Activity:
     RADIO_WRITING_TIMEOUT = 600  # 10 分钟内未确认写入则转 uncertain，防止队头阻塞
     ALERT_COOLDOWN = 21600       # 同一告警 6 小时内最多发一次（原 30 分钟过于频繁）
     ALERT_MIN_DURATION = 600     # 告警持续不足 10 分钟：静默恢复，不发「已恢复」
+
+    # 告警/恢复没有用户上下文，必须投递到管理员私聊；chat=0 会被 Telegram 拒绝并永久卡死。
+    DEFAULT_ADMIN_CHAT = 5097154800
+
+    def admin_chat(self):
+        raw = self.config.get('admin_tg_ids')
+        if raw in (None, '', []):
+            raw = self.config.get('admin_tg_id')
+        if raw in (None, '', []):
+            raw = os.environ.get('ADMIN_TG_ID')
+        if isinstance(raw, (list, tuple, set)):
+            candidates = list(raw)
+        else:
+            candidates = str(raw or '').replace(',', ' ').replace(';', ' ').split()
+        for item in candidates:
+            try:
+                value = int(str(item).strip())
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return value
+        return self.DEFAULT_ADMIN_CHAT
 
     def __init__(self, config):
         self.config = config
@@ -230,7 +253,7 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
             slot = int(now // self.ALERT_COOLDOWN)
             incident = row['opened'] if row else now
             delivery = 'alert:' + key + ':' + str(int(incident * 1000)) + ':' + str(slot)
-            db.execute("INSERT OR IGNORE INTO deliveries VALUES(?,?,?,'pending',?,?)", (delivery, 0, '⚠️ 音乐服务告警\n' + text, now, now))
+            db.execute("INSERT OR IGNORE INTO deliveries VALUES(?,?,?,'pending',?,?)", (delivery, self.admin_chat(), '⚠️ 音乐服务告警\n' + text, now, now))
 
     def recovered(self, key, text, notify=True):
         duration = 0.0
@@ -248,7 +271,7 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
             db.execute('DELETE FROM journal WHERE id=?', ('alert-timeout-cnt:' + key,))
         # 抖动恢复（<10 分钟）不通知，避免「告警→恢复」成对刷屏
         if notify and duration >= self.ALERT_MIN_DURATION and row['last_sent'] >= row['opened']:
-            self.queue('recovery:' + key + ':' + str(int(time.time())), 0, '✅ 音乐服务已恢复\n' + text)
+            self.queue('recovery:' + key + ':' + str(int(time.time())), self.admin_chat(), '✅ 音乐服务已恢复\n' + text)
 
 
 def peak_slot(rows):

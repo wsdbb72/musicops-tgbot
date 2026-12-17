@@ -31,26 +31,23 @@ def test_p2_1_sanitize_log_value_strips_newlines():
     assert cleaned.startswith('12345')
 
 
-def test_p2_2_qr_poll_claim_token_and_semaphore(tmp_path):
+def test_p2_2_qr_login_dead_path_degrades_to_web_login(tmp_path):
     import bot_accounts as ba
 
     state = ba.State(filename=str(tmp_path / 'bot.sqlite'))
     sent = []
+    calls = []
 
     class DummyClient:
         def call(self, uid, action, **data):
-            if data.get('stage') == 'qr_create':
-                return {'ok': True, 'session_id': 's1', 'image': '', 'url': ''}
-            return {'ok': True, 'status': 'expired'}
+            calls.append((action, data))
+            return {'ok': True}
 
     ui = ba.AccountUI(lambda uid, text, **kw: sent.append((uid, text)), lambda *a, **k: None, 'bot', '', state=state, client=DummyClient())
-    # 占满全部信号量后应直接拒绝并提示繁忙
-    sem = threading.BoundedSemaphore(1)
-    sem.acquire()
-    ui._qr_poll_sem = sem
+    # 底层扫码/Cookie 接口未接入：直接降级为网页端登录提示，不再发 qr_create/qr_poll 请求。
     ui.offer_login(1001, 'https://music.163.com/playlist?id=1', 'netease')
-    assert any('请求较多' in t for _, t in sent)
-    # 被拒绝后 claim 应已释放
+    assert any('网页端' in t and '登录' in t for _, t in sent)
+    assert not calls
     assert state.get('qr-poll:1001:netease') is None
 
 

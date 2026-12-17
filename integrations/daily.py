@@ -65,10 +65,38 @@ class Client:
         return result
 
 
+def _user_library_scope(config, user_id):
+    """返回 (是否不受限, 可访问的 library_id 列表)；管理员不受限，缺失权限表时兼容为不受限。"""
+    with closing(sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as db:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'user_library' not in tables:
+            return True, None
+        if 'user' in tables:
+            row = db.execute('SELECT is_admin FROM user WHERE id=?', (str(user_id),)).fetchone()
+            if row is not None and row[0]:
+                return True, None
+        libs = [r[0] for r in db.execute('SELECT library_id FROM user_library WHERE user_id=?', (str(user_id),))]
+        return False, libs
+
+
+def _allowed_media_ids(config, user_id):
+    """按 Navidrome user_library 权限返回用户可访问的 media_file.id 集合；受限无权限时返回空集。"""
+    unrestricted, libs = _user_library_scope(config, user_id)
+    if unrestricted:
+        return None
+    if not libs:
+        return set()
+    placeholders = ','.join('?' for _ in libs)
+    with closing(sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as db:
+        return {str(r[0]) for r in db.execute(
+            'SELECT id FROM media_file WHERE missing=0 AND library_id IN (%s)' % placeholders, libs
+        )}
+
+
 class LastFM:
-    def __init__(self, config, username, password):
+    def __init__(self, config, username, password, allowed_ids=None):
         self.config = config
-        self.allowed_ids = None
+        self.allowed_ids = {str(x) for x in allowed_ids} if allowed_ids is not None else None
         self.key = config.get('lastfm_api_key')
         plugin_key_present = False
         with closing(sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True)) as db:
@@ -101,6 +129,8 @@ class LastFM:
             columns = {r[1] for r in db.execute('PRAGMA table_info(media_file)')}
             mbid_col = 'mbz_recording_id' if 'mbz_recording_id' in columns else "''"
             for row in db.execute('SELECT id,title,artist,' + mbid_col + ',bit_rate FROM media_file WHERE missing=0'):
+                if self.allowed_ids is not None and str(row[0]) not in self.allowed_ids:
+                    continue
                 song = {'id': row[0], 'title': row[1], 'artist': row[2], 'musicBrainzId': row[3], 'bitRate': row[4] or 0}
                 self.by_id[row[0]] = song
                 self.by_name[(self.normalize(row[1]), self.normalize(row[2]))].append(song)
@@ -138,13 +168,16 @@ class LastFM:
         if projection.exists():
             mapped = json.loads(projection.read_text(encoding='utf-8'))
             for nav_id, plex_id in mapped.get('nav_tracks', {}).items():
-                song, plex_song = self.by_id.get(nav_id), mapped.get('items', {}).get(plex_id, {})
+                if self.allowed_ids is not None and str(nav_id) not in self.allowed_ids:
+                    continue
+                nav_key = nav_id if nav_id in self.by_id else (str(nav_id) if str(nav_id) in self.by_id else None)
+                song, plex_song = (self.by_id.get(nav_key), mapped.get('items', {}).get(plex_id, {})) if nav_key is not None else (None, {})
                 title, artist = plex_song.get('title'), plex_song.get('artist')
                 if song and title and artist and '\ufffd' not in title + artist:
                     if self.generic_artist(artist):
                         artist = song['artist']  # A compilation's album artist is not the track performer.
                     self.by_name[(self.normalize(title), self.normalize(artist))].append(song)
-                    self.by_artist[self.normalize(artist)].add(nav_id)
+                    self.by_artist[self.normalize(artist)].add(nav_key)
                     song['seed_title'], song['seed_artist'] = title, artist
 
     @staticmethod
@@ -213,7 +246,7 @@ class LastFM:
             name = artist.get('name', '') if isinstance(artist, dict) else artist
             options = self.by_mbid.get(track.get('mbid')) or self.by_name.get((self.normalize(track.get('name')), self.normalize(name)), [])
             if self.allowed_ids is not None:
-                options = [song for song in options if song['id'] in self.allowed_ids]
+                options = [song for song in options if str(song['id']) in self.allowed_ids]
             # Different editions of one matching recording use the best available local bit rate.
             if options:
                 matches.append(max(options, key=lambda s: s['bitRate']))
@@ -258,12 +291,15 @@ class LastFM:
         for name in artists[:8]:
             if self.generic_artist(name):
                 continue
-            songs = sorted(self.by_artist[name])
+            songs = sorted(sid for sid in self.by_artist[name]
+                           if self.allowed_ids is None or str(sid) in self.allowed_ids)
+            if not songs:
+                continue
             matches.extend(self.artist_recommendations(songs[0]))
             if len(choose(matches, {})) >= 30:
                 break
         if not matches:
-            pool = [s for s in self.by_id.values() if self.allowed_ids is None or s['id'] in self.allowed_ids]
+            pool = [s for s in self.by_id.values() if self.allowed_ids is None or str(s['id']) in self.allowed_ids]
             rng.shuffle(pool)
             matches = pool[:120]
         return matches
@@ -307,27 +343,49 @@ def accounts(config):
 
 
 def seeds_for(config, user_id, day):
+    unrestricted, libs = _user_library_scope(config, user_id)
+    allowed_ids = None if unrestricted else _allowed_media_ids(config, user_id)
+    lib_params = ()
+    if unrestricted:
+        rights = ''
+    elif libs:
+        placeholders = ','.join('?' for _ in libs)
+        rights = ' AND m.library_id IN (%s)' % placeholders
+        lib_params = tuple(libs)
+    else:
+        rights = ' AND 1=0'
     with closing(sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as db:
-        history = {r[0]: r[1] for r in db.execute(
-            "SELECT item_id,play_count FROM annotation WHERE user_id=? AND item_type='media_file'", (user_id,))}
+        history = {}
+        for item_id, play_count in db.execute(
+                "SELECT item_id,play_count FROM annotation WHERE user_id=? AND item_type='media_file'", (user_id,)):
+            if allowed_ids is None or str(item_id) in allowed_ids:
+                history[item_id] = play_count
         rows = db.execute(
             'SELECT m.id,m.artist,a.starred,a.play_count,a.play_date FROM annotation a '
-            'JOIN media_file m ON m.id=a.item_id WHERE a.user_id=? AND m.missing=0 '
-            'AND (a.starred=1 OR a.play_count>0) '
-            'ORDER BY a.starred DESC,a.play_date DESC,a.play_count DESC LIMIT 80', (user_id,)).fetchall()
+            'JOIN media_file m ON m.id=a.item_id WHERE a.user_id=? AND m.missing=0 ' + rights +
+            ' AND (a.starred=1 OR a.play_count>0) '
+            'ORDER BY a.starred DESC,a.play_date DESC,a.play_count DESC LIMIT 80', (user_id, *lib_params)).fetchall()
         signals_path = Path(config['state_dir']) / 'plex-user-signals.json'
         plex_signals = json.loads(signals_path.read_text(encoding='utf-8')).get(user_id, {}) if signals_path.exists() else {}
         local_ids = {r[0] for r in rows}
         for song_id, signal in sorted(plex_signals.items(), key=lambda p: p[1].get('time', 0), reverse=True)[:80]:
+            if allowed_ids is not None and str(song_id) not in allowed_ids:
+                continue
             history[song_id] = max(history.get(song_id, 0), int(signal.get('count') or 0))
             if song_id not in local_ids:
-                found = db.execute('SELECT id,artist,0,0,NULL FROM media_file WHERE id=? AND missing=0', (song_id,)).fetchone()
+                found = db.execute(
+                    'SELECT id,artist,0,0,NULL FROM media_file m WHERE id=? AND missing=0' + rights,
+                    (song_id, *lib_params),
+                ).fetchone()
                 if found:
                     rows.append(found)
         personalized = bool(rows)
         if not rows:
             # Cold start uses the shared catalogue only, never another user's history.
-            rows = db.execute('SELECT id,artist,0,0,NULL FROM media_file WHERE missing=0 ORDER BY id').fetchall()
+            rows = db.execute(
+                'SELECT m.id,m.artist,0,0,NULL FROM media_file m WHERE m.missing=0' + rights + ' ORDER BY m.id',
+                lib_params,
+            ).fetchall()
     rng = random.Random(hashlib.sha256((day + ':' + user_id).encode()).digest())
     rng.shuffle(rows)
     seen, seeds = set(), []
@@ -404,10 +462,20 @@ def run(config, force=False, user_filter=None):
         client = Client(config.get('nav_url', 'http://127.0.0.1:4533'), username, password)
         try:
             seeds, history, personalized = seeds_for(config, user_id, day)
-            if lastfm is None:
-                lastfm = LastFM(config, username, password)
+            # 先按用户 Navidrome 音乐库权限过滤；绑定 Plex 时再与 Plex 投影集合取交集。
+            allowed_ids = _allowed_media_ids(config, user_id)
             filter_plex = bool(user_id in bound_users and plex_songs)
-            lastfm.allowed_ids = plex_songs if filter_plex else None
+            if filter_plex:
+                plex_allowed = {str(x) for x in plex_songs}
+                allowed_ids = plex_allowed if allowed_ids is None else (allowed_ids & plex_allowed)
+
+            def _allowed_only(songs):
+                if allowed_ids is None:
+                    return songs
+                return [song for song in songs if str(song.get('id')) in allowed_ids]
+
+            lastfm = LastFM(config, username, password, allowed_ids=allowed_ids)
+            lastfm.allowed_ids = allowed_ids
             if (Path(config['state_dir']) / 'lastfm.sqlite').exists():
                 try:
                     from lastfm_bridge import Bridge
@@ -424,21 +492,17 @@ def run(config, force=False, user_filter=None):
             candidates = []
             for seed in seeds:
                 candidates.extend(lastfm.similar(seed))
-            if filter_plex:
-                candidates = [song for song in candidates if song['id'] in plex_songs]
+            candidates = _allowed_only(candidates)
             songs = choose(candidates, history)
             if len(songs) < 30:
                 for seed in seeds:
                     candidates.extend(lastfm.artist_recommendations(seed))
-                    if filter_plex:
-                        candidates = [song for song in candidates if song['id'] in plex_songs]
+                    candidates = _allowed_only(candidates)
                     songs = choose(candidates, history)
                     if len(songs) >= 30:
                         break
             if not songs:
-                candidates = lastfm.cold_start(user_id, day)
-                if filter_plex:
-                    candidates = [song for song in candidates if song['id'] in plex_songs]
+                candidates = _allowed_only(lastfm.cold_start(user_id, day))
                 songs = choose(candidates, history)
                 personalized = False
             if not songs:

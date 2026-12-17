@@ -69,6 +69,8 @@ _AUTO_FILL_INFLIGHT = set()
 _NAV_DB_INDEX_GUARD = threading.Lock()
 _NAV_DB_INDEX_CACHE = {}  # (nav_db, uid) -> (expire_monotonic, index)
 _NAV_DB_INDEX_TTL = 30.0
+_CATALOG_MAP_GUARD = threading.Lock()
+_CATALOG_MAP_CACHE = {}  # resolved path -> (mtime_ns, size, parsed dict)
 
 
 class AccountError(Exception):
@@ -730,6 +732,34 @@ class _NavIndex(dict):
         self.unmapped = int(unmapped or 0)
 
 
+def load_catalog_map_cached(state_dir):
+    """共享缓存 catalog-map.json 解析结果（按 mtime_ns/size 失效，锁保护），避免热路径重复全量解析。"""
+    if not state_dir:
+        return {}
+    path = Path(state_dir) / 'catalog-map.json'
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    key = str(path.resolve())
+    signature = (st.st_mtime_ns, st.st_size)
+    with _CATALOG_MAP_GUARD:
+        cached = _CATALOG_MAP_CACHE.get(key)
+        if cached and cached[0] == signature[0] and cached[1] == signature[1]:
+            return cached[2]
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        data = {}
+    with _CATALOG_MAP_GUARD:
+        if len(_CATALOG_MAP_CACHE) >= 8 and key not in _CATALOG_MAP_CACHE:
+            _CATALOG_MAP_CACHE.pop(next(iter(_CATALOG_MAP_CACHE)))
+        _CATALOG_MAP_CACHE[key] = (signature[0], signature[1], data)
+    return data
+
+
 def _load_catalog_map_index(state_dir: str):
     """优先从轻量 state_dir/catalog-map.json 构建全库标题索引，避免扫描数百万字歌词的大体积 navidrome.db。"""
     if not state_dir:
@@ -738,7 +768,9 @@ def _load_catalog_map_index(state_dir: str):
     if not catalog_path.exists():
         return None
     try:
-        data = json.loads(catalog_path.read_text(encoding='utf-8'))
+        data = load_catalog_map_cached(state_dir)
+        if not data:
+            return None
         nav_tracks = data.get('nav_tracks') or {}
         items = data.get('items') or {}
         if not isinstance(nav_tracks, dict) or not isinstance(items, dict):
@@ -1931,18 +1963,11 @@ def parse_stage(service, uid, url):
     errors = []
     platform, origin, playlist = _fetch_remote_playlist(url, error_holder=errors)
     if not playlist:
-        import musicops_bridge
-        engine_source = getattr(musicops_bridge, 'ENGINE_SOURCE', {}) or {}
-        qr_create_fn = getattr(musicops_bridge, 'engine_qr_create', None)
-        if platform in engine_source and callable(qr_create_fn):
-            raise AccountError(
-                'need_login:' + platform,
-                '这个歌单需要先登录平台账号，登录后可继续解析。',
-            )
+        # 仓库内未接入 MusicOps 扫码/Cookie 底层接口，统一引导用户在网页端完成平台登录。
         if any(_error_indicates_login_required(e) for e in errors):
             raise AccountError(
                 'login_required',
-                '该歌单需要平台登录权限或为私有歌单，请先在 MusicOps 网页端配置对应平台 Cookie，或将歌单设为公开后重试。',
+                '该歌单需要平台登录权限或为私有歌单，请先在 MusicOps 网页端登录对应平台，或将歌单设为公开后重试。',
             )
         raise AccountError(
             'parse_failed',
@@ -2135,9 +2160,8 @@ def dedupe_by_plex(config, song_ids):
     path = Path(config.get('state_dir', '')) / 'catalog-map.json'
     if not path.exists():
         return song_ids, 0
-    try:
-        projection = json.loads(path.read_text(encoding='utf-8'))
-    except Exception:
+    projection = load_catalog_map_cached(config.get('state_dir', ''))
+    if not projection:
         return song_ids, 0
     nav_tracks = projection.get('nav_tracks') or {}
     items = projection.get('items') or {}
@@ -2197,11 +2221,29 @@ def apply_stage(service, uid, key, mode, skip_auto_fill=False):
     if playlist_id:
         args['playlistId'] = playlist_id
         try:
-            existing_pl = client.call('getPlaylist', id=playlist_id).get('playlist') or {}
+            resp = client.call('getPlaylist', id=playlist_id) or {}
+            existing_pl = (resp.get('playlist') if isinstance(resp, dict) else None) or {}
+        except Exception as err:
+            msg = str(err).lower()
+            if any(tok in msg for tok in ('not found', 'code=70', 'code":70', 'does not exist')):
+                # 已确认原歌单不存在：按新建处理，避免把 stale nav_id 继续传给 createPlaylist。
+                existing_pl = {}
+                playlist_id = None
+                args.pop('playlistId', None)
+            else:
+                raise AccountError('temporary', '读取原歌单失败，为保护原歌单内容已中止覆盖，请稍后重试。') from err
+        if playlist_id:
+            if not existing_pl:
+                raise AccountError('temporary', '读取原歌单失败，为保护原歌单内容已中止覆盖，请稍后重试。')
+            if existing_pl.get('public'):
+                raise AccountError('forbidden', '原歌单是公开歌单，不能覆盖；请改选生成新歌单。')
+            if existing_pl.get('isSmart') or str(existing_pl.get('rules') or '').strip():
+                raise AccountError('forbidden', '原歌单是智能歌单，不能覆盖；请改选生成新歌单。')
+            owner = str(existing_pl.get('owner') or '').strip()
+            if owner and owner != uid_str:
+                raise AccountError('forbidden', '原歌单不属于当前账号，不能覆盖；请改选生成新歌单。')
             original_entries = [str(x.get('id')) for x in (existing_pl.get('entry') or []) if x.get('id')]
             original_name = existing_pl.get('name') or name
-        except Exception:
-            original_entries = []
     new_id = None
     try:
         result = client.call('createPlaylist', **args)
@@ -2362,56 +2404,6 @@ def ingest_stage(service, uid, key):
     }
 
 
-def qr_create_stage(platform):
-    """转发生成平台登录二维码（若底层 bridge 未实现则友好提示在网页端登录）。"""
-    import musicops_bridge
-    fn = getattr(musicops_bridge, 'engine_qr_create', None)
-    if not callable(fn):
-        raise AccountError('unsupported', '当前版本暂不支持聊天内扫码/Cookie 登录，请直接在 MusicOps 网页端完成登录。')
-    try:
-        result = fn(platform)
-    except Exception as error:
-        raise AccountError('qr_failed', str(error)[:160])
-    return {
-        'image': result.get('image') or '',
-        'session_id': result.get('session_id') or '',
-        'url': result.get('url') or '',
-        'platform': platform,
-    }
-
-
-def qr_poll_stage(platform, session_id):
-    """转发扫码状态查询（若底层 bridge 未实现则友好提示在网页端登录）。"""
-    import musicops_bridge
-    fn = getattr(musicops_bridge, 'engine_qr_poll', None)
-    if not callable(fn):
-        raise AccountError('unsupported', '当前版本暂不支持聊天内扫码/Cookie 登录，请直接在 MusicOps 网页端完成登录。')
-    try:
-        result = fn(platform, session_id)
-    except Exception as error:
-        raise AccountError('poll_failed', str(error)[:160])
-    return {
-        'status': result.get('status') or '',
-        'saved': bool(result.get('saved')),
-        'message': result.get('message') or '',
-    }
-
-
-def cookie_stage(platform, cookie):
-    """粘贴 Cookie 登录（若底层 bridge 未实现则友好提示在网页端登录）。"""
-    import musicops_bridge
-    fn = getattr(musicops_bridge, 'engine_save_cookie', None)
-    if not callable(fn):
-        raise AccountError('unsupported', '当前版本暂不支持聊天内扫码/Cookie 登录，请直接在 MusicOps 网页端完成登录。')
-    if not cookie or len(cookie) > 50000:
-        raise AccountError('invalid', 'Cookie 内容为空或过长。')
-    try:
-        result = fn(platform, cookie)
-    except Exception as error:
-        raise AccountError('cookie_failed', str(error)[:160])
-    return {'saved': bool(result.get('saved')), 'message': result.get('message') or '已保存'}
-
-
 def handle(service, tg, data):
     stage = str(data.get('stage') or 'parse')
     row = service.row(tg)
@@ -2427,12 +2419,9 @@ def handle(service, tg, data):
         return apply_stage(service, uid, str(data.get('key', '')), mode, skip_auto_fill=bool(data.get('skip_auto_fill')))
     if stage == 'ingest':
         return ingest_stage(service, uid, str(data.get('key', '')))
-    if stage == 'qr_create':
-        return qr_create_stage(str(data.get('platform', '')))
-    if stage == 'qr_poll':
-        return qr_poll_stage(str(data.get('platform', '')), str(data.get('session', '')))
-    if stage == 'save_cookie':
-        return cookie_stage(str(data.get('platform', '')), str(data.get('cookie', '')))
+    if stage in ('qr_create', 'qr_poll', 'save_cookie'):
+        # 旧客户端可能残留扫码/粘贴 Cookie 入口；本仓库未接入底层实现，统一降级到网页端登录提示。
+        raise AccountError('unsupported', '当前版本不支持在聊天内扫码或粘贴 Cookie 登录，请先在 MusicOps 网页端登录对应平台后重试。')
     if stage == 'history':
         _, store = load_store(service, uid=uid)
         items = sorted((store.get(str(uid)) or {}).values(), key=lambda x: -x.get('at', 0))[:10]

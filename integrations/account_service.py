@@ -111,7 +111,12 @@ class Gateway:
                 return self._admin
             with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True)) as db:
                 admins = {row[0] for row in db.execute('SELECT id FROM user WHERE is_admin=1')}
-            credentials = next((r for r in nav_credentials(self.config) if r[0] in admins and r[1] == 'wsdbb72'), None)
+            admin_name = str(self.config.get('admin_username') or '').strip()
+            credentials = None
+            if admin_name:
+                credentials = next(
+                    (r for r in nav_credentials(self.config) if r[0] in admins and str(r[1]) == admin_name), None
+                )
             if credentials is None:
                 credentials = next((r for r in nav_credentials(self.config) if r[0] in admins), None)
             if credentials is None:
@@ -663,17 +668,25 @@ class AccountService:
 
     @contextlib.contextmanager
     def integration_lock(self):
-        import fcntl
-        with open(Path(self.config['state_dir']) / 'integration.lock', 'a', encoding='utf-8') as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                yield False
-                return
-            try:
-                yield True
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+        """复用 playlist_import 的 integration.lock 语义；无 fcntl（Windows）时自动回退进程内线程锁。"""
+        try:
+            from playlist_import import _integration_lock
+        except Exception:
+            _integration_lock = None
+        if _integration_lock is not None:
+            with _integration_lock(self.config['state_dir'], wait_seconds=0.0) as acquired:
+                yield acquired
+            return
+        lock = getattr(self, '_integration_fallback_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._integration_fallback_lock = lock
+        acquired = lock.acquire(blocking=False)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                lock.release()
 
     def trigger_daily(self):
         if self.config.get('trigger_daily', True):

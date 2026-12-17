@@ -715,7 +715,11 @@ def _mb_get(path, params):
     if not owner:
         inflight['event'].wait()
         if inflight['error'] is not None:
-            raise MusicOpsError(str(inflight['error']))
+            err = inflight['error']
+            if isinstance(err, MusicOpsError):
+                raise MusicOpsError(str(err))
+            # 保留 owner 抛出的原始异常类型/消息（含 BaseException 子类）。
+            raise err
         return copy.deepcopy(inflight['data'])
     try:
         # 仅串行化节流时间戳等待，不把网络请求或缓存命中锁在同一临界区。
@@ -727,6 +731,10 @@ def _mb_get(path, params):
             wait = _MB_MIN_INTERVAL - (time.monotonic() - _MB_LAST_REQUEST)
             if wait > 0:
                 time.sleep(wait)
+                # sleep 期间可能已有其它请求失败写入退避，醒来后复检。
+                with _MB_GUARD:
+                    if time.monotonic() < _MB_BACKOFF_UNTIL:
+                        raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
             _MB_LAST_REQUEST = time.monotonic()
         url = 'https://musicbrainz.org/ws/2/' + path + '?' + urllib.parse.urlencode({**(params or {}), 'fmt': 'json'})
         req = urllib.request.Request(url, headers={'User-Agent': 'MusicOpsBot/1.0 (https://github.com/wsdbb72/MusicOps)'})
@@ -747,7 +755,7 @@ def _mb_get(path, params):
             _MB_CACHE[cache_key] = (time.monotonic() + _MB_CACHE_TTL, data)
         inflight['data'] = data
         return copy.deepcopy(data)
-    except Exception as err:
+    except BaseException as err:
         inflight['error'] = err
         raise
     finally:
@@ -1162,18 +1170,17 @@ def _extract_queued_count(enq: dict, fallback: int = 0) -> int:
 
 
 def _fallback_name_suffix(platform: str, remote_id: str, display_name: str) -> str:
-    """生成用于唯一标识兜底歌单的 ASCII 后缀（平台+远端 ID；过长/缺失时用固定 16 位哈希兜底）。"""
+    """生成稳定唯一的 ASCII 后缀：平台+清洗后的远端标识+原始值 8 位哈希。
+    哈希基于原始 remote_id/display_name，避免大小写差异或清洗后撞名（如 a.b.c vs abc）。"""
     plat = re.sub(r'[^a-z0-9]+', '', str(platform or 'playlist').lower()) or 'playlist'
     plat = plat[:8]
     rid_raw = str(remote_id or '').strip()
-    rid = re.sub(r'[^A-Za-z0-9_-]+', '', rid_raw).strip('_-').lower()
+    rid = re.sub(r'[^A-Za-z0-9_-]+', '', rid_raw).strip('_-').lower()[:20]
+    if rid.startswith(plat + '-') or rid.startswith(plat + '_'):
+        rid = rid[len(plat) + 1:]
+    digest = hashlib.sha1(f'{plat}:{rid_raw or display_name or ""}'.encode('utf-8')).hexdigest()[:8]
     if rid:
-        candidate = rid if rid.startswith(plat + '-') or rid.startswith(plat + '_') else f'{plat}-{rid}'
-        if len(candidate) <= 32:
-            return candidate
-        digest = hashlib.sha1(f'{plat}:{rid_raw}'.encode('utf-8')).hexdigest()[:16]
-        return f'{plat}-{digest}'
-    digest = hashlib.sha1(f'{plat}:{display_name or ""}'.encode('utf-8')).hexdigest()[:16]
+        return f'{plat}-{rid}-{digest}'[:40]
     return f'{plat}-{digest}'
 
 
@@ -1382,7 +1389,8 @@ def _save_and_enqueue_lines(
         out['subscribe_error'] = sub_error
     if remote_sub_skipped:
         out['remote_subscribe_skipped'] = remote_sub_skipped
-    if subscribe and (static_reason or remote_sub_skipped):
+    # 仅订阅实际创建成功且确实降级为静态订阅时才标记；创建失败只通过 subscribe_error 表达。
+    if subscribe and sub_ok and (static_reason or remote_sub_skipped):
         out['static_subscription'] = True
         out['static_subscription_reason'] = static_reason or remote_sub_skipped
     if isinstance(extra_meta, dict):

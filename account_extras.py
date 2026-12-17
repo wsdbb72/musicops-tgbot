@@ -122,8 +122,12 @@ def dispatch(service, tg, action, data):
                 items = []
                 for r in rows:
                     static_flag = bool(r.get('static_subscription'))
-                    if not static_flag and not r.get('artist_id') and not r.get('album_sub') and not str(r.get('platform') or '').strip() and not str(r.get('remote_id') or '').strip():
-                        # MusicOps 对无 platform/remote_id 的订阅只读本地保存列表，不会远端追新。
+                    plat = str(r.get('platform') or '').strip()
+                    remote_id = str(r.get('remote_id') or '').strip()
+                    # 真实 MusicOps /v1/subscriptions 行：带 platform+remote_id 才会远端追新；
+                    # 本地 artist/album 订阅（platform=musicbrainz/album 或 artist_id/album_sub）不属于静态降级。
+                    is_local_tracked = bool(r.get('artist_id') or r.get('album_sub') or plat in ('album', 'musicbrainz'))
+                    if not static_flag and not is_local_tracked and not (plat and remote_id):
                         static_flag = True
                     items.append({
                         'playlist_id': r.get('playlist_id', ''),

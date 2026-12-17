@@ -194,7 +194,7 @@ def test_round3_4_download_debounce_claim_ttl_release_and_auto_single(tmp_path):
     state.remove('qdl-cooldown:7301')
     assert ui.handle_message(msg(7301, '/download single')) is True
     auto_keys = [k for k in ttls if k.startswith('qdl-auto:7301:')]
-    assert auto_keys and ttls[auto_keys[0]] <= 120
+    assert auto_keys and ttls[auto_keys[0]] > 300
     dl_calls = [c for c in calls if c[1].get('op') == 'qobuz_dl']
     assert len(dl_calls) == 1
     assert state.get(auto_keys[0], allow_expired=True) is None  # 失败后释放

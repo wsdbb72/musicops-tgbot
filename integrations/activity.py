@@ -50,15 +50,28 @@ class Activity:
         if not path:
             return 0
         try:
-            with open(path, encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith('ADMIN_TG_ID='):
-                        value = line.split('=', 1)[1].strip().strip('"').strip("'")
-                        chat = self._parse_chat_id(value)
-                        if chat:
-                            return chat
-        except OSError:
+            with open(path, encoding='utf-8', errors='replace') as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if line.startswith('export '):
+                        line = line[7:].strip()
+                    if '=' not in line:
+                        continue
+                    key, value = line.split('=', 1)
+                    if key.strip() != 'ADMIN_TG_ID':
+                        continue
+                    value = value.strip()
+                    # 支持引号包裹与行内注释（如 ADMIN_TG_ID="-100123" # prod）。
+                    if value[:1] in ('"', "'"):
+                        quote = value[0]
+                        end = value.find(quote, 1)
+                        value = value[1:end] if end > 0 else value[1:]
+                    else:
+                        value = value.split('#', 1)[0].strip()
+                    chat = self._parse_chat_id(value)
+                    if chat:
+                        return chat
+        except (OSError, UnicodeError):
             return 0
         return 0
 

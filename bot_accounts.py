@@ -1,5 +1,6 @@
 """Account wizard added around the original song-request path."""
 import contextlib
+import hashlib
 import html
 import json
 import os
@@ -59,16 +60,17 @@ class State:
                 except (TypeError, ValueError):
                     db.execute('DELETE FROM kv WHERE key=?', (key,))
                     continue
-                # 先保留仍有效的活动 flow，不能因 until 脏数据误删未过期输入步骤。
-                if exp > now:
-                    continue
                 try:
                     value = json.loads(raw) if raw is not None else None
                 except (TypeError, ValueError):
+                    # JSON 损坏的 flow 行无论 expires 是否未来都应清理，避免长期占位。
                     db.execute('DELETE FROM kv WHERE key=?', (key,))
                     continue
                 if not isinstance(value, dict):
                     db.execute('DELETE FROM kv WHERE key=?', (key,))
+                    continue
+                # 保留仍有效的活动 flow（JSON 合法），不能因 until 脏数据误删未过期输入步骤。
+                if exp > now:
                     continue
                 until_raw = value.get('until')
                 try:
@@ -277,8 +279,10 @@ class AccountUI:
             if auto_single and len(items) == 1:
                 it = items[0]
                 track_id = str(it.get('id') or '')
-                auto_key = 'qdl-auto:' + str(uid) + ':' + (track_id or str(hash(raw)))
-                if not self.state.claim_once(auto_key, ttl=60):
+                # Client.call 超时 300s：claim TTL 取 330s；无 track_id 时用稳定 sha1 避免 PYTHONHASHSEED 变化。
+                fallback_id = hashlib.sha1(raw.encode('utf-8')).hexdigest()[:16]
+                auto_key = 'qdl-auto:' + str(uid) + ':' + (track_id or fallback_id)
+                if not self.state.claim_once(auto_key, ttl=330):
                     self.send(uid, '⏳ 该曲目直下已提交，请勿重复点击。')
                     return
                 self.send(uid, f'⏳ 正在从 Qobuz 拉取无损文件：<b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b>，稍候直接发送到当前对话…')

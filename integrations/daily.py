@@ -47,23 +47,28 @@ def _catalog_map_for(config):
 
 
 def _media_db_signature(nav_db):
-    """签名同时纳入主库与 -wal 文件（SQLite WAL 写入不更新主库 mtime），并用短 TTL 兜底。"""
-    parts = []
-    for suffix in ('', '-wal'):
-        try:
-            st = Path(str(nav_db) + suffix).stat()
-            parts.append((suffix, st.st_mtime_ns, st.st_size))
-        except OSError:
-            parts.append((suffix, None, None))
-    return (str(Path(nav_db).resolve()), tuple(parts))
+    """签名同时纳入主库与 -wal 文件（SQLite WAL 写入不更新主库 mtime），并用短 TTL 兜底。
+    主库本身不存在或 stat 失败时返回 None，由调用方按无曲库处理。"""
+    main_path = Path(str(nav_db))
+    try:
+        main_st = main_path.stat()
+    except OSError:
+        return None
+    parts = [('', main_st.st_mtime_ns, main_st.st_size)]
+    wal_path = Path(str(nav_db) + '-wal')
+    try:
+        wal_st = wal_path.stat()
+        parts.append(('-wal', wal_st.st_mtime_ns, wal_st.st_size))
+    except OSError:
+        parts.append(('-wal', None, None))
+    return (str(main_path.resolve()), tuple(parts))
 
 
 def _all_media_songs(config):
     """按主库+WAL 签名与短 TTL 缓存全量曲目基础信息，只保留最新 1 份；各用户再按权限过滤并复制字典。"""
     nav_db = config['nav_db']
-    try:
-        signature = _media_db_signature(nav_db)
-    except OSError:
+    signature = _media_db_signature(nav_db)
+    if signature is None:
         return []
     with _MEDIA_CACHE_GUARD:
         cached = _MEDIA_CACHE.get(signature)

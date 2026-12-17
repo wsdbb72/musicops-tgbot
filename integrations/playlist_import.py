@@ -1520,7 +1520,7 @@ def _nav_username(service, uid):
             db_uri = Path(nav_db).resolve().as_uri() + '?mode=ro'
             with closing(sqlite3.connect(db_uri, uri=True, timeout=5)) as db:
                 row = db.execute('SELECT user_name FROM user WHERE id=?', (str(uid),)).fetchone()
-            if row and row[0] is not None:
+            if row and str(row[0] or '').strip():
                 return str(row[0]).strip()
         except Exception as exc:
             logger.debug('只读 nav_db 查询用户名失败，尝试账户库回退: %s', exc)
@@ -1539,7 +1539,7 @@ def _nav_username(service, uid):
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone():
                     continue
                 row = db.execute('SELECT nav_username FROM accounts WHERE nav_id=?', (str(uid),)).fetchone()
-            if row and row[0]:
+            if row and str(row[0] or '').strip():
                 return str(row[0]).strip()
         except Exception as exc:
             logger.debug('只读账户库查询 nav_username 失败: %s', exc)
@@ -1576,16 +1576,14 @@ def _nav_playlist_meta(service, playlist_id):
         return None
 
 
-def _owner_matches(owner, uid, nav_username=None, allow_unknown=False):
+def _owner_matches(owner, uid, nav_username=None):
+    """比对 Subsonic playlist.owner（用户名）与当前 Navidrome user.id/用户名；无法解析时仅按明确匹配放行。"""
     owner = str(owner or '').strip()
     if not owner:
         return True
     if owner == str(uid):
         return True
     if nav_username and owner.casefold() == str(nav_username).strip().casefold():
-        return True
-    # nav_db 与账户库均不可用、无法解析用户名时，不因用户名/UUID 形态差异误拒用户自己的旧歌单。
-    if allow_unknown and not nav_username:
         return True
     return False
 

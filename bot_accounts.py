@@ -1347,7 +1347,7 @@ class AccountUI:
         ]
         if sub_failed:
             lines.append('订阅未建立原因：' + self.esc(str(added.get('subscribe_error') or '上游未确认订阅')) + '。可稍后重新发送链接重试周期订阅。')
-        if added.get('static_subscription') or added.get('remote_subscribe_skipped'):
+        if not sub_failed and (added.get('static_subscription') or added.get('remote_subscribe_skipped')):
             static_reason = str(added.get('static_subscription_reason') or added.get('remote_subscribe_skipped') or '仅按当前已保存列表周期检查，不会自动拉取远端新增曲目。')
             lines.append('📌 静态订阅（不追新）：' + self.esc(static_reason))
         if pid:

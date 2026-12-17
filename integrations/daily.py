@@ -515,6 +515,10 @@ def recommendation_day(now=None):
 
 def run(config, force=False, user_filter=None):
     day = recommendation_day()
+    if not config.get('nav_db') or _media_db_signature(config.get('nav_db')) is None:
+        report = {'date': day, 'results': []}
+        print(json.dumps(report), flush=True)
+        return report
     path = Path(config['state_dir']) / 'daily-playlists.json'
     state = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
     results = []

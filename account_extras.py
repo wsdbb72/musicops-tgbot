@@ -126,7 +126,7 @@ def dispatch(service, tg, action, data):
                     remote_id = str(r.get('remote_id') or '').strip()
                     # 真实 MusicOps /v1/subscriptions 行：带 platform+remote_id 才会远端追新；
                     # 本地 artist/album 订阅（platform=musicbrainz/album 或 artist_id/album_sub）不属于静态降级。
-                    is_local_tracked = bool(r.get('artist_id') or r.get('album_sub') or plat in ('album', 'musicbrainz'))
+                    is_local_tracked = bool(r.get('artist_id') or r.get('album_sub') or plat.lower() in ('album', 'musicbrainz'))
                     if not static_flag and not is_local_tracked and not (plat and remote_id):
                         static_flag = True
                     items.append({

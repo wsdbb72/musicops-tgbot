@@ -1504,6 +1504,68 @@ def list_sync_stage(service, tg):
     return {'items': mine, 'count': len(mine)}
 
 
+def _nav_username(service, uid):
+    """从只读 nav_db 查 Navidrome 用户名；Subsonic 返回的 playlist.owner 是用户名而非 user.id。"""
+    nav_db = (getattr(service, 'config', None) or {}).get('nav_db')
+    if not nav_db or not Path(nav_db).exists():
+        return None
+    try:
+        db_uri = Path(nav_db).resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(db_uri, uri=True, timeout=5)) as db:
+            row = db.execute('SELECT user_name FROM user WHERE id=?', (str(uid),)).fetchone()
+        return str(row[0]).strip() if row and row[0] is not None else None
+    except Exception as exc:
+        logger.debug('只读 nav_db 查询用户名失败: %s', exc)
+        return None
+
+
+def _nav_playlist_meta(service, playlist_id):
+    """只读 nav_db 查歌单 publicity/rules/owner_id；返回 None 表示数据库不可用或查询失败。"""
+    nav_db = (getattr(service, 'config', None) or {}).get('nav_db')
+    target_id = str(playlist_id or '').strip()
+    if not nav_db or not Path(nav_db).exists() or not target_id:
+        return None
+    try:
+        db_uri = Path(nav_db).resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(db_uri, uri=True, timeout=5)) as db:
+            row = db.execute(
+                'SELECT id, name, public, owner_id, rules FROM playlist WHERE id = ?',
+                (target_id,),
+            ).fetchone()
+        if not row:
+            return {'found': False}
+        rules = str(row[4] or '').strip()
+        return {
+            'found': True,
+            'id': str(row[0]),
+            'name': str(row[1] or ''),
+            'public': bool(row[2]),
+            'owner_id': str(row[3] or ''),
+            'rules': rules,
+            'is_smart': bool(rules),
+        }
+    except Exception as exc:
+        logger.debug('只读 nav_db 查询歌单元数据失败: %s', exc)
+        return None
+
+
+def _owner_matches(owner, uid, nav_username=None):
+    owner = str(owner or '').strip()
+    if not owner:
+        return True
+    if owner == str(uid):
+        return True
+    if nav_username and owner.casefold() == str(nav_username).strip().casefold():
+        return True
+    return False
+
+
+def _is_explicit_playlist_missing(err) -> bool:
+    """仅 Subsonic 明确的 code=70（歌单不存在）视为不存在；代理 404/502 的 not found 不算。"""
+    msg = str(err or '')
+    return bool(re.search(r'["\']?code["\']?\s*[=:]\s*70\b', msg)) or bool(re.search(r'\bcode=70\b', msg, re.I))
+
+
 def _load_nav_playlist_via_db(service, uid, nav_pl_id='', name=''):
     """若本机可只读访问 nav_db，直接读取私有歌单与严格保序的曲目序列，避免大歌单 getPlaylist HTTP 超时。"""
     nav_db = (getattr(service, 'config', None) or {}).get('nav_db')
@@ -1589,6 +1651,7 @@ def _sync_single_subscription(service, record):
     pl_name = str(record.get('name') or playlist.get('name') or '订阅歌单').strip()[:120]
 
     client = client_for(service, nav_uid)
+    nav_username = _nav_username(service, nav_uid)
     nav_pl_id = str(record.get('nav_pl_id') or '').strip()
     existing_entries = []
     playlist_exists = False
@@ -1602,7 +1665,7 @@ def _sync_single_subscription(service, record):
         if pl_obj.get('isSmart') or str(pl_obj.get('rules') or '').strip():
             return False
         owner = str(pl_obj.get('owner') or '').strip()
-        if owner and owner != nav_uid:
+        if owner and not _owner_matches(owner, nav_uid, nav_username):
             return False
         return True
 
@@ -1621,7 +1684,21 @@ def _sync_single_subscription(service, record):
         else:
             try:
                 pl_obj = (client.call('getPlaylist', id=nav_pl_id) or {}).get('playlist') or {}
-                if _validate_pl(pl_obj):
+                # Subsonic 不一定返回 rules/isSmart，优先用只读 nav_db 元数据补充校验。
+                meta = _nav_playlist_meta(service, nav_pl_id)
+                if meta and meta.get('found'):
+                    if meta.get('public') or meta.get('is_smart') or str(meta.get('owner_id') or '') != nav_uid:
+                        logger.warning('订阅歌单 %s 为公开/智能/他人歌单(nav_db)，改为新建私有歌单', nav_pl_id)
+                        nav_pl_id = ''
+                        pl_obj = {}
+                    else:
+                        pl_obj = dict(pl_obj)
+                        pl_obj['public'] = bool(pl_obj.get('public') or meta.get('public'))
+                        if not pl_obj.get('owner'):
+                            pl_obj['owner'] = nav_username or ''
+                        if meta.get('is_smart'):
+                            pl_obj['isSmart'] = True
+                if pl_obj and _validate_pl(pl_obj):
                     playlist_exists = True
                     existing_entries = pl_obj.get('entry') or []
                     pl_name = str(pl_obj.get('name') or pl_name)[:120]
@@ -1629,9 +1706,8 @@ def _sync_single_subscription(service, record):
                     logger.warning('订阅歌单 %s 为公开/智能/他人歌单，改为新建私有歌单', nav_pl_id)
                     nav_pl_id = ''
             except Exception as e:
-                # 只有明确确认不存在时才继续；超时/连接/服务端临时错误直接中止本轮，绝不重复建单
-                msg = str(e).lower()
-                if not any(tok in msg for tok in ('not found', 'code=70', 'code":70', 'does not exist')):
+                # 只有明确确认不存在（Subsonic code=70）时才继续；超时/连接/服务端临时错误直接中止本轮，绝不重复建单
+                if not _is_explicit_playlist_missing(e):
                     raise RuntimeError(f'读取已有歌单 {nav_pl_id} 临时失败，跳过本轮防止重复建单: {e}') from e
                 # 绑定 ID 已确认不存在：同名歌单可能是用户自建，不能按名称认领覆盖，直接新建。
                 nav_pl_id = ''
@@ -2220,13 +2296,23 @@ def apply_stage(service, uid, key, mode, skip_auto_fill=False):
     original_name = name
     if playlist_id:
         args['playlistId'] = playlist_id
+        nav_username = _nav_username(service, uid)
+        db_meta = _nav_playlist_meta(service, playlist_id)
+        if db_meta and db_meta.get('found'):
+            # 优先用只读 nav_db 校验，避免 Subsonic 响应缺少 rules/isSmart 或 owner 是用户名导致误判。
+            if db_meta.get('public'):
+                raise AccountError('forbidden', '原歌单是公开歌单，不能覆盖；请改选生成新歌单。')
+            if db_meta.get('is_smart') or str(db_meta.get('rules') or '').strip():
+                raise AccountError('forbidden', '原歌单是智能歌单，不能覆盖；请改选生成新歌单。')
+            if str(db_meta.get('owner_id') or '') and str(db_meta.get('owner_id')) != uid_str:
+                raise AccountError('forbidden', '原歌单不属于当前账号，不能覆盖；请改选生成新歌单。')
+        existing_pl = None
         try:
             resp = client.call('getPlaylist', id=playlist_id) or {}
             existing_pl = (resp.get('playlist') if isinstance(resp, dict) else None) or {}
         except Exception as err:
-            msg = str(err).lower()
-            if any(tok in msg for tok in ('not found', 'code=70', 'code":70', 'does not exist')):
-                # 已确认原歌单不存在：按新建处理，避免把 stale nav_id 继续传给 createPlaylist。
+            if _is_explicit_playlist_missing(err) and not (db_meta and db_meta.get('found')):
+                # 仅 Subsonic 明确 code=70 且 nav_db 确认不存在时才按新建处理。
                 existing_pl = {}
                 playlist_id = None
                 args.pop('playlistId', None)
@@ -2235,12 +2321,12 @@ def apply_stage(service, uid, key, mode, skip_auto_fill=False):
         if playlist_id:
             if not existing_pl:
                 raise AccountError('temporary', '读取原歌单失败，为保护原歌单内容已中止覆盖，请稍后重试。')
-            if existing_pl.get('public'):
+            if existing_pl.get('public') or (db_meta and db_meta.get('found') and db_meta.get('public')):
                 raise AccountError('forbidden', '原歌单是公开歌单，不能覆盖；请改选生成新歌单。')
-            if existing_pl.get('isSmart') or str(existing_pl.get('rules') or '').strip():
+            if existing_pl.get('isSmart') or str(existing_pl.get('rules') or '').strip() or (db_meta and db_meta.get('found') and db_meta.get('is_smart')):
                 raise AccountError('forbidden', '原歌单是智能歌单，不能覆盖；请改选生成新歌单。')
             owner = str(existing_pl.get('owner') or '').strip()
-            if owner and owner != uid_str:
+            if owner and not _owner_matches(owner, uid, nav_username):
                 raise AccountError('forbidden', '原歌单不属于当前账号，不能覆盖；请改选生成新歌单。')
             original_entries = [str(x.get('id')) for x in (existing_pl.get('entry') or []) if x.get('id')]
             original_name = existing_pl.get('name') or name

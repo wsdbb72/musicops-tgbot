@@ -295,6 +295,7 @@ def test_p2_7_activity_alert_concurrent_dedupe(tmp_path):
 
     cfg = {
         'state_dir': str(tmp_path),
+        'admin_tg_id': 12345,
     }
     store = activity.Activity(cfg)
 

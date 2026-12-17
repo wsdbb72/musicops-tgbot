@@ -283,14 +283,17 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
     def deliver(self):
         # Navidrome 原生 scrobbler 已接管的账号不能由桥接重复提交；旧记录若每 15 分钟回到队列，
         # 会占满每批 20 条名额，把其他账号真实待提交的听歌日志永久饿死。
-        natives = self.native_uids()
+        natives = sorted(self.native_uids())
         if natives:
             with self.db() as db:
-                db.execute(
-                    "UPDATE outbox SET state='native',error='native_scrobbler_active',next=0 "
-                    "WHERE state IN ('pending','uncertain') AND uid IN (" + ','.join('?' for _ in natives) + ")",
-                    tuple(sorted(natives)),
-                )
+                # SQLite 变量上限（常见 999）以下分批更新，避免 native 用户较多时 SQL 报错。
+                for offset in range(0, len(natives), 400):
+                    chunk = natives[offset:offset + 400]
+                    db.execute(
+                        "UPDATE outbox SET state='native',error='native_scrobbler_active',next=0 "
+                        "WHERE state IN ('pending','uncertain') AND uid IN (" + ','.join('?' for _ in chunk) + ")",
+                        tuple(chunk),
+                    )
         with self.db() as db:
             rows = [dict(r) for r in db.execute(
                 "SELECT * FROM outbox WHERE state IN ('pending','uncertain') AND next<=? ORDER BY stamp LIMIT 20",
@@ -581,6 +584,7 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                 'ignored': 'Last.fm 未接受',
                 'reauthorize': '需要重新授权',
                 'failed': '重试超限已放弃',
+                'native': '原生已接管，已跳过',
             }
             warning = '\n检测到 Navidrome 自带 Last.fm 授权，本桥已暂停重复提交；请只保留一条记录提交路径。' if self.native_linked(uid) else ''
             return 'Last.fm：' + user['name'] + '\n正在播放约30秒检查；听歌记录通过现有 Plex → Navidrome 同步后提交。\n喜欢每15分钟分批双向同步，首次合并。\n提交状态：' + ('；'.join(labels.get(k, k) + ' ' + str(v) for k, v in s['deliveries'].items()) or '等待授权后的新增播放') + '\n只同步授权后的真实新增记录，不按历史播放次数补造记录。' + warning

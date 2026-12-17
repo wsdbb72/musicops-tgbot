@@ -47,25 +47,39 @@ class State:
         with self.db() as db:
             return [r[0] for r in db.execute('SELECT key FROM kv WHERE key LIKE ? AND (expires=0 OR expires>?) ORDER BY key',(prefix+'%',time.time()))]
     def cleanup(self):
-        # 保留未过期行与最近 1 小时内的 closed tombstone；其余过期 flow:% 行物理清理，避免状态库膨胀。
+        # 保留未过期行与最近 1 小时内的 closed tombstone；其余过期/遗留 flow:% 行物理清理，避免状态库膨胀。
         now = time.time()
         cutoff = now - 3600
         with self.db() as db:
             db.execute("DELETE FROM kv WHERE expires>0 AND expires<? AND key NOT LIKE 'flow:%'", (cutoff,))
-            rows = db.execute(
-                "SELECT key,value,expires FROM kv WHERE key LIKE 'flow:%' AND expires>0 AND expires<?", (now,)
-            ).fetchall()
+            rows = db.execute("SELECT key,value,expires FROM kv WHERE key LIKE 'flow:%'").fetchall()
             for key, raw, expires in rows:
-                keep = False
-                if float(expires or 0) >= cutoff:
-                    try:
-                        value = json.loads(raw)
-                    except (TypeError, ValueError):
-                        value = None
-                    if isinstance(value, dict) and value.get('step') == 'closed':
-                        keep = float(value.get('until') or expires) >= cutoff
-                if not keep:
+                try:
+                    value = json.loads(raw) if raw is not None else None
+                except (TypeError, ValueError):
                     db.execute('DELETE FROM kv WHERE key=?', (key,))
+                    continue
+                if not isinstance(value, dict):
+                    db.execute('DELETE FROM kv WHERE key=?', (key,))
+                    continue
+                try:
+                    exp = float(expires) if expires is not None else 0.0
+                except (TypeError, ValueError):
+                    db.execute('DELETE FROM kv WHERE key=?', (key,))
+                    continue
+                until_raw = value.get('until')
+                try:
+                    until = float(until_raw) if until_raw not in (None, '') else 0.0
+                except (TypeError, ValueError):
+                    # until 脏数据无法判断过期时间，直接清理避免整次 cleanup 回滚。
+                    db.execute('DELETE FROM kv WHERE key=?', (key,))
+                    continue
+                if exp > now or until > now:
+                    continue
+                step = str(value.get('step') or '')
+                if step == 'closed' and max(exp, until) >= cutoff:
+                    continue
+                db.execute('DELETE FROM kv WHERE key=?', (key,))
 
 class Client:
     def __init__(self):
@@ -276,6 +290,12 @@ class AccountUI:
         if chat.get('type','private')!='private':
             if cmd in commands: self.private_link(chat_id);return True
             return False
+        if cmd:
+            # 任何斜杠命令（包括白名单命令）都说明用户已回到主流程，先清理 closed tombstone，
+            # 避免 /cancel → /status 后后续普通文本仍被当成迟到密码吞掉。
+            flow = self.state.get('flow:'+str(uid), allow_expired=True)
+            if flow and flow.get('step') == 'closed':
+                self.clear(uid, tombstone=False)
         if cmd in commands:
             if cmd in ('/import','/歌单'):
                 self.send(uid,
@@ -351,6 +371,7 @@ class AccountUI:
                     return False
                 url=self.playlist_link(raw)
                 if url:
+                    self.clear(uid, tombstone=False)
                     self.start_import(uid,url);return True
                 prev_step=str(flow.get('prev_step') or '')
                 if 'password' in prev_step or prev_step == 'signup_confirm':
@@ -463,7 +484,8 @@ class AccountUI:
             try:_,mode,key=action.split('|',2)
             except ValueError:return True
             once_key='pl-used:'+str(uid)+':'+key+':'+mode
-            if not self.state.claim_once(once_key,ttl=300):
+            # 大歌单 apply 可能接近 Client.call 300s 超时，claim TTL 必须明显大于调用超时。
+            if not self.state.claim_once(once_key,ttl=900):
                 self.send(uid,'⏳ 该歌单按钮已处理或正在处理，请勿重复点击。')
                 return True
             message_id=(cq.get('message') or {}).get('message_id')
@@ -603,22 +625,38 @@ class AccountUI:
             batch_id = parts[3] if len(parts) > 3 else ''
             state_key = f'qdl-cands:{uid}:{batch_id}' if batch_id else ('qdl-cands:' + str(uid))
             once_key = f'qdl-pick:{uid}:{batch_id}:{idx}'
-            if not self.state.claim_once(once_key, ttl=300):
+            if not self.state.claim_once(once_key, ttl=900):
                 self.send(uid, '⏳ 该曲目已提交下载，请勿重复点击。')
                 return True
             items = self.state.get(state_key) or []
             if 0 <= idx < len(items):
                 it = items[idx]
                 self.send(uid, f'⏳ 正在从 Qobuz 拉取无损文件：<b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b>，稍候直接发送到聊天窗口…')
-                res = self.client.call(uid, 'musicops_sub', op='qobuz_dl', track_id=str(it.get('id','')), title=str(it.get('title','')), artist=str(it.get('artist','')))
+                try:
+                    res = self.client.call(uid, 'musicops_sub', op='qobuz_dl', track_id=str(it.get('id','')), title=str(it.get('title','')), artist=str(it.get('artist','')))
+                except Exception as err:
+                    self.state.remove(once_key)
+                    self.error(uid, {'message': 'Qobuz 直下提交失败，请稍后重试：' + str(err)[:120]})
+                    return True
                 if not res.get('ok'):
                     self.state.remove(once_key)
                     self.error(uid, res)
                 else:
-                    message_id = (cq.get('message') or {}).get('message_id')
+                    message = cq.get('message') or {}
+                    message_id = message.get('message_id')
                     if message_id and chat.get('id'):
+                        target_cb = 'acct:' + action
+                        markup = message.get('reply_markup')
+                        kb = []
+                        if isinstance(markup, dict) and isinstance(markup.get('inline_keyboard'), list):
+                            for row in markup['inline_keyboard']:
+                                if not isinstance(row, list):
+                                    continue
+                                kept = [btn for btn in row if isinstance(btn, dict) and btn.get('callback_data') != target_cb]
+                                if kept:
+                                    kb.append(kept)
                         try:
-                            self.tg('editMessageReplyMarkup', chat_id=chat['id'], message_id=message_id, reply_markup={'inline_keyboard': []})
+                            self.tg('editMessageReplyMarkup', chat_id=chat['id'], message_id=message_id, reply_markup={'inline_keyboard': kb})
                         except Exception:
                             pass
             else:

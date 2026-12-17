@@ -63,8 +63,9 @@ def test_issue1_1_fallback_save_ascii_name_and_qishui_remote_subscription(tmp_pa
         remote_id='751234', subscribe_remote=True,
     )
     save_payload = next(p for path, p in payloads if path == '/v1/playlists')
-    assert save_payload['name'].isascii()
-    assert save_payload['name'].replace('_', '').isalnum()
+    assert '华语精选' in save_payload['name']
+    suffix = save_payload['name'][save_payload['name'].rfind('[') + 1:save_payload['name'].rfind(']')]
+    assert suffix.isascii() and all(ch.isalnum() or ch in '-_' for ch in suffix)
     sub_payload = next(p for path, p in payloads if path == '/v1/subscriptions')
     assert sub_payload['platform'] == 'qishui'
     assert sub_payload['remote_id'] == '751234'
@@ -81,7 +82,8 @@ def test_issue1_1_fallback_save_ascii_name_and_qishui_remote_subscription(tmp_pa
         remote_id='deezer-2',
     )
     save_names = [p['name'] for path, p in payloads if path == '/v1/playlists']
-    assert len(set(save_names)) == 2 and all(n.isascii() for n in save_names)
+    assert len(set(save_names)) == 2 and all('同名歌单' in n for n in save_names)
+    assert all(n[n.rfind('[') + 1:n.rfind(']')].isascii() for n in save_names)
     sub_payloads = [p for path, p in payloads if path == '/v1/subscriptions']
     assert len(sub_payloads) == 2
     assert all('platform' not in p and 'remote_id' not in p for p in sub_payloads)

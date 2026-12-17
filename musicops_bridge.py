@@ -8,6 +8,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
+import copy
 import hashlib
 import html
 import ipaddress
@@ -696,23 +697,16 @@ def _mb_get(path, params):
     """MusicBrainz 查询：进程级节流（约 1 req/s）+ 短期缓存 + 失败退避。"""
     global _MB_LAST_REQUEST, _MB_BACKOFF_UNTIL
     cache_key = (path, tuple(sorted((str(k), str(v)) for k, v in (params or {}).items())))
-    now = time.monotonic()
-    with _MB_GUARD:
-        cached = _MB_CACHE.get(cache_key)
-        if cached and cached[0] > now:
-            return cached[1]
-        if now < _MB_BACKOFF_UNTIL:
-            raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
-    url = 'https://musicbrainz.org/ws/2/' + path + '?' + urllib.parse.urlencode({**(params or {}), 'fmt': 'json'})
-    req = urllib.request.Request(url, headers={'User-Agent': 'MusicOpsBot/1.0 (https://github.com/wsdbb72/MusicOps)'})
     with _MB_LOCK:
         now = time.monotonic()
         with _MB_GUARD:
             cached = _MB_CACHE.get(cache_key)
             if cached and cached[0] > now:
-                return cached[1]
+                return copy.deepcopy(cached[1])
             if now < _MB_BACKOFF_UNTIL:
                 raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
+        url = 'https://musicbrainz.org/ws/2/' + path + '?' + urllib.parse.urlencode({**(params or {}), 'fmt': 'json'})
+        req = urllib.request.Request(url, headers={'User-Agent': 'MusicOpsBot/1.0 (https://github.com/wsdbb72/MusicOps)'})
         wait = _MB_MIN_INTERVAL - (now - _MB_LAST_REQUEST)
         if wait > 0:
             time.sleep(wait)
@@ -724,15 +718,15 @@ def _mb_get(path, params):
             with _MB_GUARD:
                 _MB_BACKOFF_UNTIL = time.monotonic() + _MB_BACKOFF_SECONDS
             raise MusicOpsError(f'MusicBrainz 查询失败：{e}')
-    with _MB_GUARD:
-        if len(_MB_CACHE) >= _MB_CACHE_MAX:
-            expired = [k for k, v in _MB_CACHE.items() if v[0] <= time.monotonic()]
-            for k in expired:
-                _MB_CACHE.pop(k, None)
-            while len(_MB_CACHE) >= _MB_CACHE_MAX:
-                _MB_CACHE.pop(next(iter(_MB_CACHE)))
-        _MB_CACHE[cache_key] = (time.monotonic() + _MB_CACHE_TTL, data)
-    return data
+        with _MB_GUARD:
+            if len(_MB_CACHE) >= _MB_CACHE_MAX:
+                expired = [k for k, v in _MB_CACHE.items() if v[0] <= time.monotonic()]
+                for k in expired:
+                    _MB_CACHE.pop(k, None)
+                while len(_MB_CACHE) >= _MB_CACHE_MAX:
+                    _MB_CACHE.pop(next(iter(_MB_CACHE)))
+            _MB_CACHE[cache_key] = (time.monotonic() + _MB_CACHE_TTL, data)
+        return copy.deepcopy(data)
 
 
 def _itunes_countries_for(text: str):
@@ -1140,16 +1134,29 @@ def _extract_queued_count(enq: dict, fallback: int = 0) -> int:
     return fallback
 
 
-def _ascii_save_name(platform: str, remote_id: str, display_name: str) -> str:
-    """为兜底保存生成 MusicOps playlistSlug 可接受的 ASCII 唯一名，避免中文名 400 与同名覆盖。"""
+def _fallback_name_suffix(platform: str, remote_id: str, display_name: str) -> str:
+    """生成用于唯一标识兜底歌单的 ASCII 后缀（平台+远端 ID，缺省用短哈希）。"""
     plat = re.sub(r'[^a-z0-9]+', '', str(platform or 'playlist').lower()) or 'playlist'
-    rid = re.sub(r'[^a-z0-9]+', '', str(remote_id or '').lower())
+    rid = re.sub(r'[^A-Za-z0-9_-]+', '', str(remote_id or '')).strip('_-').lower()
     if rid:
-        suffix = f'{plat}_{rid}'
+        suffix = rid if rid.startswith(plat + '-') or rid.startswith(plat + '_') else f'{plat}-{rid}'
     else:
         digest = hashlib.sha1(f'{plat}:{display_name or ""}'.encode('utf-8')).hexdigest()[:10]
-        suffix = f'{plat}_{digest}'
-    return ('fb_' + suffix)[:64]
+        suffix = f'{plat}-{digest}'
+    return suffix[:64]
+
+
+def _ascii_save_name(platform: str, remote_id: str, display_name: str) -> str:
+    """为兜底保存生成 MusicOps playlistSlug 可接受的 ASCII 唯一名。"""
+    suffix = _fallback_name_suffix(platform, remote_id, display_name).replace('-', '_')
+    return ('fb_' + re.sub(r'[^a-z0-9_]+', '_', suffix))[:64]
+
+
+def _friendly_save_name(platform: str, remote_id: str, display_name: str) -> str:
+    """展示名 + ASCII 唯一后缀：既友好可读，又保证 playlistSlug 非空且同名歌单不互相覆盖。"""
+    base = str(display_name or '').strip() or f'{platform or "playlist"} 歌单'
+    suffix = _fallback_name_suffix(platform, remote_id, display_name)
+    return f'{base[:80]} [{suffix}]'[:120]
 
 
 def _save_and_enqueue_lines(
@@ -1164,7 +1171,7 @@ def _save_and_enqueue_lines(
     remote_id: str = '',
     subscribe_remote: bool = False,
 ):
-    save_name = _ascii_save_name(plat, remote_id, name)
+    save_name = _friendly_save_name(plat, remote_id, name)
     saved = _v1(
         '/v1/playlists',
         {
@@ -1217,6 +1224,7 @@ def _save_and_enqueue_lines(
 
     sub_ok = False
     sub_error = ''
+    remote_sub_skipped = ''
     if subscribe and pid:
         # 先写占位（已知 playlist_id），再建远端订阅；中途退出也能对账补回 owner
         _record_pending_sub_claim('', tg_id, pid=pid)
@@ -1227,16 +1235,21 @@ def _save_and_enqueue_lines(
                 'include_existing': False,
             }
             # 仅明确支持远端刷新的平台传 platform/remote_id；Deezer/Qobuz 兜底保持静态订阅语义。
-            if subscribe_remote and plat and remote_id:
-                sub_payload['platform'] = str(plat)
-                sub_payload['remote_id'] = str(remote_id)
+            if subscribe_remote and plat:
+                remote_text = str(remote_id or '').strip()
+                if re.fullmatch(r'[A-Za-z0-9_-]{4,80}', remote_text):
+                    sub_payload['platform'] = str(plat)
+                    sub_payload['remote_id'] = remote_text
+                else:
+                    remote_sub_skipped = f'远端歌单 ID 不合法（需 4–80 位字母/数字/_/-），已按静态订阅处理：{remote_text!r}'
+                    logger.warning('跳过远端订阅参数 %s: %s', plat, remote_sub_skipped)
             _v1('/v1/subscriptions', sub_payload, timeout=30)
             _claim_sub_owner('', pid, tg_id)
             sub_ok = True
         except MusicOpsError as e:
             sub_error = str(e)
             logger.warning('创建歌单订阅失败 %s: %s', pid, e)
-    pl_display_name = pl.get('name') or name
+    pl_display_name = pl.get('name') or save_name
     if pid:
         if len(lines) > 100:
             async_enq = True
@@ -1311,7 +1324,8 @@ def _save_and_enqueue_lines(
     out = {
         'playlist_id': pid,
         'platform': plat,
-        'name': pl.get('name') or name,
+        'name': pl.get('name') or save_name,
+        'display_name': name,
         'track_count': len(lines),
         'queued': _extract_queued_count(enq, fallback=0 if async_enq else len(lines)),
         'async_enqueue': async_enq,
@@ -1320,6 +1334,8 @@ def _save_and_enqueue_lines(
     }
     if sub_error:
         out['subscribe_error'] = sub_error
+    if remote_sub_skipped:
+        out['remote_subscribe_skipped'] = remote_sub_skipped
     if isinstance(extra_meta, dict):
         for k, v in extra_meta.items():
             if v not in (None, ''):
@@ -3149,32 +3165,6 @@ def _read_tg_bot_token() -> str:
     return ''
 
 
-def _build_multipart_form_data(fields: dict, files: dict):
-    """使用标准库构造安全 multipart/form-data 请求体，返回 (body_bytes, content_type)。"""
-    boundary = '----MusicOpsBoundary' + uuid.uuid4().hex
-    parts = []
-    for k, v in (fields or {}).items():
-        safe_key = str(k).replace('\r', '').replace('\n', '').replace('"', '')
-        parts.append(f'--{boundary}\r\n'.encode('ascii'))
-        parts.append(f'Content-Disposition: form-data; name="{safe_key}"\r\n\r\n'.encode('utf-8'))
-        parts.append(str(v if v is not None else '').encode('utf-8'))
-        parts.append(b'\r\n')
-    for field_name, file_spec in (files or {}).items():
-        filename, content_bytes, content_type = file_spec
-        safe_field = str(field_name).replace('\r', '').replace('\n', '').replace('"', '')
-        safe_fname = os.path.basename(str(filename or 'audio.flac')).replace('\r', '').replace('\n', '').replace('"', '_')
-        safe_ctype = str(content_type or 'application/octet-stream').replace('\r', '').replace('\n', '')
-        parts.append(f'--{boundary}\r\n'.encode('ascii'))
-        parts.append(
-            f'Content-Disposition: form-data; name="{safe_field}"; filename="{safe_fname}"\r\n'.encode('utf-8')
-        )
-        parts.append(f'Content-Type: {safe_ctype}\r\n\r\n'.encode('ascii'))
-        parts.append(content_bytes)
-        parts.append(b'\r\n')
-    parts.append(f'--{boundary}--\r\n'.encode('ascii'))
-    return b''.join(parts), f'multipart/form-data; boundary={boundary}'
-
-
 def _send_tg_audio_file(chat_id: int, file_path: str, title: str, performer: str, caption: str = ''):
     """直接通过 Python 标准库 multipart/form-data 调用 Telegram sendAudio，杜绝 curl 注入与 Token 命令行泄露。"""
     token = _read_tg_bot_token()
@@ -3313,13 +3303,19 @@ def qobuz_direct_send_async(chat_id: int, track_id: str, title: str = '', artist
                 size = 0
                 hdrs = {}
                 part_path = os.path.join(tmp_dir, 'download.part')
-                # 优先 Hi-Res (27)，超过 TG 50MB 限制自动回退 16bit FLAC (6)；全程流式落盘。
+                # 优先 Hi-Res (27)，超过 TG 50MB 限制或 27 请求 HTTP 失败时自动回退 16bit FLAC (6)；全程流式落盘。
                 for fmt_id in (27, 6):
                     limit = _QDL_MAX_HD_BYTES if fmt_id == 27 else _QDL_MAX_BYTES
                     url = _resolve_base_url() + '/v1/qobuz/direct-download?' + urllib.parse.urlencode(
                         {'track_id': track_id, 'format_id': str(fmt_id)}
                     )
-                    hdrs, size, too_large = _qobuz_download_to_file(url, part_path, limit)
+                    try:
+                        hdrs, size, too_large = _qobuz_download_to_file(url, part_path, limit)
+                    except Exception as err:
+                        if fmt_id == 27:
+                            logger.warning('Qobuz Hi-Res(27) 拉取失败，回退 16bit(6): %s', _sanitize_log_value(err, 200))
+                            continue
+                        raise
                     chosen_fmt = fmt_id
                     if too_large and fmt_id == 27:
                         continue
@@ -3348,7 +3344,7 @@ def qobuz_direct_send_async(chat_id: int, track_id: str, title: str = '', artist
                 _sanitize_log_value(track_id, 64),
                 _sanitize_log_value(e, 300),
             )
-            _send_tg_text(chat_id, f'❌ Qobuz 直下失败：{html.escape(str(e))}')
+            _send_tg_text(chat_id, f'❌ Qobuz 直下失败：{html.escape(str(e))}，请稍后重试或重新发送 /download。')
         finally:
             _QDL_SEM.release()
 

@@ -391,7 +391,7 @@ def test_flow_tombstone_consumes_late_password(tmp_path):
 def test_alert_cooldown_applies_after_recovery(tmp_path):
     from integrations.activity import Activity
 
-    act = Activity({'state_dir': str(tmp_path)})
+    act = Activity({'state_dir': str(tmp_path), 'admin_tg_id': 12345})
     act.alert('custom-key', 'boom')
     with act.db() as db:
         first = db.execute("SELECT COUNT(*) FROM deliveries WHERE id LIKE 'alert:custom-key:%'").fetchone()[0]

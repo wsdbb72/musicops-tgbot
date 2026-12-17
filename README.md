@@ -36,7 +36,9 @@ ADMIN_TG_ID=123456789
 STATE_DIR=/opt/navidrome-plex/state
 ```
 
-> `MUSICOPS_TOKEN` 留空时自动回退读取 `/opt/stack/musicops/config/web-password`；`ADMIN_TG_ID` 支持逗号、空格或分号分隔多个管理员 UID。
+> `MUSICOPS_TOKEN` 留空时自动回退读取 `/opt/stack/musicops/config/web-password`；`ADMIN_TG_ID` 支持逗号、空格或分号分隔多个管理员 UID（告警恢复投递也支持负数群组 chat_id）。
+>
+> 配置文件（如 config.json）可选键：`admin_username`（指定用于后台管理操作的 Navidrome 管理员用户名，未配置时自动取任一 `is_admin=1` 管理员）、`nav_public_url` / `plex_public_url`（`/find` 跳转链接使用的对外地址，缺省按 `nav_url` / `plex_url` 推导）。
 
 ## 相关项目
 

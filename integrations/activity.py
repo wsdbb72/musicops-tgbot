@@ -3,6 +3,7 @@ import contextlib
 import datetime as dt
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -12,6 +13,7 @@ from pathlib import Path
 TZ = dt.timezone(dt.timedelta(hours=8))
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS = set()
+LOG = logging.getLogger('activity')
 
 
 class Activity:
@@ -19,9 +21,8 @@ class Activity:
     ALERT_COOLDOWN = 21600       # 同一告警 6 小时内最多发一次（原 30 分钟过于频繁）
     ALERT_MIN_DURATION = 600     # 告警持续不足 10 分钟：静默恢复，不发「已恢复」
 
-    # 告警/恢复没有用户上下文，必须投递到管理员私聊；chat=0 会被 Telegram 拒绝并永久卡死。
-    DEFAULT_ADMIN_CHAT = 5097154800
-
+    # 告警/恢复没有用户上下文，需投递到管理员私聊/群组；未配置时明确跳过并记录日志，
+    # 不再内置任何个人默认 chat_id。
     def admin_chat(self):
         raw = self.config.get('admin_tg_ids')
         if raw in (None, '', []):
@@ -37,9 +38,10 @@ class Activity:
                 value = int(str(item).strip())
             except (TypeError, ValueError):
                 continue
-            if value > 0:
+            # Telegram 群组 chat_id 为合法负数，仅排除 0 与非法值。
+            if value != 0:
                 return value
-        return self.DEFAULT_ADMIN_CHAT
+        return 0
 
     def __init__(self, config):
         self.config = config
@@ -253,7 +255,11 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
             slot = int(now // self.ALERT_COOLDOWN)
             incident = row['opened'] if row else now
             delivery = 'alert:' + key + ':' + str(int(incident * 1000)) + ':' + str(slot)
-            db.execute("INSERT OR IGNORE INTO deliveries VALUES(?,?,?,'pending',?,?)", (delivery, self.admin_chat(), '⚠️ 音乐服务告警\n' + text, now, now))
+            chat_id = self.admin_chat()
+            if chat_id:
+                db.execute("INSERT OR IGNORE INTO deliveries VALUES(?,?,?,'pending',?,?)", (delivery, chat_id, '⚠️ 音乐服务告警\n' + text, now, now))
+            else:
+                LOG.warning('未配置管理员 Telegram chat_id，跳过告警投递 key=%s', key)
 
     def recovered(self, key, text, notify=True):
         duration = 0.0
@@ -271,7 +277,11 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
             db.execute('DELETE FROM journal WHERE id=?', ('alert-timeout-cnt:' + key,))
         # 抖动恢复（<10 分钟）不通知，避免「告警→恢复」成对刷屏
         if notify and duration >= self.ALERT_MIN_DURATION and row['last_sent'] >= row['opened']:
-            self.queue('recovery:' + key + ':' + str(int(time.time())), self.admin_chat(), '✅ 音乐服务已恢复\n' + text)
+            chat_id = self.admin_chat()
+            if chat_id:
+                self.queue('recovery:' + key + ':' + str(int(time.time())), chat_id, '✅ 音乐服务已恢复\n' + text)
+            else:
+                LOG.warning('未配置管理员 Telegram chat_id，跳过恢复通知 key=%s', key)
 
 
 def peak_slot(rows):

@@ -121,6 +121,10 @@ def dispatch(service, tg, action, data):
                 rows = _call_bridge(musicops_bridge.list_subscriptions_for_user, tg, config=cfg, is_admin=is_admin)
                 items = []
                 for r in rows:
+                    static_flag = bool(r.get('static_subscription'))
+                    if not static_flag and not r.get('artist_id') and not r.get('album_sub') and not str(r.get('platform') or '').strip() and not str(r.get('remote_id') or '').strip():
+                        # MusicOps 对无 platform/remote_id 的订阅只读本地保存列表，不会远端追新。
+                        static_flag = True
                     items.append({
                         'playlist_id': r.get('playlist_id', ''),
                         'name': r.get('name') or r.get('playlist_id', ''),
@@ -129,6 +133,8 @@ def dispatch(service, tg, action, data):
                         'interval_hours': r.get('interval_hours', 6),
                         'paused': bool(r.get('paused')),
                         'last_result': r.get('last_result', ''),
+                        'static_subscription': static_flag,
+                        'static_subscription_reason': r.get('static_subscription_reason', ''),
                     })
                 return {'subscriptions': items, 'count': len(items), 'is_admin': is_admin}
             if op == 'add_playlist':

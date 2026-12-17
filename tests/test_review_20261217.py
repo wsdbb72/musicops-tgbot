@@ -411,13 +411,16 @@ def test_issue2_1_catalog_map_cached_shared_and_invalidated(tmp_path):
     path.write_text(json.dumps({'nav_tracks': {'s1': 'p1'}, 'items': {'p1': {'guid': 'g1'}}}), encoding='utf-8')
     d1 = pi.load_catalog_map_cached(str(tmp_path))
     d2 = pi.load_catalog_map_cached(str(tmp_path))
-    assert d1 is d2 and d1['nav_tracks']['s1'] == 'p1'
+    assert d1 == d2 and d1['nav_tracks']['s1'] == 'p1'
+    # 返回浅拷贝，调用方修改顶层字段不污染缓存
+    d1['injected'] = True
+    assert 'injected' not in pi.load_catalog_map_cached(str(tmp_path))
 
     st = path.stat()
     path.write_text(json.dumps({'nav_tracks': {'s1': 'p2'}, 'items': {'p2': {'guid': 'g2'}}}), encoding='utf-8')
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
     d3 = pi.load_catalog_map_cached(str(tmp_path))
-    assert d3 is not d1 and d3['nav_tracks']['s1'] == 'p2'
+    assert d3 != d2 and d3['nav_tracks']['s1'] == 'p2'
 
     out, removed = pi.dedupe_by_plex({'state_dir': str(tmp_path)}, ['s1', 's2'])
     assert out == ['s1', 's2'] and removed == 0
@@ -671,7 +674,8 @@ def test_issue1_14_download_debounce_and_qdl_pick_dedupe(tmp_path):
         {'id': 't1', 'title': 'Song', 'artist': 'Art', 'album': 'Al', 'bit_depth': 24, 'sample_rate': 96},
     ], ttl=3600)
     cq = lambda cid: {'id': cid, 'data': 'acct:sub:qdl_pick:0:b1', 'from': {'id': 7002},
-                      'message': {'chat': {'id': 7002, 'type': 'private'}, 'message_id': 88}}
+                      'message': {'chat': {'id': 7002, 'type': 'private'}, 'message_id': 88,
+                                  'reply_markup': {'inline_keyboard': [[{'text': '直下', 'callback_data': 'acct:sub:qdl_pick:0:b1'}]]}}}
     assert ui.handle_callback(cq('cb1')) is True
     assert len([c for c in calls if c[1].get('op') == 'qobuz_dl']) == base_dl + 1
     assert any(a and a[0] == 'editMessageReplyMarkup' and k.get('message_id') == 88 for a, k in tg_calls)

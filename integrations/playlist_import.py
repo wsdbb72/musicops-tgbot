@@ -733,23 +733,29 @@ class _NavIndex(dict):
 
 
 def load_catalog_map_cached(state_dir):
-    """共享缓存 catalog-map.json 解析结果（按 mtime_ns/size 失效，锁保护），避免热路径重复全量解析。"""
+    """共享缓存 catalog-map.json 解析结果（按 mtime_ns/size 失效，锁保护），返回浅拷贝。
+    注意：缓存的嵌套字典/列表仍是共享只读数据，调用方禁止原地修改，只能读取。"""
     if not state_dir:
         return {}
     path = Path(state_dir) / 'catalog-map.json'
+    key = str(path.resolve())
     try:
         st = path.stat()
     except OSError:
+        # 文件被删除时同步清理缓存，避免继续返回陈旧的 catalog-map。
+        with _CATALOG_MAP_GUARD:
+            _CATALOG_MAP_CACHE.pop(key, None)
         return {}
-    key = str(path.resolve())
     signature = (st.st_mtime_ns, st.st_size)
     with _CATALOG_MAP_GUARD:
         cached = _CATALOG_MAP_CACHE.get(key)
         if cached and cached[0] == signature[0] and cached[1] == signature[1]:
-            return cached[2]
+            return dict(cached[2])
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
+        with _CATALOG_MAP_GUARD:
+            _CATALOG_MAP_CACHE.pop(key, None)
         return {}
     if not isinstance(data, dict):
         data = {}
@@ -757,7 +763,7 @@ def load_catalog_map_cached(state_dir):
         if len(_CATALOG_MAP_CACHE) >= 8 and key not in _CATALOG_MAP_CACHE:
             _CATALOG_MAP_CACHE.pop(next(iter(_CATALOG_MAP_CACHE)))
         _CATALOG_MAP_CACHE[key] = (signature[0], signature[1], data)
-    return data
+    return dict(data)
 
 
 def _load_catalog_map_index(state_dir: str):
@@ -1505,18 +1511,39 @@ def list_sync_stage(service, tg):
 
 
 def _nav_username(service, uid):
-    """从只读 nav_db 查 Navidrome 用户名；Subsonic 返回的 playlist.owner 是用户名而非 user.id。"""
-    nav_db = (getattr(service, 'config', None) or {}).get('nav_db')
-    if not nav_db or not Path(nav_db).exists():
-        return None
-    try:
-        db_uri = Path(nav_db).resolve().as_uri() + '?mode=ro'
-        with closing(sqlite3.connect(db_uri, uri=True, timeout=5)) as db:
-            row = db.execute('SELECT user_name FROM user WHERE id=?', (str(uid),)).fetchone()
-        return str(row[0]).strip() if row and row[0] is not None else None
-    except Exception as exc:
-        logger.debug('只读 nav_db 查询用户名失败: %s', exc)
-        return None
+    """从只读 nav_db 查 Navidrome 用户名；Subsonic 返回的 playlist.owner 是用户名而非 user.id。
+    nav_db 不可用时回退只读账户库 accounts.nav_username，避免覆盖校验误拒当前用户歌单。"""
+    cfg = getattr(service, 'config', None) or {}
+    nav_db = cfg.get('nav_db')
+    if nav_db and Path(nav_db).exists():
+        try:
+            db_uri = Path(nav_db).resolve().as_uri() + '?mode=ro'
+            with closing(sqlite3.connect(db_uri, uri=True, timeout=5)) as db:
+                row = db.execute('SELECT user_name FROM user WHERE id=?', (str(uid),)).fetchone()
+            if row and row[0] is not None:
+                return str(row[0]).strip()
+        except Exception as exc:
+            logger.debug('只读 nav_db 查询用户名失败，尝试账户库回退: %s', exc)
+    candidates = []
+    db_path = getattr(service, 'db_path', None)
+    if db_path:
+        candidates.append(Path(db_path))
+    if cfg.get('account_db'):
+        candidates.append(Path(cfg['account_db']))
+    for path in candidates:
+        try:
+            if not path.exists():
+                continue
+            db_uri = path.resolve().as_uri() + '?mode=ro'
+            with closing(sqlite3.connect(db_uri, uri=True, timeout=5)) as db:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone():
+                    continue
+                row = db.execute('SELECT nav_username FROM accounts WHERE nav_id=?', (str(uid),)).fetchone()
+            if row and row[0]:
+                return str(row[0]).strip()
+        except Exception as exc:
+            logger.debug('只读账户库查询 nav_username 失败: %s', exc)
+    return None
 
 
 def _nav_playlist_meta(service, playlist_id):
@@ -1549,13 +1576,16 @@ def _nav_playlist_meta(service, playlist_id):
         return None
 
 
-def _owner_matches(owner, uid, nav_username=None):
+def _owner_matches(owner, uid, nav_username=None, allow_unknown=False):
     owner = str(owner or '').strip()
     if not owner:
         return True
     if owner == str(uid):
         return True
     if nav_username and owner.casefold() == str(nav_username).strip().casefold():
+        return True
+    # nav_db 与账户库均不可用、无法解析用户名时，不因用户名/UUID 形态差异误拒用户自己的旧歌单。
+    if allow_unknown and not nav_username:
         return True
     return False
 
@@ -1730,7 +1760,7 @@ def _sync_single_subscription(service, record):
                 if row.get('public') or row.get('readonly') or row.get('isSmart'):
                     continue
                 owner = str(row.get('owner') or '').strip()
-                if owner and owner != nav_uid:
+                if owner and not _owner_matches(owner, nav_uid, nav_username):
                     continue
                 if str(row.get('name') or '').strip() == pl_name:
                     cand_id = str(row.get('id') or '')

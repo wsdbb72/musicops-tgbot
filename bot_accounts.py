@@ -55,6 +55,14 @@ class State:
             rows = db.execute("SELECT key,value,expires FROM kv WHERE key LIKE 'flow:%'").fetchall()
             for key, raw, expires in rows:
                 try:
+                    exp = float(expires) if expires is not None else 0.0
+                except (TypeError, ValueError):
+                    db.execute('DELETE FROM kv WHERE key=?', (key,))
+                    continue
+                # 先保留仍有效的活动 flow，不能因 until 脏数据误删未过期输入步骤。
+                if exp > now:
+                    continue
+                try:
                     value = json.loads(raw) if raw is not None else None
                 except (TypeError, ValueError):
                     db.execute('DELETE FROM kv WHERE key=?', (key,))
@@ -62,19 +70,14 @@ class State:
                 if not isinstance(value, dict):
                     db.execute('DELETE FROM kv WHERE key=?', (key,))
                     continue
-                try:
-                    exp = float(expires) if expires is not None else 0.0
-                except (TypeError, ValueError):
-                    db.execute('DELETE FROM kv WHERE key=?', (key,))
-                    continue
                 until_raw = value.get('until')
                 try:
                     until = float(until_raw) if until_raw not in (None, '') else 0.0
                 except (TypeError, ValueError):
-                    # until 脏数据无法判断过期时间，直接清理避免整次 cleanup 回滚。
+                    # 已过期/遗留行且 until 脏数据无法判断保留，直接清理避免整次 cleanup 回滚。
                     db.execute('DELETE FROM kv WHERE key=?', (key,))
                     continue
-                if exp > now or until > now:
+                if until > now:
                     continue
                 step = str(value.get('step') or '')
                 if step == 'closed' and max(exp, until) >= cutoff:
@@ -254,32 +257,52 @@ class AccountUI:
 
     def handle_direct_dl_query(self, uid, raw, auto_single=False):
         raw = (raw or '').strip()
-        if not self.state.claim_once('qdl-debounce:' + str(uid), ttl=3):
+        inflight_key = 'qdl-inflight:' + str(uid)
+        cooldown_key = 'qdl-cooldown:' + str(uid)
+        if self.state.get(cooldown_key):
             self.send(uid, '⏳ 上一条 Qobuz 检索还在处理中，请稍候再试。')
             return
-        self.send(uid, f'🔎 正在 Qobuz 检索「{self._preview(raw)}」无损音频…')
-        res = self.client.call(uid, 'musicops_sub', op='qobuz_search', query=raw)
-        if not res.get('ok'):
-            self.error(uid, res); return
-        items = res.get('items') or []
-        if not items:
-            self.send(uid, 'Qobuz 未找到匹配的可用无损曲目，请换个关键词（推荐原版英文/繁体名）重试。'); return
-        if auto_single and len(items) == 1:
-            it = items[0]
-            self.send(uid, f'⏳ 正在从 Qobuz 拉取无损文件：<b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b>，稍候直接发送到当前对话…')
-            res = self.client.call(uid, 'musicops_sub', op='qobuz_dl', track_id=str(it.get('id','')), title=str(it.get('title','')), artist=str(it.get('artist','')))
-            if not res.get('ok'):
-                self.error(uid, res)
+        # 检索请求可能超过 3 秒：处理中 claim TTL 需大于 Client.call 超时（300s），结束后再转入短冷却。
+        if not self.state.claim_once(inflight_key, ttl=330):
+            self.send(uid, '⏳ 上一条 Qobuz 检索还在处理中，请稍候再试。')
             return
-        batch_id = secrets.token_hex(4)
-        self.state.put(f'qdl-cands:{uid}:{batch_id}', items, ttl=3600)
-        lines = ['⬇️ <b>Qobuz 直下无损文件（不入库，点选后直接发送到当前对话）：</b>']
-        kb = []
-        for i, it in enumerate(items):
-            spec = f'{it.get("bit_depth") or 16}bit/{it.get("sample_rate") or 44.1}kHz'
-            lines.append(f'{i+1}. <b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b> · 《{self.esc(it.get("album",""))}》 [{self.esc(spec)}]')
-            kb.append([{'text': f'⬇️ #{i+1} 直下 {str(it.get("title",""))[:20]} ({spec})', 'callback_data': f'acct:sub:qdl_pick:{i}:{batch_id}'}])
-        self.send(uid, '\n'.join(lines), keyboard=kb)
+        try:
+            self.send(uid, f'🔎 正在 Qobuz 检索「{self._preview(raw)}」无损音频…')
+            res = self.client.call(uid, 'musicops_sub', op='qobuz_search', query=raw)
+            if not res.get('ok'):
+                self.error(uid, res); return
+            items = res.get('items') or []
+            if not items:
+                self.send(uid, 'Qobuz 未找到匹配的可用无损曲目，请换个关键词（推荐原版英文/繁体名）重试。'); return
+            if auto_single and len(items) == 1:
+                it = items[0]
+                track_id = str(it.get('id') or '')
+                auto_key = 'qdl-auto:' + str(uid) + ':' + (track_id or str(hash(raw)))
+                if not self.state.claim_once(auto_key, ttl=60):
+                    self.send(uid, '⏳ 该曲目直下已提交，请勿重复点击。')
+                    return
+                self.send(uid, f'⏳ 正在从 Qobuz 拉取无损文件：<b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b>，稍候直接发送到当前对话…')
+                try:
+                    res = self.client.call(uid, 'musicops_sub', op='qobuz_dl', track_id=track_id, title=str(it.get('title','')), artist=str(it.get('artist','')))
+                except Exception:
+                    self.state.remove(auto_key)
+                    raise
+                if not res.get('ok'):
+                    self.state.remove(auto_key)
+                    self.error(uid, res)
+                return
+            batch_id = secrets.token_hex(4)
+            self.state.put(f'qdl-cands:{uid}:{batch_id}', items, ttl=3600)
+            lines = ['⬇️ <b>Qobuz 直下无损文件（不入库，点选后直接发送到当前对话）：</b>']
+            kb = []
+            for i, it in enumerate(items):
+                spec = f'{it.get("bit_depth") or 16}bit/{it.get("sample_rate") or 44.1}kHz'
+                lines.append(f'{i+1}. <b>{self.esc(it.get("artist",""))} - {self.esc(it.get("title",""))}</b> · 《{self.esc(it.get("album",""))}》 [{self.esc(spec)}]')
+                kb.append([{'text': f'⬇️ #{i+1} 直下 {str(it.get("title",""))[:20]} ({spec})', 'callback_data': f'acct:sub:qdl_pick:{i}:{batch_id}'}])
+            self.send(uid, '\n'.join(lines), keyboard=kb)
+        finally:
+            self.state.remove(inflight_key)
+            self.state.put(cooldown_key, '1', ttl=3)
 
     def handle_message(self,msg):
         entered=msg.get('text') or '';raw=entered.strip();uid=(msg.get('from') or {}).get('id');chat=msg.get('chat') or {};chat_id=chat.get('id')
@@ -483,12 +506,17 @@ class AccountUI:
         if action.startswith('pl|'):
             try:_,mode,key=action.split('|',2)
             except ValueError:return True
-            once_key='pl-used:'+str(uid)+':'+key+':'+mode
+            message = cq.get('message') or {}
+            # 防重 key 纳入消息维度：同一歌单重新导入产生新消息/新按钮时可再次操作。
+            msg_token = message.get('message_id')
+            if msg_token in (None, ''):
+                msg_token = message.get('edit_date') or cq.get('id') or secrets.token_hex(4)
+            once_key='pl-used:'+str(uid)+':'+key+':'+mode+':'+str(msg_token)
             # 大歌单 apply 可能接近 Client.call 300s 超时，claim TTL 必须明显大于调用超时。
             if not self.state.claim_once(once_key,ttl=900):
                 self.send(uid,'⏳ 该歌单按钮已处理或正在处理，请勿重复点击。')
                 return True
-            message_id=(cq.get('message') or {}).get('message_id')
+            message_id=message.get('message_id')
             try:
                 result=self.apply_import(uid,key,mode)
             except Exception:
@@ -647,18 +675,29 @@ class AccountUI:
                     if message_id and chat.get('id'):
                         target_cb = 'acct:' + action
                         markup = message.get('reply_markup')
-                        kb = []
+                        kb = None
                         if isinstance(markup, dict) and isinstance(markup.get('inline_keyboard'), list):
+                            new_kb = []
+                            removed = False
                             for row in markup['inline_keyboard']:
                                 if not isinstance(row, list):
                                     continue
-                                kept = [btn for btn in row if isinstance(btn, dict) and btn.get('callback_data') != target_cb]
+                                kept = []
+                                for btn in row:
+                                    if isinstance(btn, dict) and btn.get('callback_data') == target_cb:
+                                        removed = True
+                                    else:
+                                        kept.append(btn)
                                 if kept:
-                                    kb.append(kept)
-                        try:
-                            self.tg('editMessageReplyMarkup', chat_id=chat['id'], message_id=message_id, reply_markup={'inline_keyboard': kb})
-                        except Exception:
-                            pass
+                                    new_kb.append(kept)
+                            if removed:
+                                kb = new_kb
+                        # 仅在 payload 合法且找到目标按钮时局部移除；无 reply_markup 或找不到时不动原键盘。
+                        if kb is not None:
+                            try:
+                                self.tg('editMessageReplyMarkup', chat_id=chat['id'], message_id=message_id, reply_markup={'inline_keyboard': kb})
+                            except Exception:
+                                pass
             else:
                 self.state.remove(once_key)
                 self.send(uid, '⚠️ 该直下列表已过期，请重新检索。')
@@ -1304,6 +1343,9 @@ class AccountUI:
         ]
         if sub_failed:
             lines.append('订阅未建立原因：' + self.esc(str(added.get('subscribe_error') or '上游未确认订阅')) + '。可稍后重新发送链接重试周期订阅。')
+        if added.get('static_subscription') or added.get('remote_subscribe_skipped'):
+            static_reason = str(added.get('static_subscription_reason') or added.get('remote_subscribe_skipped') or '仅按当前已保存列表周期检查，不会自动拉取远端新增曲目。')
+            lines.append('📌 静态订阅（不追新）：' + self.esc(static_reason))
         if pid:
             lines.append(f'ID：<code>{self.esc(pid)}</code>')
         if added.get('track_count'):
@@ -1403,7 +1445,10 @@ class AccountUI:
                 else:
                     kind = '🎧 歌单'
                 st = '⏸ 暂停' if it.get('paused') else '✅ 运行中'
-                lines.append(f'{idx}. {kind} <b>{self.esc(it.get("name"))}</b> · {st}')
+                static_txt = ' · 静态订阅（不追新）' if it.get('static_subscription') else ''
+                lines.append(f'{idx}. {kind} <b>{self.esc(it.get("name"))}</b> · {st}{static_txt}')
+                if it.get('static_subscription_reason'):
+                    lines.append(f'   说明：{self.esc(str(it.get("static_subscription_reason"))[:80])}')
                 lines.append(f'   ID: <code>{self.esc(it.get("playlist_id"))}</code> · 每 {self.esc(it.get("interval_hours", 6))}h')
                 if it.get('last_result'):
                     lines.append(f'   最近：{self.esc(str(it.get("last_result"))[:70])}')

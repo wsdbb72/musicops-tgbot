@@ -686,31 +686,50 @@ _MB_MIN_INTERVAL = 1.0
 _MB_CACHE_TTL = 300.0
 _MB_CACHE_MAX = 256
 _MB_BACKOFF_SECONDS = 5.0
-_MB_LOCK = threading.Lock()
+_MB_RATE_LOCK = threading.Lock()
 _MB_GUARD = threading.Lock()
 _MB_LAST_REQUEST = 0.0
 _MB_BACKOFF_UNTIL = 0.0
 _MB_CACHE = {}
+_MB_INFLIGHT = {}
 
 
 def _mb_get(path, params):
-    """MusicBrainz 查询：进程级节流（约 1 req/s）+ 短期缓存 + 失败退避。"""
+    """MusicBrainz 查询：无阻塞缓存命中 + 进程级节流（约 1 req/s）+ 同 key single-flight + 失败退避。"""
     global _MB_LAST_REQUEST, _MB_BACKOFF_UNTIL
     cache_key = (path, tuple(sorted((str(k), str(v)) for k, v in (params or {}).items())))
-    with _MB_LOCK:
+    with _MB_GUARD:
         now = time.monotonic()
-        with _MB_GUARD:
-            cached = _MB_CACHE.get(cache_key)
-            if cached and cached[0] > now:
-                return copy.deepcopy(cached[1])
-            if now < _MB_BACKOFF_UNTIL:
-                raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
+        cached = _MB_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return copy.deepcopy(cached[1])
+        if now < _MB_BACKOFF_UNTIL:
+            raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
+        inflight = _MB_INFLIGHT.get(cache_key)
+        if inflight is None:
+            inflight = {'event': threading.Event(), 'data': None, 'error': None}
+            _MB_INFLIGHT[cache_key] = inflight
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        inflight['event'].wait()
+        if inflight['error'] is not None:
+            raise MusicOpsError(str(inflight['error']))
+        return copy.deepcopy(inflight['data'])
+    try:
+        # 仅串行化节流时间戳等待，不把网络请求或缓存命中锁在同一临界区。
+        with _MB_RATE_LOCK:
+            with _MB_GUARD:
+                now = time.monotonic()
+                if now < _MB_BACKOFF_UNTIL:
+                    raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
+            wait = _MB_MIN_INTERVAL - (time.monotonic() - _MB_LAST_REQUEST)
+            if wait > 0:
+                time.sleep(wait)
+            _MB_LAST_REQUEST = time.monotonic()
         url = 'https://musicbrainz.org/ws/2/' + path + '?' + urllib.parse.urlencode({**(params or {}), 'fmt': 'json'})
         req = urllib.request.Request(url, headers={'User-Agent': 'MusicOpsBot/1.0 (https://github.com/wsdbb72/MusicOps)'})
-        wait = _MB_MIN_INTERVAL - (now - _MB_LAST_REQUEST)
-        if wait > 0:
-            time.sleep(wait)
-        _MB_LAST_REQUEST = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode('utf-8', 'replace'))
@@ -726,7 +745,15 @@ def _mb_get(path, params):
                 while len(_MB_CACHE) >= _MB_CACHE_MAX:
                     _MB_CACHE.pop(next(iter(_MB_CACHE)))
             _MB_CACHE[cache_key] = (time.monotonic() + _MB_CACHE_TTL, data)
+        inflight['data'] = data
         return copy.deepcopy(data)
+    except Exception as err:
+        inflight['error'] = err
+        raise
+    finally:
+        with _MB_GUARD:
+            _MB_INFLIGHT.pop(cache_key, None)
+        inflight['event'].set()
 
 
 def _itunes_countries_for(text: str):
@@ -1135,28 +1162,43 @@ def _extract_queued_count(enq: dict, fallback: int = 0) -> int:
 
 
 def _fallback_name_suffix(platform: str, remote_id: str, display_name: str) -> str:
-    """生成用于唯一标识兜底歌单的 ASCII 后缀（平台+远端 ID，缺省用短哈希）。"""
+    """生成用于唯一标识兜底歌单的 ASCII 后缀（平台+远端 ID；过长/缺失时用固定 16 位哈希兜底）。"""
     plat = re.sub(r'[^a-z0-9]+', '', str(platform or 'playlist').lower()) or 'playlist'
-    rid = re.sub(r'[^A-Za-z0-9_-]+', '', str(remote_id or '')).strip('_-').lower()
+    plat = plat[:8]
+    rid_raw = str(remote_id or '').strip()
+    rid = re.sub(r'[^A-Za-z0-9_-]+', '', rid_raw).strip('_-').lower()
     if rid:
-        suffix = rid if rid.startswith(plat + '-') or rid.startswith(plat + '_') else f'{plat}-{rid}'
-    else:
-        digest = hashlib.sha1(f'{plat}:{display_name or ""}'.encode('utf-8')).hexdigest()[:10]
-        suffix = f'{plat}-{digest}'
-    return suffix[:64]
+        candidate = rid if rid.startswith(plat + '-') or rid.startswith(plat + '_') else f'{plat}-{rid}'
+        if len(candidate) <= 32:
+            return candidate
+        digest = hashlib.sha1(f'{plat}:{rid_raw}'.encode('utf-8')).hexdigest()[:16]
+        return f'{plat}-{digest}'
+    digest = hashlib.sha1(f'{plat}:{display_name or ""}'.encode('utf-8')).hexdigest()[:16]
+    return f'{plat}-{digest}'
 
 
-def _ascii_save_name(platform: str, remote_id: str, display_name: str) -> str:
-    """为兜底保存生成 MusicOps playlistSlug 可接受的 ASCII 唯一名。"""
-    suffix = _fallback_name_suffix(platform, remote_id, display_name).replace('-', '_')
-    return ('fb_' + re.sub(r'[^a-z0-9_]+', '_', suffix))[:64]
+def _musicops_playlist_slug(name: str) -> str:
+    """模拟 MusicOps playlistSlug 规则：仅保留 a-z0-9_，其余字符转 -，上限 80 字符。"""
+    return re.sub(r'[^a-z0-9_]', '-', str(name or '').lower())[:80]
+
+
+_SAVE_NAME_MAX_LEN = 80
 
 
 def _friendly_save_name(platform: str, remote_id: str, display_name: str) -> str:
-    """展示名 + ASCII 唯一后缀：既友好可读，又保证 playlistSlug 非空且同名歌单不互相覆盖。"""
+    """展示名 + ASCII 唯一后缀：为唯一后缀预留预算并优先保留，确保 slug ≤80 且同名不覆盖。"""
     base = str(display_name or '').strip() or f'{platform or "playlist"} 歌单'
     suffix = _fallback_name_suffix(platform, remote_id, display_name)
-    return f'{base[:80]} [{suffix}]'[:120]
+    tail = f' [{suffix}]'
+    # 预留 suffix + " [" + "]" 的字节位置，必要时截 base 而不截后缀，避免 playlistSlug 截断导致撞名。
+    budget = max(0, _SAVE_NAME_MAX_LEN - len(tail))
+    base = base[:budget]
+    name = f'{base}{tail}'
+    # 极端情况下若展示名含多字节字符或控制字符导致 slug 仍超限，按字符再收缩一次直到 slug ≤80。
+    while len(name) > 1 and len(_musicops_playlist_slug(name)) > _SAVE_NAME_MAX_LEN:
+        base = base[:-1]
+        name = f'{base}{tail}'
+    return name
 
 
 def _save_and_enqueue_lines(
@@ -1225,6 +1267,9 @@ def _save_and_enqueue_lines(
     sub_ok = False
     sub_error = ''
     remote_sub_skipped = ''
+    static_reason = ''
+    if subscribe and not subscribe_remote:
+        static_reason = '该平台暂不支持 MusicOps 远端自动追新，已按本地已保存列表静态订阅（不追新）。'
     if subscribe and pid:
         # 先写占位（已知 playlist_id），再建远端订阅；中途退出也能对账补回 owner
         _record_pending_sub_claim('', tg_id, pid=pid)
@@ -1242,6 +1287,7 @@ def _save_and_enqueue_lines(
                     sub_payload['remote_id'] = remote_text
                 else:
                     remote_sub_skipped = f'远端歌单 ID 不合法（需 4–80 位字母/数字/_/-），已按静态订阅处理：{remote_text!r}'
+                    static_reason = remote_sub_skipped
                     logger.warning('跳过远端订阅参数 %s: %s', plat, remote_sub_skipped)
             _v1('/v1/subscriptions', sub_payload, timeout=30)
             _claim_sub_owner('', pid, tg_id)
@@ -1336,6 +1382,9 @@ def _save_and_enqueue_lines(
         out['subscribe_error'] = sub_error
     if remote_sub_skipped:
         out['remote_subscribe_skipped'] = remote_sub_skipped
+    if subscribe and (static_reason or remote_sub_skipped):
+        out['static_subscription'] = True
+        out['static_subscription_reason'] = static_reason or remote_sub_skipped
     if isinstance(extra_meta, dict):
         for k, v in extra_meta.items():
             if v not in (None, ''):

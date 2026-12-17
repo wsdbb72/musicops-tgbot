@@ -22,7 +22,8 @@ import unicodedata
 
 LOG = logging.getLogger('music-daily')
 _MEDIA_CACHE_GUARD = threading.Lock()
-_MEDIA_CACHE = {}  # (nav_db, mtime_ns, size) -> list[dict]
+_MEDIA_CACHE = {}  # 仅保留最新一份 (nav_db路径, 主文件/WAL签名) -> (expire_monotonic, list[dict])
+_MEDIA_CACHE_TTL = 30.0
 
 
 def _catalog_map_for(config):
@@ -45,18 +46,29 @@ def _catalog_map_for(config):
             return {}
 
 
+def _media_db_signature(nav_db):
+    """签名同时纳入主库与 -wal 文件（SQLite WAL 写入不更新主库 mtime），并用短 TTL 兜底。"""
+    parts = []
+    for suffix in ('', '-wal'):
+        try:
+            st = Path(str(nav_db) + suffix).stat()
+            parts.append((suffix, st.st_mtime_ns, st.st_size))
+        except OSError:
+            parts.append((suffix, None, None))
+    return (str(Path(nav_db).resolve()), tuple(parts))
+
+
 def _all_media_songs(config):
-    """按 nav_db (mtime_ns, size) 缓存全量曲目基础信息，各用户再按权限过滤并复制字典避免互相污染。"""
+    """按主库+WAL 签名与短 TTL 缓存全量曲目基础信息，只保留最新 1 份；各用户再按权限过滤并复制字典。"""
     nav_db = config['nav_db']
     try:
-        st = Path(nav_db).stat()
+        signature = _media_db_signature(nav_db)
     except OSError:
         return []
-    key = (str(Path(nav_db).resolve()), st.st_mtime_ns, st.st_size)
     with _MEDIA_CACHE_GUARD:
-        cached = _MEDIA_CACHE.get(key)
-        if cached is not None:
-            return cached
+        cached = _MEDIA_CACHE.get(signature)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
     with closing(sqlite3.connect('file:' + nav_db + '?mode=ro', uri=True)) as db:
         columns = {r[1] for r in db.execute('PRAGMA table_info(media_file)')}
         mbid_col = 'mbz_recording_id' if 'mbz_recording_id' in columns else "''"
@@ -69,9 +81,8 @@ def _all_media_songs(config):
         for row in rows
     ]
     with _MEDIA_CACHE_GUARD:
-        if len(_MEDIA_CACHE) >= 4 and key not in _MEDIA_CACHE:
-            _MEDIA_CACHE.pop(next(iter(_MEDIA_CACHE)))
-        _MEDIA_CACHE[key] = songs
+        _MEDIA_CACHE.clear()
+        _MEDIA_CACHE[signature] = (time.monotonic() + _MEDIA_CACHE_TTL, songs)
     return songs
 
 

@@ -23,12 +23,10 @@ class Activity:
 
     # 告警/恢复没有用户上下文，需投递到管理员私聊/群组；未配置时明确跳过并记录日志，
     # 不再内置任何个人默认 chat_id。
-    def admin_chat(self):
-        raw = self.config.get('admin_tg_ids')
+    @staticmethod
+    def _parse_chat_id(raw):
         if raw in (None, '', []):
-            raw = self.config.get('admin_tg_id')
-        if raw in (None, '', []):
-            raw = os.environ.get('ADMIN_TG_ID')
+            return 0
         if isinstance(raw, (list, tuple, set)):
             candidates = list(raw)
         else:
@@ -42,6 +40,39 @@ class Activity:
             if value != 0:
                 return value
         return 0
+
+    def _telegram_env_admin(self):
+        path = str(
+            self.config.get('admin_env_file')
+            or self.config.get('telegram_env_file')
+            or '/opt/navidrome-plex/telegram.env'
+        ).strip()
+        if not path:
+            return 0
+        try:
+            with open(path, encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith('ADMIN_TG_ID='):
+                        value = line.split('=', 1)[1].strip().strip('"').strip("'")
+                        chat = self._parse_chat_id(value)
+                        if chat:
+                            return chat
+        except OSError:
+            return 0
+        return 0
+
+    def admin_chat(self):
+        # 每个来源把 0/空白/空串都视为未配置继续回退（包括 config admin_tg_id=0 不能屏蔽 env）。
+        for raw in (
+            self.config.get('admin_tg_ids'),
+            self.config.get('admin_tg_id'),
+            os.environ.get('ADMIN_TG_ID'),
+        ):
+            chat = self._parse_chat_id(raw)
+            if chat:
+                return chat
+        return self._telegram_env_admin()
 
     def __init__(self, config):
         self.config = config

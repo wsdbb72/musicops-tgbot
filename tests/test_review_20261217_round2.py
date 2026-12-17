@@ -246,7 +246,7 @@ def test_m2_state_cleanup_legacy_flow_rows_and_dirty_until(tmp_path):
     keys = []
     with state.db() as db:
         keys = [r[0] for r in db.execute("SELECT key FROM kv WHERE key LIKE 'flow:%' ORDER BY key")]
-    assert keys == ['flow:2', 'flow:3']
+    assert keys == ['flow:2', 'flow:3', 'flow:5']
 
 
 # ── M3: 保存名展示友好 + ASCII 唯一后缀 ────────────────────────────────────

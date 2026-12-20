@@ -192,6 +192,35 @@ class Client:
                     return {'ok': False, 'code': 'temporary', 'message': '网络连接暂时不稳定，已自动重试，请稍后继续；无需重复点击提交。'}
                 return {'ok': False, 'code': 'temporary', 'message': '账号服务暂时未完成，请稍后重试；如持续出现可 /status 查看服务状态或联系管理员。'}
 
+def parse_merge_command(args_text, now=None):
+    """解析 /merge 参数：支持 `名称 | 来源1 | 来源2`、换行/竖线分隔及直接 `链接1 链接2` 默认命名。"""
+    text = str(args_text or '').strip()
+    if not text:
+        return {'mode': 'guide', 'name': '', 'sources': []}
+    default_name = '合并歌单 ' + time.strftime('%m-%d', time.localtime(now if now is not None else time.time()))
+    def _is_url(token):
+        return bool(re.match(r'^https?://', str(token or '').strip(), re.I))
+    segments = [part.strip() for part in re.split(r'[|\r\n]+', text) if part.strip()]
+    if len(segments) >= 2:
+        name = segments[0][:120] or default_name
+        sources = []
+        for seg in segments[1:]:
+            tokens = seg.split()
+            if len(tokens) > 1 and all(_is_url(t) for t in tokens):
+                sources.extend(tokens)
+            else:
+                sources.append(seg)
+        return {'mode': 'merge', 'name': name, 'sources': sources}
+    tokens = text.split()
+    if all(_is_url(t) for t in tokens):
+        return {'mode': 'merge', 'name': default_name, 'sources': tokens}
+    first_url = next((i for i, t in enumerate(tokens) if _is_url(t)), -1)
+    if first_url > 0 and all(_is_url(t) for t in tokens[first_url:]):
+        name = ' '.join(tokens[:first_url])[:120] or default_name
+        return {'mode': 'merge', 'name': name, 'sources': tokens[first_url:]}
+    return {'mode': 'merge', 'name': default_name, 'sources': tokens}
+
+
 class AccountUI:
     _sync_pl_sem = threading.BoundedSemaphore(8)
     _sync_pl_lock = threading.Lock()
@@ -406,7 +435,7 @@ class AccountUI:
         if not uid or not raw:return False
         cmd=raw.split(None,1)[0].split('@')[0].lower() if raw.startswith('/') else ''
         args=raw.split(None,1)[1].strip().lower() if len(raw.split(None,1))>1 else ''
-        commands={'/signup','/login','/unbind','/解绑','/sub','/subscribe','/订阅','/download','/status','/bindstatus','/cancel','/services','/daily','/start','/help','/menu','/find','/sync','/health','/stats','/lastfm','/import','/歌单'}
+        commands={'/signup','/login','/unbind','/解绑','/sub','/subscribe','/订阅','/download','/status','/bindstatus','/cancel','/services','/daily','/start','/help','/menu','/find','/sync','/health','/stats','/lastfm','/import','/歌单','/merge','/合并'}
         if chat.get('type','private')!='private':
             if cmd in commands: self.private_link(chat_id);return True
             return False
@@ -425,7 +454,11 @@ class AccountUI:
                     '② 在你自己的 Navidrome 里生成同样排序的歌单，Plex 约 5 分钟后自动同步\n'
                     '③ 把库里没有的歌列出来（歌名 / 歌手 / 专辑）\n\n'
                     '同一个歌单再发一次时，可以选择<b>覆盖原歌单</b>或<b>生成新歌单</b>。\n\n'
-                    '💡 现在也可以直接在 /sub 订阅或单次入库歌单完成后，一键选择同步创建到你的 Navidrome & Plex 歌单。\n\n如需单独导入，直接把链接发过来就行（单次最多 20000 首）。')
+                    '💡 现在也可以直接在 /sub 订阅或单次入库歌单完成后，一键选择同步创建到你的 Navidrome & Plex 歌单。\n\n如需单独导入，直接把链接发过来就行（单次最多 20000 首）。\n\n🔀 /merge 可把多个外部歌单或已有 Navidrome 歌单合并去重成一个歌单，发送 /merge 查看用法。')
+                return True
+            if cmd in ('/merge','/合并'):
+                raw_args = raw.split(None,1)[1].strip() if len(raw.split(None,1))>1 else ''
+                self.handle_merge_command(uid, raw_args)
                 return True
             if cmd=='/lastfm':
                 self.render_lastfm(uid,raw.split(None,1)[1] if len(raw.split(None,1))>1 else 'status');return True
@@ -451,6 +484,7 @@ class AccountUI:
                     text='<b>欢迎来到音乐电台</b>\n\n① 没有 Navidrome 账号：/signup 自助注册；已有账号：/login navi。\n② 先注册 Plex 账号，再 /login plex，用注册邮箱完成官方授权、接收音乐库邀请。两端可任意顺序绑定。\n③ /status 查看进度；两端验证成功后解锁点歌、个人电台和同步。\n\n⚠️ 电台只能在 Navidrome 端收听（Plexamp 不支持自定义直播流）。想听电台请先切换到 Navi。\n\n/cancel 退出当前输入步骤，已绑定账号保留。请只在私聊中输入账号信息，机器人不会索要 Plex 密码。'
                 if cmd=='/help':text+='\n\n'+self.legacy_help
                 text+='\n\n🎵 /lastfm 绑定 Last.fm，同步双端听歌记录、查看个人榜单与喜欢。'
+                text+='\n🔀 /merge 合并外部链接或已有 Navidrome 歌单（去重保序）'
                 text+='\n📡 /sub 订阅歌单或歌手（自动走 MusicOps 无损下载入库）\n🔓 /unbind 解绑 Navidrome 或 Plex 账号'
                 text+='\n⬇️ /download 歌手 歌名：从 Qobuz 直接下载无损文件到当前对话（不入库）'
                 self.send(uid,text,keyboard=self.buttons(status if status.get('ok') else None))
@@ -968,6 +1002,64 @@ class AccountUI:
                'kuwo':'酷我音乐','migu':'咪咕音乐','bilibili':'bilibili','applemusic':'Apple Music',
                'spotify':'Spotify','youtube':'YouTube Music'}.get(platform,platform)
         self.send(uid,'这个歌单需要登录 <b>'+self.esc(label)+'</b>。当前版本暂不支持在聊天内扫码或粘贴 Cookie 登录，请先在 MusicOps 网页端登录对应平台，再回来重新发送歌单链接。')
+    def handle_merge_command(self, uid, raw_args=''):
+        parsed = parse_merge_command(raw_args)
+        if parsed.get('mode') == 'guide':
+            lines = [
+                '🔀 <b>合并歌单</b>',
+                '',
+                '用法：',
+                '• <code>/merge 新歌单名 | 来源1 | 来源2 ...</code>',
+                '• 来源可以是外部歌单链接（http/https），或你已有的 Navidrome 歌单名称 / ID，支持换行或 | 分隔。',
+                '• 也可以直接发送 <code>/merge 链接1 链接2</code>，自动命名为「合并歌单 MM-DD」。',
+                '• 同名歌单已存在时会去重追加新曲目；不会重复添加已有歌曲。',
+            ]
+            result = self.client.call(uid, 'playlist_import', stage='list_nav')
+            if result.get('ok'):
+                playlists = result.get('playlists') or []
+                if playlists:
+                    lines.append('')
+                    lines.append('<b>你的 Navidrome 歌单（前 20 个）：</b>')
+                    for pl in playlists[:20]:
+                        lines.append('• ' + self.esc(pl.get('name')) + '（' + str(pl.get('song_count', 0)) + ' 首）')
+                else:
+                    lines.append('')
+                    lines.append('你当前还没有 Navidrome 歌单，可以直接用外部歌单链接合并。')
+            else:
+                lines.append('')
+                lines.append('暂时无法读取你的 Navidrome 歌单：' + self.esc(result.get('message') or '请稍后重试'))
+            self.send(uid, '\n'.join(lines))
+            return
+        self.send(uid, '⏳ 正在合并歌单（解析来源、匹配曲库并写入 Navidrome）…')
+        result = self.client.call(
+            uid,
+            'playlist_import',
+            stage='merge',
+            name=parsed.get('name') or '',
+            sources=parsed.get('sources') or [],
+        )
+        if not result.get('ok'):
+            self.error(uid, result)
+            return
+        lines = [
+            '✅ <b>已合并歌单</b>',
+            '<b>' + self.esc(result.get('name')) + '</b>',
+            '来源数：<b>' + str(result.get('source_count', 0)) + '</b>',
+            '新增：<b>' + str(result.get('added_count', 0)) + '</b> 首',
+            '去重跳过：<b>' + str(result.get('skipped_dup_count', 0)) + '</b> 首',
+            '库内缺失：<b>' + str(result.get('missing_count', 0)) + '</b> 首',
+            '最终总首数：<b>' + str(result.get('total_count', 0)) + '</b> 首',
+        ]
+        problem_sources = [s for s in (result.get('sources') or []) if isinstance(s, dict) and s.get('error')]
+        if problem_sources:
+            lines.append('')
+            lines.append('<b>部分来源未合并：</b>')
+            for src in problem_sources[:5]:
+                lines.append('• ' + self.esc(src.get('title') or src.get('source')) + '：' + self.esc(src.get('error')))
+            if len(problem_sources) > 5:
+                lines.append('…另有 ' + str(len(problem_sources) - 5) + ' 个来源失败')
+        self.send(uid, '\n'.join(lines))
+
     def start_import(self,uid,url,auto_apply=False,skip_auto_fill=False):
         self.send(uid,'🎧 正在解析歌单…')
         result=self.client.call(uid,'playlist_import',stage='parse',url=url)

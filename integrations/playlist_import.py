@@ -50,6 +50,7 @@ QQ_RE = re.compile(
     re.I,
 )
 QQ_SHORT_RE = re.compile(r'c6?\.y\.qq\.com/(?:base/fcgi-bin/u\?__=|base/fcgi-bin/u\?.*?__=)([A-Za-z0-9]+)', re.I)
+APPLEMUSIC_RE = re.compile(r'pl\.[A-Za-z0-9.-]+', re.I)
 
 MAX_TRACKS = 20000         # 单次导入总上限（约 2 万首）
 BATCH_SIZE = 200           # 每批匹配曲目数（约 10–15 秒，单请求不超时）
@@ -629,6 +630,141 @@ def fetch_qq(url):
         'complete': not incomplete,
         'incomplete': incomplete,
         'truncated': truncated,
+        'reason': reason,
+    }
+
+
+def _applemusic_safe_url(url):
+    allowed_hosts = ('music.apple.com',)
+    if _is_safe_public_url(url, allowed_hosts=allowed_hosts):
+        return True
+    # 透明代理（如 Clash fake-ip）会把公开域名解析到 RFC2544 198.18.0.0/15；
+    # 仅对白名单 music.apple.com 且解析结果全在该保留段时放行，真实内网地址仍拦截。
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() not in ('http', 'https') or parsed.username or parsed.password:
+            return False
+        port = parsed.port
+        if port not in (None, 80, 443):
+            return False
+        host = (parsed.hostname or '').strip().lower().rstrip('.')
+        if not _host_matches(host, allowed_hosts):
+            return False
+        infos = socket.getaddrinfo(host, port or (443 if parsed.scheme.lower() == 'https' else 80), type=socket.SOCK_STREAM)
+        fake_net = ipaddress.ip_network('198.18.0.0/15')
+        ips = [ipaddress.ip_address(info[4][0].split('%', 1)[0]) for info in infos if info[4]]
+        return bool(ips) and all(isinstance(ip, ipaddress.IPv4Address) and ip in fake_net for ip in ips)
+    except Exception:
+        return False
+
+
+class _AppleMusicRedirectHandler(_SafeRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        if not _applemusic_safe_url(target):
+            raise urllib.error.URLError('blocked unsafe redirect target')
+        return urllib.request.HTTPRedirectHandler.redirect_request(self, req, fp, code, msg, headers, target)
+
+
+def fetch_applemusic(url):
+    raw = (url or '').strip()
+    match = APPLEMUSIC_RE.search(raw)
+    if not match:
+        raise AccountError('invalid_link', '这个 Apple Music 链接没有解析出歌单 id（需要 pl. 开头的公开歌单链接）。')
+    playlist_id = match.group(0)
+    request_url = raw
+    if not re.match(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://', request_url):
+        request_url = 'https://' + request_url
+    if not _applemusic_safe_url(request_url):
+        raise AccountError('invalid_link', '这个 Apple Music 链接不安全或不是 music.apple.com 的公开页面。')
+    try:
+        request = urllib.request.Request(
+            request_url,
+            headers={
+                'User-Agent': UA,
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+            },
+        )
+        opener = urllib.request.build_opener(_AppleMusicRedirectHandler(allowed_hosts=('music.apple.com',)))
+        with opener.open(request, timeout=30) as response:
+            html = response.read().decode('utf-8', 'replace')
+    except Exception as e:
+        raise AccountError('platform_error', f'Apple Music 页面请求失败：{e}')
+    script = re.search(
+        r'<script[^>]*id=["\']serialized-server-data["\'][^>]*>(.*?)</script>',
+        html,
+        re.S,
+    )
+    if not script:
+        raise AccountError('platform_error', 'Apple Music 页面中没有找到歌单数据（serialized-server-data），可能页面结构已变化或歌单未公开。')
+    try:
+        payload = json.loads(script.group(1))
+        sections = payload['data'][0]['data']['sections']
+    except Exception as e:
+        raise AccountError('platform_error', f'Apple Music 歌单数据解析失败：{e}')
+
+    name = ''
+    declared = 0
+    tracks = []
+    for section in sections if isinstance(sections, list) else []:
+        if not isinstance(section, dict):
+            continue
+        kind = section.get('kind') or section.get('itemKind')
+        items = section.get('items')
+        if not isinstance(items, list):
+            continue
+        if kind == 'containerDetailHeaderLockup' and not name:
+            header = items[0] if items and isinstance(items[0], dict) else {}
+            name = str(header.get('title') or '').strip()
+            try:
+                declared = int(header.get('trackCount') or 0)
+            except (TypeError, ValueError):
+                declared = 0
+        elif kind == 'trackLockup':
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                title = str(item.get('title') or '').strip()
+                if not title:
+                    continue
+                artist = str(item.get('artistName') or '').strip()
+                if not artist:
+                    subtitle_links = item.get('subtitleLinks')
+                    if isinstance(subtitle_links, list):
+                        artist = ' / '.join(
+                            str(link.get('title') or '').strip()
+                            for link in subtitle_links
+                            if isinstance(link, dict) and str(link.get('title') or '').strip()
+                        )
+                album = ''
+                tertiary_links = item.get('tertiaryLinks')
+                if isinstance(tertiary_links, list) and tertiary_links and isinstance(tertiary_links[0], dict):
+                    album = str(tertiary_links[0].get('title') or '').strip()
+                entry = {'title': title, 'artist': artist, 'album': album}
+                try:
+                    duration = _as_duration(float(item.get('duration')) / 1000.0)
+                except (TypeError, ValueError):
+                    duration = 0.0
+                if duration > 0:
+                    entry['duration'] = round(duration, 1)
+                tracks.append(entry)
+
+    if not tracks:
+        raise AccountError('empty', '这个 Apple Music 歌单没有解析出曲目（歌单可能为空、已下架或页面结构已变化）。')
+    declared = declared or len(tracks)
+    incomplete = len(tracks) < declared
+    reason = ''
+    if incomplete:
+        reason = f'Apple Music 声明 {declared} 首，实际仅解析到 {len(tracks)} 首，结果可能不完整'
+    return {
+        'platform': 'applemusic',
+        'source_id': playlist_id,
+        'name': name or ('Apple Music 歌单 ' + playlist_id),
+        'tracks': tracks,
+        'declared': declared,
+        'complete': not incomplete,
+        'incomplete': incomplete,
         'reason': reason,
     }
 
@@ -1227,6 +1363,14 @@ def _fetch_remote_playlist(url, error_holder=None):
             playlist = fetch_qq(u)
         except Exception as e:
             logger.warning('本地解析 QQ 音乐歌单失败，回退 MusicOps: %s', e)
+            if isinstance(error_holder, list):
+                error_holder.append(str(e))
+            playlist = None
+    elif platform == 'applemusic':
+        try:
+            playlist = fetch_applemusic(u)
+        except Exception as e:
+            logger.warning('本地解析 Apple Music 歌单失败，回退 MusicOps: %s', e)
             if isinstance(error_holder, list):
                 error_holder.append(str(e))
             playlist = None
@@ -2580,6 +2724,252 @@ def ingest_stage(service, uid, key):
     }
 
 
+def _nav_list_playlists(client):
+    fn = getattr(client, 'get_playlists', None)
+    res = fn() if callable(fn) else (client.call('getPlaylists') or {})
+    container = res.get('playlists') if isinstance(res, dict) else {}
+    if isinstance(container, dict):
+        items = container.get('playlist') or []
+    elif isinstance(container, list):
+        items = container
+    else:
+        items = []
+    return [x for x in items if isinstance(x, dict)]
+
+
+def _nav_get_playlist(client, playlist_id):
+    fn = getattr(client, 'get_playlist', None)
+    res = fn(playlist_id) if callable(fn) else (client.call('getPlaylist', id=playlist_id) or {})
+    if not isinstance(res, dict):
+        return {}
+    pl = res.get('playlist')
+    if isinstance(pl, dict):
+        return pl
+    return res if ('entry' in res or 'name' in res or 'id' in res) else {}
+
+
+def _nav_playlist_song_ids(playlist):
+    ids = []
+    for entry in (playlist or {}).get('entry') or []:
+        if not isinstance(entry, dict):
+            continue
+        sid = str(entry.get('id') or entry.get('songId') or '').strip()
+        if sid:
+            ids.append(sid)
+    return ids
+
+
+def list_nav_playlists_stage(service, uid):
+    """列出当前用户可见的 Navidrome 歌单，供 /merge 引导模式展示。"""
+    client = client_for(service, uid)
+    try:
+        rows = _nav_list_playlists(client)
+    except Exception as e:
+        raise AccountError('temporary', f'读取 Navidrome 歌单列表失败：{e}')
+    items = []
+    for row in rows:
+        name = str(row.get('name') or '').strip()
+        if not name:
+            continue
+        try:
+            song_count = int(row.get('songCount') if row.get('songCount') is not None else (row.get('count') or 0))
+        except (TypeError, ValueError):
+            song_count = 0
+        items.append({
+            'id': str(row.get('id') or ''),
+            'name': name,
+            'song_count': song_count,
+            'public': bool(row.get('public')),
+            'owner': str(row.get('owner') or ''),
+        })
+    return {'playlists': items, 'count': len(items)}
+
+
+def merge_playlists_stage(service, uid, target_name, sources):
+    """合并多个外部歌单/已有 Navidrome 歌单到目标歌单：按 songId 保序去重，已有同名歌单则追加。"""
+    target_name = str(target_name or '').strip()[:120]
+    if not target_name:
+        target_name = '合并歌单 ' + time.strftime('%m-%d')
+    if isinstance(sources, str):
+        sources = [part.strip() for part in re.split(r'[|\r\n]+', sources) if part.strip()]
+    if not isinstance(sources, (list, tuple)):
+        sources = []
+    sources = [str(s).strip() for s in sources if str(s or '').strip()]
+
+    client = client_for(service, uid)
+    try:
+        nav_playlists = _nav_list_playlists(client)
+    except Exception as e:
+        raise AccountError('temporary', f'读取 Navidrome 歌单列表失败：{e}')
+
+    existing_target = None
+    for row in nav_playlists:
+        if str(row.get('name') or '').strip() == target_name:
+            existing_target = row
+            break
+    existing_ids = []
+    existing_playlist_id = ''
+    final_name = target_name
+    if existing_target:
+        existing_playlist_id = str(existing_target.get('id') or '').strip()
+        if existing_playlist_id:
+            try:
+                existing_pl = _nav_get_playlist(client, existing_playlist_id)
+            except Exception as e:
+                raise AccountError('temporary', f'读取已有歌单「{target_name}」失败：{e}')
+            existing_ids = _nav_playlist_song_ids(existing_pl)
+            final_name = str(existing_pl.get('name') or target_name).strip()[:120] or target_name
+
+    seen = set(existing_ids)
+    ordered_new_ids = []
+    skipped_dup_count = 0
+    missing_count = 0
+    source_results = []
+
+    for raw_source in sources:
+        kind = 'url' if re.match(r'^https?://', raw_source, re.I) else 'playlist'
+        info = {
+            'source': raw_source,
+            'kind': kind,
+            'title': raw_source,
+            'count': 0,
+            'matched_count': 0,
+            'missing_count': 0,
+            'added_count': 0,
+            'skipped_dup_count': 0,
+            'error': '',
+        }
+        if kind == 'url':
+            errors = []
+            try:
+                _, _, remote = _fetch_remote_playlist(raw_source, error_holder=errors)
+            except Exception as e:
+                remote = None
+                errors.append(str(e))
+            if not remote or not remote.get('tracks'):
+                info['error'] = '；'.join(str(x) for x in errors if x) or '歌单解析失败或没有曲目'
+                source_results.append(info)
+                continue
+            info['title'] = str(remote.get('name') or raw_source)
+            tracks = list(remote.get('tracks') or [])[:MAX_TRACKS]
+            info['count'] = len(tracks)
+            try:
+                if len(tracks) > 1:
+                    with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
+                        hits = list(pool.map(lambda t: search_one(client, t), tracks))
+                else:
+                    hits = [search_one(client, tracks[0])] if tracks else []
+            except Exception as e:
+                info['error'] = f'曲库匹配失败：{e}'
+                source_results.append(info)
+                continue
+            for hit in hits:
+                sid = str((hit or {}).get('id') or '').strip() if isinstance(hit, dict) else ''
+                if not sid:
+                    missing_count += 1
+                    info['missing_count'] += 1
+                    continue
+                info['matched_count'] += 1
+                if sid in seen:
+                    skipped_dup_count += 1
+                    info['skipped_dup_count'] += 1
+                    continue
+                seen.add(sid)
+                ordered_new_ids.append(sid)
+                info['added_count'] += 1
+        else:
+            row = None
+            for candidate in nav_playlists:
+                if str(candidate.get('id') or '').strip() == raw_source:
+                    row = candidate
+                    break
+            if row is None:
+                for candidate in nav_playlists:
+                    if str(candidate.get('name') or '').strip() == raw_source:
+                        row = candidate
+                        break
+            pl = {}
+            pl_id = str((row or {}).get('id') or '').strip()
+            if pl_id:
+                try:
+                    pl = _nav_get_playlist(client, pl_id)
+                except Exception as e:
+                    info['error'] = f'读取歌单失败：{e}'
+                    source_results.append(info)
+                    continue
+            else:
+                try:
+                    pl = _nav_get_playlist(client, raw_source)
+                    pl_id = str(pl.get('id') or '').strip()
+                except Exception:
+                    pl = {}
+                if not pl_id:
+                    info['error'] = f'没有找到 Navidrome 歌单：{raw_source}'
+                    source_results.append(info)
+                    continue
+            info['title'] = str(pl.get('name') or (row or {}).get('name') or raw_source)
+            ids = _nav_playlist_song_ids(pl)
+            info['count'] = len(ids)
+            info['matched_count'] = len(ids)
+            for sid in ids:
+                if sid in seen:
+                    skipped_dup_count += 1
+                    info['skipped_dup_count'] += 1
+                    continue
+                seen.add(sid)
+                ordered_new_ids.append(sid)
+                info['added_count'] += 1
+        source_results.append(info)
+
+    if not existing_playlist_id and not ordered_new_ids:
+        details = '；'.join(x.get('error') for x in source_results if x.get('error'))
+        msg = '没有可合并的歌曲（来源可能为空、解析失败或曲库内缺失）'
+        if details:
+            msg += '：' + details
+        raise AccountError('empty', msg)
+
+    playlist_id = existing_playlist_id
+    if existing_playlist_id:
+        for offset in range(0, len(ordered_new_ids), WRITE_BATCH_SIZE):
+            chunk = ordered_new_ids[offset:offset + WRITE_BATCH_SIZE]
+            if chunk:
+                client.call('updatePlaylist', playlistId=existing_playlist_id, songIdToAdd=chunk)
+        try:
+            client.call('updatePlaylist', playlistId=existing_playlist_id, public='false')
+        except Exception:
+            pass
+        total_count = len(existing_ids) + len(ordered_new_ids)
+    else:
+        first_chunk = ordered_new_ids[:WRITE_BATCH_SIZE]
+        result = client.call('createPlaylist', name=target_name, songId=first_chunk, public='false')
+        created_pl = (result or {}).get('playlist') or {}
+        playlist_id = str(created_pl.get('id') or '').strip()
+        if not playlist_id:
+            raise AccountError('write_failed', 'Navidrome 没有确认歌单写入，请稍后重试。')
+        for offset in range(WRITE_BATCH_SIZE, len(ordered_new_ids), WRITE_BATCH_SIZE):
+            chunk = ordered_new_ids[offset:offset + WRITE_BATCH_SIZE]
+            if chunk:
+                client.call('updatePlaylist', playlistId=playlist_id, songIdToAdd=chunk)
+        try:
+            client.call('updatePlaylist', playlistId=playlist_id, public='false')
+        except Exception:
+            pass
+        total_count = len(ordered_new_ids)
+        final_name = target_name
+
+    return {
+        'ok': True,
+        'name': final_name,
+        'playlist_id': playlist_id,
+        'source_count': len(source_results),
+        'added_count': len(ordered_new_ids),
+        'skipped_dup_count': skipped_dup_count,
+        'missing_count': missing_count,
+        'total_count': total_count,
+        'sources': source_results,
+    }
+
+
 def handle(service, tg, data):
     stage = str(data.get('stage') or 'parse')
     row = service.row(tg)
@@ -2595,6 +2985,20 @@ def handle(service, tg, data):
         return apply_stage(service, uid, str(data.get('key', '')), mode, skip_auto_fill=bool(data.get('skip_auto_fill')))
     if stage == 'ingest':
         return ingest_stage(service, uid, str(data.get('key', '')))
+    if stage == 'merge':
+        raw_sources = data.get('sources')
+        if isinstance(raw_sources, str):
+            raw_sources = [part.strip() for part in re.split(r'[|\r\n]+', raw_sources) if part.strip()]
+        elif not isinstance(raw_sources, (list, tuple)):
+            raw_sources = []
+        return merge_playlists_stage(
+            service,
+            uid,
+            str(data.get('name') or data.get('target_name') or ''),
+            list(raw_sources),
+        )
+    if stage == 'list_nav':
+        return list_nav_playlists_stage(service, uid)
     if stage in ('qr_create', 'qr_poll', 'save_cookie'):
         # 旧客户端可能残留扫码/粘贴 Cookie 入口；本仓库未接入底层实现，统一降级到网页端登录提示。
         raise AccountError('unsupported', '当前版本不支持在聊天内扫码或粘贴 Cookie 登录，请先在 MusicOps 网页端登录对应平台后重试。')

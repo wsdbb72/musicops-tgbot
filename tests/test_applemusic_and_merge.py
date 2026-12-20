@@ -211,10 +211,12 @@ def test_bot_merge_guide_lists_navidrome_playlists():
         'from': {'id': 42}, 'chat': {'id': 42, 'type': 'private'},
     })
     assert handled is True
-    assert client.calls[-1][1] == 'playlist_import'
-    assert client.calls[-1][2]['stage'] == 'list_nav'
+    assert not client.calls
+    keyboard = sent[-1][2]
+    labels = [btn.get('text', '') for row in keyboard for btn in row]
+    assert '📂 合并我的已有歌单' in labels and '🌐 在线歌单 + 本地歌单合并' in labels
     text = sent[-1][1]
-    assert '合并歌单' in text and '我的收藏' in text and '/merge' in text
+    assert '合并歌单' in text and '/merge' in text
 
 
 AM_HTML_RELATED = '''<html><body>

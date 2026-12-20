@@ -2864,8 +2864,65 @@ def list_nav_playlists_stage(service, uid):
     return {'playlists': items, 'count': len(items)}
 
 
-def merge_playlists_stage(service, uid, target_name, sources):
-    """合并多个外部歌单/已有 Navidrome 歌单到目标歌单：按 songId 保序去重，已有同名歌单则追加。"""
+def _normalize_online_playlist_source(raw_source: str) -> str:
+    """统一清洗在线歌单来源：仅当能识别为受支持在线平台时才补协议头。"""
+    text = str(raw_source or '').strip()
+    if not text:
+        return ''
+    match = re.search(r'(?:https?://)?[A-Za-z0-9.-]+\.[A-Za-z]{2,}[^\s<>]*', text, re.I)
+    if not match:
+        return text
+    url = match.group(0).rstrip('.,;!?)]}\'\"\u3001\u3002\uff0c\uff1b\uff1a\uff09\uff3d\uff5d\u3011\u300b\u3009\u300d\u201d\uff1f\uff01')
+    if not re.match(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://', url):
+        url = 'https://' + url
+    return url if platform_of(url) is not None else text
+
+
+def _maybe_sync_merged_playlist_to_plex(service, uid: str, playlist_id: str, name: str):
+    """尝试复用已有 Plex 歌单同步能力；当前仓库由 library_sync 周期任务负责，这里优雅降级。"""
+    for module_name in ('library_sync', 'plex_sync'):
+        try:
+            module = __import__(module_name)
+        except ImportError:
+            continue
+        for fn_name in ('sync_merged_playlist', 'sync_playlist_to_plex', 'sync_playlist'):
+            fn = getattr(module, fn_name, None)
+            if not callable(fn):
+                continue
+            try:
+                try:
+                    result = fn(service, uid, playlist_id, name)
+                except TypeError:
+                    result = fn(playlist_id)
+                if result is False:
+                    return False, 'Plex 同步未成功，请稍后检查 Plex 同步任务状态。'
+                return True, ('Plex 同步成功' if result in (None, True) else 'Plex 同步已触发')
+            except Exception as exc:
+                logger.warning('合并歌单 Plex 同步失败 %s: %s', playlist_id, exc)
+                return False, f'Plex 同步失败：{exc}'
+    return False, '已写入 Navidrome；Plex 约每 5 分钟由同步任务自动同步'
+
+
+def _validate_merge_target_playlist(pl, listing_row, uid, nav_username):
+    """校验合并目标：本人普通可写歌单；只读/智能/无法确认归属的公开歌单一律拒绝。"""
+    pl = pl if isinstance(pl, dict) else {}
+    row = listing_row if isinstance(listing_row, dict) else {}
+    readonly = bool(pl.get('readonly') or row.get('readonly'))
+    if readonly:
+        raise AccountError('forbidden', '指定的目标歌单是只读歌单，不能合并写入。')
+    is_smart = bool(pl.get('isSmart') or str(pl.get('rules') or '').strip() or row.get('isSmart') or str(row.get('rules') or '').strip())
+    if is_smart:
+        raise AccountError('forbidden', '指定的目标歌单是智能歌单，不能合并写入。')
+    owner = str(pl.get('owner') or row.get('owner') or '').strip()
+    if owner and not _owner_matches(owner, uid, nav_username):
+        raise AccountError('forbidden', '指定的目标歌单不属于当前账号，不能合并写入。')
+    public = bool(pl.get('public') or row.get('public'))
+    if public and (not owner or not _owner_matches(owner, uid, nav_username)):
+        raise AccountError('forbidden', '指定的目标歌单是公开/他人歌单，不能合并写入。')
+
+
+def merge_playlists_stage(service, uid, target_name, sources, target_playlist_id=''):
+    """合并在线歌单/已有 Navidrome 歌单：按 songId 保序去重，可精准追加到指定目标歌单。"""
     target_name = str(target_name or '').strip()[:120]
     if not target_name:
         target_name = '合并歌单 ' + time.strftime('%m-%d')
@@ -2876,16 +2933,25 @@ def merge_playlists_stage(service, uid, target_name, sources):
     sources = [str(s).strip() for s in sources if str(s or '').strip()]
 
     client = client_for(service, uid)
+    nav_username = _nav_username(service, uid)
     try:
         nav_playlists = _nav_list_playlists(client)
     except Exception as e:
         raise AccountError('temporary', f'读取 Navidrome 歌单列表失败：{e}')
 
     existing_target = None
-    for row in nav_playlists:
-        if str(row.get('name') or '').strip() == target_name:
-            existing_target = row
-            break
+    target_playlist_id = str(target_playlist_id or '').strip()
+    if target_playlist_id:
+        existing_target = next(
+            (row for row in nav_playlists if str(row.get('id') or '').strip() == target_playlist_id), None
+        )
+        if not existing_target:
+            raise AccountError('not_found', '指定的合并目标歌单不存在或不在当前账号可见歌单中。')
+    else:
+        for row in nav_playlists:
+            if str(row.get('name') or '').strip() == target_name:
+                existing_target = row
+                break
     existing_ids = []
     existing_playlist_id = ''
     final_name = target_name
@@ -2895,7 +2961,8 @@ def merge_playlists_stage(service, uid, target_name, sources):
             try:
                 existing_pl = _nav_get_playlist(client, existing_playlist_id)
             except Exception as e:
-                raise AccountError('temporary', f'读取已有歌单「{target_name}」失败：{e}')
+                raise AccountError('temporary', f'读取已有歌单「{final_name or target_name}」失败：{e}')
+            _validate_merge_target_playlist(existing_pl, existing_target, uid, nav_username)
             existing_ids = _nav_playlist_song_ids(existing_pl)
             final_name = str(existing_pl.get('name') or target_name).strip()[:120] or target_name
 
@@ -2906,22 +2973,32 @@ def merge_playlists_stage(service, uid, target_name, sources):
     source_results = []
 
     for raw_source in sources:
-        kind = 'url' if re.match(r'^https?://', raw_source, re.I) else 'playlist'
+        source = _normalize_online_playlist_source(raw_source)
+        if not source:
+            continue
+        is_online = bool(re.match(r'^https?://', source, re.I)) and platform_of(source) is not None
+        kind = 'url' if is_online else 'playlist'
         info = {
-            'source': raw_source,
+            'source': source,
             'kind': kind,
-            'title': raw_source,
+            'title': source,
             'count': 0,
             'matched_count': 0,
             'missing_count': 0,
             'added_count': 0,
             'skipped_dup_count': 0,
+            'skipped_target': False,
             'error': '',
         }
+        if kind == 'playlist' and existing_playlist_id and source == existing_playlist_id:
+            info['skipped_target'] = True
+            info['title'] = str(existing_target.get('name') or source)
+            source_results.append(info)
+            continue
         if kind == 'url':
             errors = []
             try:
-                _, _, remote = _fetch_remote_playlist(raw_source, error_holder=errors)
+                _, _, remote = _fetch_remote_playlist(source, error_holder=errors)
             except Exception as e:
                 remote = None
                 errors.append(str(e))
@@ -2929,7 +3006,7 @@ def merge_playlists_stage(service, uid, target_name, sources):
                 info['error'] = '；'.join(str(x) for x in errors if x) or '歌单解析失败或没有曲目'
                 source_results.append(info)
                 continue
-            info['title'] = str(remote.get('name') or raw_source)
+            info['title'] = str(remote.get('name') or source)
             tracks = list(remote.get('tracks') or [])[:MAX_TRACKS]
             info['count'] = len(tracks)
             try:
@@ -2959,12 +3036,12 @@ def merge_playlists_stage(service, uid, target_name, sources):
         else:
             row = None
             for candidate in nav_playlists:
-                if str(candidate.get('id') or '').strip() == raw_source:
+                if str(candidate.get('id') or '').strip() == source:
                     row = candidate
                     break
             if row is None:
                 for candidate in nav_playlists:
-                    if str(candidate.get('name') or '').strip() == raw_source:
+                    if str(candidate.get('name') or '').strip() == source:
                         row = candidate
                         break
             pl = {}
@@ -2976,17 +3053,16 @@ def merge_playlists_stage(service, uid, target_name, sources):
                     info['error'] = f'读取歌单失败：{e}'
                     source_results.append(info)
                     continue
-            else:
-                try:
-                    pl = _nav_get_playlist(client, raw_source)
-                    pl_id = str(pl.get('id') or '').strip()
-                except Exception:
-                    pl = {}
-                if not pl_id:
-                    info['error'] = f'没有找到 Navidrome 歌单：{raw_source}'
-                    source_results.append(info)
-                    continue
-            info['title'] = str(pl.get('name') or (row or {}).get('name') or raw_source)
+            if not pl_id:
+                info['error'] = f'没有找到当前账号可见的 Navidrome 歌单：{source}'
+                source_results.append(info)
+                continue
+            if existing_playlist_id and pl_id == existing_playlist_id:
+                info['skipped_target'] = True
+                info['title'] = str(pl.get('name') or (row or {}).get('name') or source)
+                source_results.append(info)
+                continue
+            info['title'] = str(pl.get('name') or (row or {}).get('name') or source)
             ids = _nav_playlist_song_ids(pl)
             info['count'] = len(ids)
             info['matched_count'] = len(ids)
@@ -3036,6 +3112,11 @@ def merge_playlists_stage(service, uid, target_name, sources):
         total_count = len(ordered_new_ids)
         final_name = target_name
 
+    plex_synced, plex_sync_status = _maybe_sync_merged_playlist_to_plex(service, uid, playlist_id, final_name)
+    missing_urls = [
+        item.get('source') for item in source_results
+        if item.get('kind') == 'url' and int(item.get('missing_count') or 0) > 0
+    ]
     return {
         'ok': True,
         'name': final_name,
@@ -3046,6 +3127,9 @@ def merge_playlists_stage(service, uid, target_name, sources):
         'missing_count': missing_count,
         'total_count': total_count,
         'sources': source_results,
+        'missing_urls': missing_urls,
+        'plex_synced': bool(plex_synced),
+        'plex_sync_status': plex_sync_status,
     }
 
 
@@ -3075,6 +3159,7 @@ def handle(service, tg, data):
             uid,
             str(data.get('name') or data.get('target_name') or ''),
             list(raw_sources),
+            target_playlist_id=str(data.get('target_playlist_id', '')),
         )
     if stage == 'list_nav':
         return list_nav_playlists_stage(service, uid)

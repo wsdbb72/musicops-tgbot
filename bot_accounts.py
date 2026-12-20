@@ -445,6 +445,11 @@ class AccountUI:
             flow = self.state.get('flow:'+str(uid), allow_expired=True)
             if flow and flow.get('step') == 'closed':
                 self.clear(uid, tombstone=False)
+        if cmd and cmd not in ('/merge', '/合并'):
+            active_flow = self.state.get('flow:'+str(uid), allow_expired=True)
+            if active_flow and str(active_flow.get('step') or '').startswith('merge_'):
+                self.clear(uid, tombstone=False)
+                self._clear_merge_session(uid)
         if cmd in commands:
             if cmd in ('/import','/歌单'):
                 self.send(uid,
@@ -503,7 +508,7 @@ class AccountUI:
                 self.start_direct_dl(uid, raw_args)
             elif cmd in ('/status','/bindstatus'): self.render_status(uid,self.client.call(uid,'status'))
             elif cmd=='/cancel':
-                self.clear(uid);self.client.call(uid,'cancel');self.send(uid,'✅ 已取消当前操作。')
+                self.clear(uid);self._clear_merge_session(uid);self.client.call(uid,'cancel');self.send(uid,'✅ 已取消当前操作。')
             elif cmd=='/services':
                 result=self.client.call(uid,'services')
                 if result.get('ok'):self.send(uid,self.esc(result['guide']))
@@ -614,6 +619,55 @@ class AccountUI:
             self.clear(uid, tombstone=False);self.do_sub_album_flow(uid, raw, subscribe=True)
         elif step=='once_album':
             self.clear(uid, tombstone=False);self.do_sub_album_flow(uid, raw, subscribe=False)
+        elif step=='merge_new_name':
+            session = self._get_merge_session(uid)
+            selected = [int(i) for i in (session.get('selected') or []) if str(i).isdigit()]
+            lists = session.get('lists') or []
+            self.clear(uid, tombstone=False)
+            if len(selected) < 2:
+                self.send(uid, '该合并会话已过期，请重新发送 /merge。')
+                return True
+            sources = [str(lists[idx].get('id') or '') for idx in selected if 0 <= idx < len(lists)]
+            self._execute_merge(uid, raw, sources, target_playlist_id='')
+        elif step=='merge_online_new_name':
+            session = self._get_merge_session(uid)
+            lists = session.get('lists') or []
+            local_idx = session.get('local_idx')
+            urls = [str(x) for x in (session.get('urls') or [])]
+            self.clear(uid, tombstone=False)
+            if not isinstance(local_idx, int) or not (0 <= local_idx < len(lists)) or not urls:
+                self.send(uid, '该合并会话已过期，请重新发送 /merge。')
+                return True
+            sources = [str(lists[local_idx].get('id') or '')] + urls
+            self._execute_merge(uid, raw, sources, target_playlist_id='')
+        elif step=='merge_online_url':
+            self.clear(uid, tombstone=False)
+            urls = self._extract_merge_online_urls(raw)
+            session = self._get_merge_session(uid)
+            lists = session.get('lists') or []
+            local_idx = session.get('local_idx')
+            if not urls:
+                self.send(uid, '没有识别到支持的在线歌单链接。请重新发送，或 /cancel 退出。')
+                return True
+            if not isinstance(local_idx, int) or not (0 <= local_idx < len(lists)):
+                self.send(uid, '该合并会话已过期，请重新发送 /merge。')
+                return True
+            session['urls'] = urls
+            self._save_merge_session(uid, session)
+            local = lists[local_idx]
+            kb = [
+                [{'text': '📥 直接合并进「' + self.esc(local.get('name')) + '」', 'callback_data': 'merge:online_exec:append'}],
+                [{'text': '✨ 另存为新歌单', 'callback_data': 'merge:online_exec:new'}],
+                [{'text': '❌ 取消', 'callback_data': 'merge:cancel'}],
+            ]
+            self.send(
+                uid,
+                '🎧 <b>已识别 ' + str(len(urls)) + ' 个在线歌单</b>\n'
+                + '\n'.join('• ' + self.esc(u) for u in urls[:10])
+                + '\n\n请选择合并方式。',
+                keyboard=kb,
+            )
+            return True
         elif step=='plex_email':
             result=self.client.call(uid,'plex_start',email=raw)
             if result.get('ok'):self.render_plex(uid,result)
@@ -629,11 +683,15 @@ class AccountUI:
         elif data.startswith('pl|'):
             # 向下兼容旧消息里已发出的裸 pl| 歌单导入按钮，防止掉入电台点歌选曲兜底逻辑
             action=data
+        elif data.startswith('merge:'):
+            action=data
         else:
             return False
         uid=(cq.get('from') or {}).get('id');chat=(cq.get('message') or {}).get('chat') or {}
         self.tg('answerCallbackQuery',callback_query_id=cq.get('id'),text='正在处理…')
         if not uid or chat.get('type','private')!='private':self.private_link(chat.get('id'));return True
+        if action.startswith('merge:'):
+            return self._handle_merge_callback(cq, action, chat)
         if action.startswith('pl|'):
             try:_,mode,key=action.split('|',2)
             except ValueError:return True
@@ -1002,45 +1060,198 @@ class AccountUI:
                'kuwo':'酷我音乐','migu':'咪咕音乐','bilibili':'bilibili','applemusic':'Apple Music',
                'spotify':'Spotify','youtube':'YouTube Music'}.get(platform,platform)
         self.send(uid,'这个歌单需要登录 <b>'+self.esc(label)+'</b>。当前版本暂不支持在聊天内扫码或粘贴 Cookie 登录，请先在 MusicOps 网页端登录对应平台，再回来重新发送歌单链接。')
-    def handle_merge_command(self, uid, raw_args=''):
-        parsed = parse_merge_command(raw_args)
-        if parsed.get('mode') == 'guide':
-            lines = [
-                '🔀 <b>合并歌单</b>',
-                '',
-                '用法：',
-                '• <code>/merge 新歌单名 | 来源1 | 来源2 ...</code>',
-                '• 来源可以是外部歌单链接（http/https），或你已有的 Navidrome 歌单名称 / ID，支持换行或 | 分隔。',
-                '• 也可以直接发送 <code>/merge 链接1 链接2</code>，自动命名为「合并歌单 MM-DD」。',
-                '• 同名歌单已存在时会去重追加新曲目；不会重复添加已有歌曲。',
-            ]
-            result = self.client.call(uid, 'playlist_import', stage='list_nav')
-            if result.get('ok'):
-                playlists = result.get('playlists') or []
-                if playlists:
-                    lines.append('')
-                    lines.append('<b>你的 Navidrome 歌单（前 20 个）：</b>')
-                    for pl in playlists[:20]:
-                        lines.append('• ' + self.esc(pl.get('name')) + '（' + str(pl.get('song_count', 0)) + ' 首）')
-                else:
-                    lines.append('')
-                    lines.append('你当前还没有 Navidrome 歌单，可以直接用外部歌单链接合并。')
-            else:
-                lines.append('')
-                lines.append('暂时无法读取你的 Navidrome 歌单：' + self.esc(result.get('message') or '请稍后重试'))
-            self.send(uid, '\n'.join(lines))
-            return
-        self.send(uid, '⏳ 正在合并歌单（解析来源、匹配曲库并写入 Navidrome）…')
-        result = self.client.call(
-            uid,
-            'playlist_import',
-            stage='merge',
-            name=parsed.get('name') or '',
-            sources=parsed.get('sources') or [],
+    _MERGE_PAGE_SIZE = 8
+    def _default_merge_name(self):
+        return '合并歌单 ' + time.strftime('%m-%d')
+    def _merge_session_key(self, uid):
+        return 'merge:' + str(uid)
+    def _get_merge_session(self, uid):
+        value = self.state.get(self._merge_session_key(uid))
+        return value if isinstance(value, dict) else {}
+    def _save_merge_session(self, uid, data):
+        self.state.put(self._merge_session_key(uid), data, ttl=3600)
+    def _clear_merge_session(self, uid):
+        self.state.remove(self._merge_session_key(uid))
+        self.state.remove('merge:missing:' + str(uid))
+    def _extract_merge_online_urls(self, raw):
+        urls = []
+        seen = set()
+        for token in re.split(r'[\s,;]+', str(raw or '').strip()):
+            link = self.playlist_link(token)
+            if link and link not in seen:
+                seen.add(link)
+                urls.append(link)
+        return urls
+    def _show_merge_menu(self, uid):
+        self.clear(uid, tombstone=False)
+        self._clear_merge_session(uid)
+        text = (
+            '🔀 <b>合并歌单</b>\n\n'
+            '请选择合并模式：\n'
+            '• 已有歌单多选合并：只使用你 Navidrome 里的歌单。\n'
+            '• 在线歌单 + 本地歌单合并：把外部平台歌单和你的本地歌单合并去重。\n\n'
+            '<b>快捷命令行：</b>\n'
+            '• <code>/merge 新歌单名 | 来源1 | 来源2</code>\n'
+            '• <code>/merge 链接1 链接2</code>'
         )
+        keyboard = [
+            [{'text': '📂 合并我的已有歌单', 'callback_data': 'merge:mode:local'}],
+            [{'text': '🌐 在线歌单 + 本地歌单合并', 'callback_data': 'merge:mode:online'}],
+            [{'text': '❌ 取消', 'callback_data': 'merge:cancel'}],
+        ]
+        self.send(uid, text, keyboard=keyboard)
+    def _load_merge_lists(self, uid):
+        result = self.client.call(uid, 'playlist_import', stage='list_nav')
         if not result.get('ok'):
             self.error(uid, result)
+            return None
+        return [pl for pl in (result.get('playlists') or []) if isinstance(pl, dict) and str(pl.get('id') or '').strip()]
+    def _merge_page_keyboard(self, session, prefix, action_prefix, page):
+        lists = session.get('lists') or []
+        page_size = self._MERGE_PAGE_SIZE
+        page_count = max(1, (len(lists) + page_size - 1) // page_size)
+        page = max(0, min(page, page_count - 1))
+        start = page * page_size
+        rows = []
+        selected = set(session.get('selected') or [])
+        for idx in range(start, min(start + page_size, len(lists))):
+            pl = lists[idx]
+            checked = idx in selected
+            mark = '✅' if checked else '⬜'
+            label = f'{mark} {self.esc(pl.get("name"))} ({pl.get("song_count", 0)}首)'
+            rows.append([{'text': label, 'callback_data': f'{prefix}:{idx}'}])
+        nav_row = []
+        if page > 0:
+            nav_row.append({'text': '⬅️ 上一页', 'callback_data': f'{action_prefix}:{page - 1}'})
+        if page + 1 < page_count:
+            nav_row.append({'text': '下一页 ➡️', 'callback_data': f'{action_prefix}:{page + 1}'})
+        if nav_row:
+            rows.append(nav_row)
+        return page, rows
+    def _show_merge_local_select(self, uid, page=0):
+        lists = self._load_merge_lists(uid)
+        if lists is None:
             return
+        if len(lists) < 2:
+            self._clear_merge_session(uid)
+            self.send(
+                uid,
+                '当前只有 ' + str(len(lists)) + ' 个本地歌单，无法多选合并。\n可以先用下方模式把在线歌单和本地歌单合并，或直接发送外部歌单链接。',
+                keyboard=[[{'text': '🌐 在线歌单 + 本地歌单合并', 'callback_data': 'merge:mode:online'}],
+                          [{'text': '❌ 取消', 'callback_data': 'merge:cancel'}]],
+            )
+            return
+        session = self._get_merge_session(uid)
+        session.update({'mode': 'local', 'lists': lists, 'selected': session.get('selected') or [], 'page': page})
+        self._save_merge_session(uid, session)
+        page, rows = self._merge_page_keyboard(session, 'merge:toggle', 'merge:page', page)
+        selected = set(session.get('selected') or [])
+        text = (
+            '📂 <b>合并我的已有歌单</b>\n'
+            '点击歌单切换选中，至少选择 2 个。\n'
+            f'已选：<b>{len(selected)}</b> 个 · 第 {page + 1} 页'
+        )
+        rows.append([{'text': f'➡️ 下一步：选合并目标 (已选 {len(selected)} 个)', 'callback_data': 'merge:local_next'}])
+        rows.append([{'text': '❌ 取消', 'callback_data': 'merge:cancel'}])
+        self.send(uid, text, keyboard=rows)
+    def _show_merge_online_select(self, uid, page=0, preserve_progress=False):
+        lists = self._load_merge_lists(uid)
+        if lists is None:
+            return
+        if not lists:
+            self._clear_merge_session(uid)
+            self.send(uid, '当前还没有可合并的 Navidrome 歌单。可以先发送外部歌单链接导入，或直接用命令行合并多个在线歌单。')
+            return
+        session = self._get_merge_session(uid)
+        local_idx = session.get('local_idx') if preserve_progress else None
+        urls = list(session.get('urls') or []) if preserve_progress else []
+        if isinstance(local_idx, int) and not (0 <= local_idx < len(lists)):
+            local_idx, urls = None, []
+        session.update({
+            'mode': 'online', 'lists': lists, 'selected': [], 'page': page,
+            'local_idx': local_idx, 'urls': urls,
+        })
+        self._save_merge_session(uid, session)
+        page, rows = self._merge_page_keyboard(session, 'merge:pick_local', 'merge:page', page)
+        if isinstance(local_idx, int):
+            picked = lists[local_idx]
+            text = (
+                '🌐 <b>在线歌单 + 本地歌单合并</b>\n'
+                '已选本地歌单：<b>' + self.esc(picked.get('name')) + '</b>；可继续发送在线链接，或重新点选。\n'
+                f'共 {len(lists)} 个歌单 · 第 {page + 1} 页'
+            )
+        else:
+            text = (
+                '🌐 <b>在线歌单 + 本地歌单合并</b>\n'
+                '先选择一个要合并的本地歌单。\n'
+                f'共 {len(lists)} 个歌单 · 第 {page + 1} 页'
+            )
+        rows.append([{'text': '❌ 取消', 'callback_data': 'merge:cancel'}])
+        self.send(uid, text, keyboard=rows)
+    def _show_merge_targets(self, uid):
+        session = self._get_merge_session(uid)
+        lists = session.get('lists') or []
+        selected = [int(i) for i in (session.get('selected') or []) if str(i).isdigit()]
+        if len(selected) < 2:
+            self.send(uid, '至少需要选择 2 个歌单才能合并。')
+            return
+        rows = []
+        for idx in selected:
+            pl = lists[idx] if 0 <= idx < len(lists) else None
+            if not pl:
+                continue
+            rows.append([{
+                'text': '📌 合并进「' + self.esc(pl.get('name')) + '」',
+                'callback_data': f'merge:target:{idx}',
+            }])
+        rows.append([{'text': '✨ 合并为新歌单', 'callback_data': 'merge:target:new'}])
+        rows.append([{'text': '⬅️ 重新选择歌单', 'callback_data': 'merge:mode:local'}])
+        rows.append([{'text': '❌ 取消', 'callback_data': 'merge:cancel'}])
+        self.send(
+            uid,
+            '📌 <b>选择合并目标</b>\n选中目标歌单后，其余已选歌单会去重追加进去；也可另存为新歌单。',
+            keyboard=rows,
+        )
+    def _ask_merge_new_name(self, uid, session, online=False):
+        step = 'merge_online_new_name' if online else 'merge_new_name'
+        default_action = 'merge:online_default_name' if online else 'merge:default_name'
+        self.flow(uid, step, merge_mode=session.get('mode') or ('online' if online else 'local'))
+        self.send(
+            uid,
+            '✨ 请输入<b>新歌单名称</b>（不超过 120 字），或点击下方按钮使用默认名。\n/cancel 可取消。',
+            keyboard=[[{'text': '⚡ 使用默认名（合并歌单 MM-DD）', 'callback_data': default_action}],
+                      [{'text': '❌ 取消', 'callback_data': 'merge:cancel'}]],
+        )
+    @staticmethod
+    def _merge_claim_key(uid, target_name, sources, target_playlist_id):
+        payload = json.dumps([str(target_name or ''), list(sources or []),
+                              str(target_playlist_id or '')], ensure_ascii=False)
+        return 'merge-run:' + str(uid) + ':' + hashlib.sha1(payload.encode('utf-8')).hexdigest()[:16]
+    def _execute_merge(self, uid, target_name, sources, target_playlist_id=''):
+        claim_key = self._merge_claim_key(uid, target_name, sources, target_playlist_id)
+        if not self.state.claim_once(claim_key, ttl=900):
+            self.send(uid, '⏳ 该合并正在处理，请勿重复点击。')
+            return None
+        try:
+            self.send(uid, '⏳ 正在合并歌单（解析来源、匹配曲库并写入 Navidrome）…')
+            result = self.client.call(
+                uid,
+                'playlist_import',
+                stage='merge',
+                name=target_name or '',
+                sources=sources or [],
+                target_playlist_id=target_playlist_id or '',
+            )
+        finally:
+            self.state.remove(claim_key)
+        self.clear(uid, tombstone=False)
+        self._clear_merge_session(uid)
+        if not result.get('ok'):
+            self.error(uid, result)
+            return result
+        self._render_merge_result(uid, result)
+        return result
+    def _render_merge_result(self, uid, result):
         lines = [
             '✅ <b>已合并歌单</b>',
             '<b>' + self.esc(result.get('name')) + '</b>',
@@ -1050,6 +1261,9 @@ class AccountUI:
             '库内缺失：<b>' + str(result.get('missing_count', 0)) + '</b> 首',
             '最终总首数：<b>' + str(result.get('total_count', 0)) + '</b> 首',
         ]
+        plex_status = str(result.get('plex_sync_status') or '').strip()
+        if plex_status:
+            lines.append('Plex：' + self.esc(plex_status))
         problem_sources = [s for s in (result.get('sources') or []) if isinstance(s, dict) and s.get('error')]
         if problem_sources:
             lines.append('')
@@ -1058,7 +1272,172 @@ class AccountUI:
                 lines.append('• ' + self.esc(src.get('title') or src.get('source')) + '：' + self.esc(src.get('error')))
             if len(problem_sources) > 5:
                 lines.append('…另有 ' + str(len(problem_sources) - 5) + ' 个来源失败')
-        self.send(uid, '\n'.join(lines))
+        missing_urls = [str(x) for x in (result.get('missing_urls') or []) if str(x or '').strip()]
+        keyboard = []
+        if missing_urls:
+            self.state.put('merge:missing:' + str(uid), missing_urls, ttl=3600)
+            lines.append('')
+            lines.append('有曲库缺失的在线链接，可单次导入或订阅补齐：')
+            for idx, url in enumerate(missing_urls[:5]):
+                keyboard.append([{
+                    'text': '📥 用 /sub 补齐来源 ' + str(idx + 1),
+                    'callback_data': f'merge:sub_missing:{idx}',
+                }])
+            if len(missing_urls) > 5:
+                lines.append('…另有 ' + str(len(missing_urls) - 5) + ' 个来源有缺失')
+        self.send(uid, '\n'.join(lines), keyboard=keyboard or None)
+    def _handle_merge_callback(self, cq, action, chat):
+        uid = (cq.get('from') or {}).get('id')
+        parts = action.split(':')
+        if action == 'merge:cancel':
+            self.clear(uid, tombstone=False)
+            self._clear_merge_session(uid)
+            self.send(uid, '已取消合并。')
+            return True
+        if action == 'merge:mode:local':
+            self.clear(uid, tombstone=False)
+            self._clear_merge_session(uid)
+            self._show_merge_local_select(uid)
+            return True
+        if action == 'merge:mode:online':
+            self.clear(uid, tombstone=False)
+            self._clear_merge_session(uid)
+            self._show_merge_online_select(uid)
+            return True
+        if action.startswith('merge:page:'):
+            page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            session = self._get_merge_session(uid)
+            mode = session.get('mode')
+            if mode == 'local':
+                self._show_merge_local_select(uid, page)
+            elif mode == 'online':
+                self._show_merge_online_select(uid, page, preserve_progress=True)
+            else:
+                self.send(uid, '该合并会话已过期，请重新发送 /merge。')
+            return True
+        if action.startswith('merge:toggle:'):
+            idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+            session = self._get_merge_session(uid)
+            lists = session.get('lists') or []
+            selected = set(int(i) for i in (session.get('selected') or []) if str(i).isdigit())
+            if 0 <= idx < len(lists):
+                if idx in selected:
+                    selected.remove(idx)
+                else:
+                    selected.add(idx)
+                session['selected'] = sorted(selected)
+                self._save_merge_session(uid, session)
+                self._show_merge_local_select(uid, int(session.get('page') or 0))
+            else:
+                self.send(uid, '该歌单已过期，请重新 /merge。')
+            return True
+        if action == 'merge:local_next':
+            self._show_merge_targets(uid)
+            return True
+        if action == 'merge:target:new':
+            session = self._get_merge_session(uid)
+            self._ask_merge_new_name(uid, session, online=False)
+            return True
+        if action.startswith('merge:target:'):
+            idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+            session = self._get_merge_session(uid)
+            lists = session.get('lists') or []
+            selected = [int(i) for i in (session.get('selected') or []) if str(i).isdigit()]
+            if not (0 <= idx < len(lists)) or idx not in selected:
+                self.send(uid, '该合并会话已过期，请重新发送 /merge。')
+                return True
+            sources = [str(lists[i].get('id') or '') for i in selected if i != idx and 0 <= i < len(lists)]
+            self._execute_merge(
+                uid,
+                str(lists[idx].get('name') or ''),
+                sources,
+                target_playlist_id=str(lists[idx].get('id') or ''),
+            )
+            return True
+        if action == 'merge:default_name':
+            session = self._get_merge_session(uid)
+            selected = [int(i) for i in (session.get('selected') or []) if str(i).isdigit()]
+            lists = session.get('lists') or []
+            if len(selected) < 2:
+                self.send(uid, '该合并会话已过期，请重新发送 /merge。')
+                return True
+            sources = [str(lists[idx].get('id') or '') for idx in selected if 0 <= idx < len(lists)]
+            self._execute_merge(uid, self._default_merge_name(), sources, target_playlist_id='')
+            return True
+        if action.startswith('merge:pick_local:'):
+            idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+            session = self._get_merge_session(uid)
+            lists = session.get('lists') or []
+            if not (0 <= idx < len(lists)):
+                self.send(uid, '该本地歌单列表已过期，请重新 /merge。')
+                return True
+            session['local_idx'] = idx
+            session['urls'] = []
+            self._save_merge_session(uid, session)
+            self.flow(uid, 'merge_online_url', merge_mode='online')
+            self.send(
+                uid,
+                '🌐 已选择本地歌单：<b>' + self.esc(lists[idx].get('name')) + '</b>\n'
+                '请直接发送 1 个或多个在线歌单链接（空格或换行分隔）。\n'
+                '支持网易云、QQ、酷狗、酷我、咪咕、汽水、Spotify、Apple Music、YouTube。\n/cancel 可取消。',
+            )
+            return True
+        if action.startswith('merge:online_exec:'):
+            choice = parts[2] if len(parts) > 2 else ''
+            session = self._get_merge_session(uid)
+            lists = session.get('lists') or []
+            local_idx = session.get('local_idx')
+            urls = [str(x) for x in (session.get('urls') or [])]
+            if not isinstance(local_idx, int) or not (0 <= local_idx < len(lists)) or not urls:
+                self.send(uid, '该合并会话已过期，请重新发送 /merge。')
+                return True
+            local = lists[local_idx]
+            local_id = str(local.get('id') or '')
+            sources = [local_id] + urls
+            if choice == 'append':
+                self._execute_merge(
+                    uid,
+                    str(local.get('name') or ''),
+                    sources,
+                    target_playlist_id=local_id,
+                )
+            elif choice == 'new':
+                self._ask_merge_new_name(uid, session, online=True)
+            return True
+        if action == 'merge:online_default_name':
+            session = self._get_merge_session(uid)
+            lists = session.get('lists') or []
+            local_idx = session.get('local_idx')
+            urls = [str(x) for x in (session.get('urls') or [])]
+            if not isinstance(local_idx, int) or not (0 <= local_idx < len(lists)) or not urls:
+                self.send(uid, '该合并会话已过期，请重新发送 /merge。')
+                return True
+            sources = [str(lists[local_idx].get('id') or '')] + urls
+            self._execute_merge(uid, self._default_merge_name(), sources, target_playlist_id='')
+            return True
+        if action.startswith('merge:sub_missing:'):
+            idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+            urls = self.state.get('merge:missing:' + str(uid)) or []
+            if not (0 <= idx < len(urls)):
+                self.send(uid, '该补齐入口已过期，请重新执行合并或手动使用 /sub。')
+                return True
+            self.clear(uid, tombstone=False)
+            self._clear_merge_session(uid)
+            self.handle_sub_command(uid, 'once ' + str(urls[idx]))
+            return True
+        self.send(uid, '未知合并操作，请重新发送 /merge。')
+        return True
+    def handle_merge_command(self, uid, raw_args=''):
+        parsed = parse_merge_command(raw_args)
+        if parsed.get('mode') == 'guide':
+            self._show_merge_menu(uid)
+            return
+        self._execute_merge(
+            uid,
+            parsed.get('name') or '',
+            parsed.get('sources') or [],
+            target_playlist_id='',
+        )
 
     def start_import(self,uid,url,auto_apply=False,skip_auto_fill=False):
         self.send(uid,'🎧 正在解析歌单…')

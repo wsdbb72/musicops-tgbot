@@ -215,3 +215,112 @@ def test_bot_merge_guide_lists_navidrome_playlists():
     assert client.calls[-1][2]['stage'] == 'list_nav'
     text = sent[-1][1]
     assert '合并歌单' in text and '我的收藏' in text and '/merge' in text
+
+
+AM_HTML_RELATED = '''<html><body>
+<script id="serialized-server-data">
+{"data":[{"data":{"sections":[
+  {"kind":"containerDetailHeaderLockup","items":[{"id":"pl.rel","title":"Main Mix","trackCount":1}]},
+  {"kind":"trackLockup","items":[
+    {"id":"s1","type":"song","title":"Only Main Song","artistName":"",
+     "subtitleLinks":{"title":"Main Artist"},
+     "tertiaryLinks":{"title":"Main Album"},"duration":"201000"},
+    {"id":"pl.related-hit","type":"playlist","title":"Related Playlist Hit","artistName":"Other"}
+  ]},
+  {"kind":"shelf","items":[]},
+  {"kind":"trackLockup","items":[
+    {"id":"s2","type":"song","title":"Related Recommendation","artistName":"Other","duration":180000}
+  ]}
+]}}]}
+</script></body></html>'''
+
+
+def test_fetch_applemusic_ignores_related_sections_and_handles_link_dicts(monkeypatch):
+    class _Opener:
+        def open(self, request, timeout=None):
+            return _FakeResponse(AM_HTML_RELATED)
+
+    monkeypatch.setattr(pi, '_applemusic_safe_url', lambda url: True)
+    monkeypatch.setattr(pi.urllib.request, 'build_opener', lambda *a, **k: _Opener())
+    result = pi.fetch_applemusic('https://music.apple.com/us/playlist/main/pl.rel?l=zh-Hans-CN')
+    assert result['name'] == 'Main Mix'
+    assert result['declared'] == 1
+    assert result['complete'] is True
+    assert result['tracks'] == [
+        {'title': 'Only Main Song', 'artist': 'Main Artist', 'album': 'Main Album', 'duration': 201.0},
+    ]
+    assert all('Related' not in track['title'] for track in result['tracks'])
+
+
+def test_apple_music_urls_preserved_for_sub_and_sync():
+    client = _FakeBotClient({'ok': True})
+    ui, sent = _make_ui(client)
+    with_query = 'https://music.apple.com/us/playlist/my-mix/pl.u-abc?l=zh-Hans-CN'
+    no_slug = 'https://music.apple.com/jp/playlist/pl.xyz'
+    assert ui.playlist_link(with_query) == with_query
+    assert ui.playlist_link('music.apple.com/jp/playlist/pl.xyz?l=zh-Hans-CN') == 'https://music.apple.com/jp/playlist/pl.xyz?l=zh-Hans-CN'
+    assert ui.playlist_link('（https://music.apple.com/us/playlist/x/pl.1?l=zh-Hans-CN）') == 'https://music.apple.com/us/playlist/x/pl.1?l=zh-Hans-CN'
+    assert ui._normalize_playlist_import_url(with_query) == with_query
+    assert ui._normalize_playlist_import_url(no_slug) == no_slug
+    assert pi.platform_of(with_query) == 'applemusic'
+    assert pi.platform_of(no_slug) == 'applemusic'
+    assert pi._extract_source_id_from_import_url(with_query) == 'pl.u-abc'
+    assert pi._extract_source_id_from_import_url(no_slug + '/') == 'pl.xyz'
+
+    # 不带协议头的 Apple Music 链接也应进入歌单订阅流程，而不是歌手检索
+    handled = ui.handle_message({
+        'text': '/sub music.apple.com/jp/playlist/pl.xyz?l=zh-Hans-CN',
+        'from': {'id': 42}, 'chat': {'id': 42, 'type': 'private'},
+    })
+    assert handled is True
+    assert not client.calls
+    assert any(k.startswith('pl-scope:') for k in ui.state.data)
+    assert '选择下载范围' in sent[-1][1]
+
+
+def test_apple_music_legacy_itunes_host_is_supported():
+    assert pi.platform_of('https://itunes.apple.com/us/playlist/pl.legacy') == 'applemusic'
+    assert pi._extract_source_id_from_import_url('https://itunes.apple.com/us/playlist/pl.legacy?l=zh-Hans-CN') == 'pl.legacy'
+    assert bot_accounts.AccountUI.playlist_link(bot_accounts.AccountUI, 'https://itunes.apple.com/us/playlist/pl.legacy?l=zh-Hans-CN') == 'https://itunes.apple.com/us/playlist/pl.legacy?l=zh-Hans-CN'
+
+
+def test_apple_music_local_incomplete_result_falls_back_to_musicops(monkeypatch):
+    local = {
+        'platform': 'applemusic', 'source_id': 'pl.1', 'name': 'Local',
+        'tracks': [{'title': 'A', 'artist': 'X', 'album': 'Y'}],
+        'declared': 2, 'complete': False, 'incomplete': True, 'reason': 'incomplete',
+    }
+    remote = {
+        'platform': 'applemusic', 'source_id': 'pl.1', 'name': 'Remote',
+        'tracks': [{'title': 'A', 'artist': 'X', 'album': 'Y'}, {'title': 'B', 'artist': 'X', 'album': 'Y'}],
+        'declared': 2, 'complete': True, 'incomplete': False, 'reason': '',
+    }
+    monkeypatch.setattr(pi, 'fetch_applemusic', lambda url: local)
+    monkeypatch.setattr(pi, 'parse_via_musicops', lambda url, platform, error_holder=None: remote)
+    platform, origin, playlist = pi._fetch_remote_playlist('https://music.apple.com/us/playlist/x/pl.1')
+    assert (platform, origin) == ('applemusic', 'musicops')
+    assert playlist is remote and len(playlist['tracks']) == 2
+
+
+def test_apple_music_incomplete_local_is_kept_when_musicops_is_worse(monkeypatch):
+    local = {
+        'platform': 'applemusic', 'source_id': 'pl.1', 'name': 'Local',
+        'tracks': [{'title': 'A', 'artist': 'X', 'album': 'Y'}],
+        'declared': 2, 'complete': False, 'incomplete': True, 'reason': 'incomplete',
+    }
+    remote = {
+        'platform': 'applemusic', 'source_id': 'pl.1', 'name': 'Remote',
+        'tracks': [], 'declared': 2, 'complete': False, 'incomplete': True, 'reason': 'worse',
+    }
+    monkeypatch.setattr(pi, 'fetch_applemusic', lambda url: local)
+    monkeypatch.setattr(pi, 'parse_via_musicops', lambda url, platform, error_holder=None: remote)
+    platform, origin, playlist = pi._fetch_remote_playlist('https://music.apple.com/us/playlist/x/pl.1')
+    assert (platform, origin) == ('applemusic', 'local')
+    assert playlist is local
+
+
+def test_apple_music_playlist_id_is_extracted_from_path_segment_only():
+    url = 'https://music.apple.com/us/playlist/some-pl.foo/pl.real?l=zh-Hans-CN'
+    assert pi._extract_apple_playlist_id(url) == 'pl.real'
+    assert pi._extract_apple_playlist_id('music.apple.com/jp/playlist/pl.no-slug?l=zh-Hans-CN') == 'pl.no-slug'
+    assert pi._extract_apple_playlist_id('https://music.apple.com/us/playlist/pl.legacy-id.') == 'pl.legacy-id'

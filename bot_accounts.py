@@ -970,14 +970,14 @@ class AccountUI:
                     'y.qq.com','c.y.qq.com','c6.y.qq.com','i.y.qq.com',
                     'kugou.com','t1.kugou.com','t2.kugou.com','kuwo.cn','m.kuwo.cn',
                     'qishui.douyin.com','music.douyin.com','v.douyin.com','douyin.com','luna.music.douyin.com',
-                    'music.migu.cn','migu.cn','bilibili.com','b23.tv','music.apple.com',
+                    'music.migu.cn','migu.cn','bilibili.com','b23.tv','music.apple.com','itunes.apple.com',
                     'open.spotify.com','spotify.com','spotify.link',
                     'music.youtube.com','youtube.com','youtu.be',
                     'qobuz.com','open.qobuz.com','deezer.com','deezer.page.link','link.deezer.com')
     def playlist_link(self,text):
         match=re.search(r'(?:https?://)?[A-Za-z0-9.-]+\.[A-Za-z]{2,}[^\s<>]*',text or '')
         if not match:return None
-        url=match.group(0)
+        url=match.group(0).rstrip('.,;!?)]}\'\"\u3001\u3002\uff0c\uff1b\uff1a\uff09\uff3d\uff5d\u3011\u300b\u3009\u300d\u201d')
         if not re.match(r'^https?://', url, re.I):
             url='https://'+url
         from urllib.parse import urlparse
@@ -1341,9 +1341,14 @@ class AccountUI:
             return self.do_sub_artist_flow(uid, rest, subscribe=subscribe)
         if head in ('playlist', '歌单') and rest:
             return self.ask_playlist_scope(uid, rest, subscribe=subscribe)
-        if '/artist' in raw.lower():
+        raw_link = self.playlist_link(raw)
+        low_raw = raw.lower()
+        is_playlist_url = bool(raw_link) and any(
+            k in low_raw for k in ('/playlist', 'pl.', '/special/single/', '/songlist/', 'list=pl', 'disstid=')
+        )
+        if '/artist' in low_raw and not is_playlist_url:
             return self.do_sub_artist_flow(uid, raw, subscribe=subscribe)
-        if 'http://' in raw.lower() or 'https://' in raw.lower() or re.fullmatch(r'\d{4,15}', raw):
+        if raw_link or re.fullmatch(r'\d{4,15}', raw):
             return self.ask_playlist_scope(uid, raw, subscribe=subscribe)
         return self.do_sub_artist_flow(uid, raw, subscribe=subscribe)
 

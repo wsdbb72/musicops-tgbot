@@ -50,7 +50,7 @@ QQ_RE = re.compile(
     re.I,
 )
 QQ_SHORT_RE = re.compile(r'c6?\.y\.qq\.com/(?:base/fcgi-bin/u\?__=|base/fcgi-bin/u\?.*?__=)([A-Za-z0-9]+)', re.I)
-APPLEMUSIC_RE = re.compile(r'pl\.[A-Za-z0-9.-]+', re.I)
+APPLEMUSIC_RE = re.compile(r'(?:^|/)pl\.(?:[A-Za-z0-9_]+(?:[.-][A-Za-z0-9_]+)*)', re.I)
 
 MAX_TRACKS = 20000         # 单次导入总上限（约 2 万首）
 BATCH_SIZE = 200           # 每批匹配曲目数（约 10–15 秒，单请求不超时）
@@ -209,7 +209,7 @@ PLATFORM_HOSTS = [
     ('kuwo', ('kuwo.cn', 'm.kuwo.cn')),
     ('migu', ('music.migu.cn', 'migu.cn')),
     ('bilibili', ('bilibili.com', 'b23.tv')),
-    ('applemusic', ('music.apple.com',)),
+    ('applemusic', ('music.apple.com', 'itunes.apple.com')),
     ('spotify', ('open.spotify.com', 'spotify.com', 'spotify.link')),
     ('youtube', ('music.youtube.com', 'youtube.com', 'youtu.be')),
     ('deezer', ('deezer.com', 'deezer.page.link', 'link.deezer.com')),
@@ -635,7 +635,7 @@ def fetch_qq(url):
 
 
 def _applemusic_safe_url(url):
-    allowed_hosts = ('music.apple.com',)
+    allowed_hosts = ('music.apple.com', 'itunes.apple.com')
     if _is_safe_public_url(url, allowed_hosts=allowed_hosts):
         return True
     # 透明代理（如 Clash fake-ip）会把公开域名解析到 RFC2544 198.18.0.0/15；
@@ -666,12 +666,66 @@ class _AppleMusicRedirectHandler(_SafeRedirectHandler):
         return urllib.request.HTTPRedirectHandler.redirect_request(self, req, fp, code, msg, headers, target)
 
 
+def _apple_link_titles(value):
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, dict):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    out = []
+    for link in value:
+        if isinstance(link, dict):
+            title = str(link.get('title') or link.get('name') or '').strip()
+        elif isinstance(link, str):
+            title = link.strip()
+        else:
+            title = ''
+        if title:
+            out.append(title)
+    return out
+
+
+def _apple_sections(payload):
+    entries = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return []
+    fallback = None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        inner = entry.get('data')
+        sections = inner.get('sections') if isinstance(inner, dict) else None
+        if not isinstance(sections, list) or not sections:
+            continue
+        if fallback is None:
+            fallback = sections
+        kinds = {
+            str(section.get('kind') or section.get('itemKind') or '')
+            for section in sections if isinstance(section, dict)
+        }
+        if kinds & {'containerDetailHeaderLockup', 'trackLockup'}:
+            return sections
+    return fallback or []
+
+
+def _extract_apple_playlist_id(raw):
+    # Apple 歌单 ID 是独立的 URL path segment；不要从 slug（如 my-pl.foo）中误截。
+    parsed = urllib.parse.urlparse((raw or '').strip())
+    for segment in (parsed.path or '').split('/'):
+        m = APPLEMUSIC_RE.fullmatch('/' + segment) if segment else None
+        if m:
+            return m.group(0).lstrip('/')
+    m = APPLEMUSIC_RE.search(raw or '')
+    return m.group(0).lstrip('/') if m else ''
+
+
 def fetch_applemusic(url):
     raw = (url or '').strip()
-    match = APPLEMUSIC_RE.search(raw)
-    if not match:
+    playlist_id = _extract_apple_playlist_id(raw)
+    if not playlist_id:
         raise AccountError('invalid_link', '这个 Apple Music 链接没有解析出歌单 id（需要 pl. 开头的公开歌单链接）。')
-    playlist_id = match.group(0)
     request_url = raw
     if not re.match(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://', request_url):
         request_url = 'https://' + request_url
@@ -686,7 +740,7 @@ def fetch_applemusic(url):
                 'Accept-Language': 'en-US,en;q=0.9',
             },
         )
-        opener = urllib.request.build_opener(_AppleMusicRedirectHandler(allowed_hosts=('music.apple.com',)))
+        opener = urllib.request.build_opener(_AppleMusicRedirectHandler(allowed_hosts=('music.apple.com', 'itunes.apple.com')))
         with opener.open(request, timeout=30) as response:
             html = response.read().decode('utf-8', 'replace')
     except Exception as e:
@@ -700,55 +754,72 @@ def fetch_applemusic(url):
         raise AccountError('platform_error', 'Apple Music 页面中没有找到歌单数据（serialized-server-data），可能页面结构已变化或歌单未公开。')
     try:
         payload = json.loads(script.group(1))
-        sections = payload['data'][0]['data']['sections']
+        sections = _apple_sections(payload)
     except Exception as e:
         raise AccountError('platform_error', f'Apple Music 歌单数据解析失败：{e}')
+    if not sections:
+        raise AccountError('platform_error', 'Apple Music 页面中没有找到歌单曲目数据。')
 
     name = ''
     declared = 0
     tracks = []
-    for section in sections if isinstance(sections, list) else []:
+    tracks_started = False
+    for section in sections:
         if not isinstance(section, dict):
             continue
         kind = section.get('kind') or section.get('itemKind')
         items = section.get('items')
-        if not isinstance(items, list):
+        if kind == 'containerDetailHeaderLockup':
+            if tracks_started:
+                # 后续推荐歌单/推荐曲目的头部，停止以免把相关推荐混入主歌单。
+                break
+            if not name and isinstance(items, list) and items and isinstance(items[0], dict):
+                header = items[0]
+                name = str(header.get('title') or '').strip()
+                try:
+                    declared = int(header.get('trackCount') or 0)
+                except (TypeError, ValueError):
+                    declared = 0
             continue
-        if kind == 'containerDetailHeaderLockup' and not name:
-            header = items[0] if items and isinstance(items[0], dict) else {}
-            name = str(header.get('title') or '').strip()
-            try:
-                declared = int(header.get('trackCount') or 0)
-            except (TypeError, ValueError):
-                declared = 0
-        elif kind == 'trackLockup':
+        if kind == 'trackLockup':
+            if declared > 0 and len(tracks) >= declared:
+                break
+            tracks_started = True
+            if not isinstance(items, list):
+                continue
             for item in items:
                 if not isinstance(item, dict):
+                    continue
+                item_type = str(item.get('type') or item.get('itemKind') or '').strip().lower()
+                if item_type in ('playlist', 'album', 'musicvideo', 'music_video', 'station', 'artist'):
                     continue
                 title = str(item.get('title') or '').strip()
                 if not title:
                     continue
                 artist = str(item.get('artistName') or '').strip()
                 if not artist:
-                    subtitle_links = item.get('subtitleLinks')
-                    if isinstance(subtitle_links, list):
-                        artist = ' / '.join(
-                            str(link.get('title') or '').strip()
-                            for link in subtitle_links
-                            if isinstance(link, dict) and str(link.get('title') or '').strip()
-                        )
-                album = ''
-                tertiary_links = item.get('tertiaryLinks')
-                if isinstance(tertiary_links, list) and tertiary_links and isinstance(tertiary_links[0], dict):
-                    album = str(tertiary_links[0].get('title') or '').strip()
+                    artist = ' / '.join(_apple_link_titles(item.get('subtitleLinks')))
+                tertiary = _apple_link_titles(item.get('tertiaryLinks'))
+                album = tertiary[0] if tertiary else str(item.get('albumName') or '').strip()
                 entry = {'title': title, 'artist': artist, 'album': album}
+                raw_duration = item.get('duration')
+                if isinstance(raw_duration, bool):
+                    raw_duration = None
                 try:
-                    duration = _as_duration(float(item.get('duration')) / 1000.0)
+                    duration = _as_duration(float(raw_duration) / 1000.0)
                 except (TypeError, ValueError):
                     duration = 0.0
                 if duration > 0:
                     entry['duration'] = round(duration, 1)
                 tracks.append(entry)
+                if declared > 0 and len(tracks) >= declared:
+                    break
+            if declared > 0 and len(tracks) >= declared:
+                break
+            continue
+        if tracks_started:
+            # 主曲目区之后的非曲目区块（相关推荐/页脚等），不再继续搜集后续 trackLockup。
+            break
 
     if not tracks:
         raise AccountError('empty', '这个 Apple Music 歌单没有解析出曲目（歌单可能为空、已下架或页面结构已变化）。')
@@ -1374,6 +1445,14 @@ def _fetch_remote_playlist(url, error_holder=None):
             if isinstance(error_holder, list):
                 error_holder.append(str(e))
             playlist = None
+        if playlist and playlist.get('incomplete'):
+            # Apple 页面 SSR 偶尔只暴露部分曲目；若本地结果不完整，再让 MusicOps 解析一次，
+            # 只有更完整/更全时才采用，避免把缺曲结果当成完整导入/同步来源。
+            fallback = parse_via_musicops(u, platform, error_holder=error_holder)
+            if fallback and (not fallback.get('incomplete')
+                             or len(fallback.get('tracks') or []) > len(playlist.get('tracks') or [])):
+                playlist = fallback
+                origin = 'musicops'
     if not playlist:
         playlist = parse_via_musicops(u, platform, error_holder=error_holder)
         origin = 'musicops'

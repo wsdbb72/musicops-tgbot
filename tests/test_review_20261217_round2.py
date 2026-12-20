@@ -80,7 +80,7 @@ def test_h1_apply_stage_compares_subsanic_owner_username(tmp_path, monkeypatch):
             if ep == 'getPlaylist':
                 if kw['id'] == 'old-pl':
                     return {'playlist': {'id': 'old-pl', 'name': 'Old', 'owner': 'alice',
-                                         'public': False, 'entry': [{'id': 'orig-1'}]}}
+                                         'public': False, 'songCount': 1, 'entry': [{'id': 'orig-1'}]}}
                 return {'playlist': {'id': kw['id'], 'name': 'New', 'owner': 'alice',
                                      'public': False, 'entry': [{'id': 's1'}, {'id': 's2'}]}}
             if ep == 'createPlaylist':

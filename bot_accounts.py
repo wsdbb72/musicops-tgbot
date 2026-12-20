@@ -13,14 +13,32 @@ import time
 import requests
 
 class State:
+    CLEANUP_INTERVAL = 1800
     def __init__(self, filename=None):
         self.path = Path(filename or os.environ.get('BOT_STATE_DB', '/data/bot-state.sqlite'))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self._last_cleanup_mono = time.monotonic()
         with self.db() as db:
             db.execute('PRAGMA journal_mode=WAL')
             db.execute('CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT,expires REAL)')
         self.path.chmod(0o600)
+    def _maybe_auto_cleanup(self):
+        try:
+            interval = float(getattr(self, 'CLEANUP_INTERVAL', 1800) or 0)
+            if interval <= 0:
+                return
+            with self.lock:
+                now = time.monotonic()
+                if now - getattr(self, '_last_cleanup_mono', 0.0) < interval:
+                    return
+                self._last_cleanup_mono = now
+            try:
+                self.cleanup()
+            except Exception:
+                pass
+        except Exception:
+            pass
     @contextlib.contextmanager
     def db(self):
         with self.lock:
@@ -31,20 +49,24 @@ class State:
                 db.commit()
             finally: db.close()
     def get(self, key, default=None, allow_expired=False):
+        self._maybe_auto_cleanup()
         with self.db() as db:
             row = db.execute('SELECT value,expires FROM kv WHERE key=?', (key,)).fetchone()
         if row and (allow_expired or not row[1] or row[1] > time.time()): return json.loads(row[0])
         return default
     def put(self, key, value, ttl=0):
+        self._maybe_auto_cleanup()
         with self.db() as db:
             db.execute('INSERT OR REPLACE INTO kv VALUES (?,?,?)', (key, json.dumps(value), time.time()+ttl if ttl else 0))
     def remove(self, key):
         with self.db() as db: db.execute('DELETE FROM kv WHERE key=?', (key,))
     def claim_once(self,key,ttl=86400):
+        self._maybe_auto_cleanup()
         with self.db() as db:
             db.execute('DELETE FROM kv WHERE key=? AND expires>0 AND expires<=?',(key,time.time()))
             return db.execute('INSERT OR IGNORE INTO kv VALUES(?,?,?)',(key,'true',time.time()+ttl)).rowcount==1
     def keys(self,prefix):
+        self._maybe_auto_cleanup()
         with self.db() as db:
             return [r[0] for r in db.execute('SELECT key FROM kv WHERE key LIKE ? AND (expires=0 OR expires>?) ORDER BY key',(prefix+'%',time.time()))]
     def cleanup(self):

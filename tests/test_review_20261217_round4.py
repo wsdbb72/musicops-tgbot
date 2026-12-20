@@ -301,7 +301,7 @@ def test_round4_8_owner_matches_signature_and_empty_username_fallback(tmp_path, 
         def call(self, ep, **kw):
             if ep == 'getPlaylist':
                 if kw['id'] == 'old-pl':
-                    return {'playlist': {'id': 'old-pl', 'name': 'Old', 'owner': 'alice', 'public': False, 'entry': []}}
+                    return {'playlist': {'id': 'old-pl', 'name': 'Old', 'owner': 'alice', 'public': False, 'songCount': 0, 'entry': []}}
                 return {'playlist': {'id': kw['id'], 'name': 'New', 'entry': [{'id': 's1'}]}}
             if ep == 'createPlaylist':
                 return {'playlist': {'id': kw.get('playlistId') or 'new-pl'}}

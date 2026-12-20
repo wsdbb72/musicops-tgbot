@@ -116,7 +116,7 @@ def test_apply_stage_overwrite_restores_original_playlist_on_chunk_failure(tmp_p
         def call(self, ep, **kw):
             calls.append((ep, kw))
             if ep == 'getPlaylist':
-                return {'playlist': {'id': 'old-pl', 'name': 'Old', 'entry': [{'id': 'orig-1'}, {'id': 'orig-2'}]}}
+                return {'playlist': {'id': 'old-pl', 'name': 'Old', 'songCount': 2, 'entry': [{'id': 'orig-1'}, {'id': 'orig-2'}]}}
             if ep == 'createPlaylist':
                 return {'playlist': {'id': kw.get('playlistId') or 'new-pl', 'name': kw.get('name')}}
             if ep == 'updatePlaylist' and kw.get('playlistId') == 'old-pl' and kw.get('songIdToAdd') == songs[200:]:

@@ -20,6 +20,7 @@ _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS = set()
 _API_RATE_LOCK = threading.Lock()
 _API_LAST_REQUEST = 0.0
+_API_MIN_INTERVAL = 0.4
 
 
 class APIError(Exception):
@@ -82,6 +83,7 @@ CREATE TABLE IF NOT EXISTS pending(uid TEXT PRIMARY KEY,token TEXT NOT NULL,expi
 CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,uid TEXT NOT NULL,track TEXT NOT NULL,stamp INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,next REAL NOT NULL DEFAULT 0,error TEXT);
 CREATE INDEX IF NOT EXISTS delivery_due ON outbox(state,next);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS api_rate(key TEXT PRIMARY KEY, ts REAL NOT NULL);
 ''')
                     try:
                         self.path.chmod(0o600)
@@ -101,11 +103,54 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         finally:
             db.close()
 
+    def _reserve_shared_rate_slot(self, min_delay: float = 0.0) -> float:
+        """在 lastfm.sqlite 中原子预留下次请求时间，供跨进程限流；失败时回退进程内限流。"""
+        path = getattr(self, 'path', None)
+        if path is None:
+            cfg = getattr(self, 'config', None) or {}
+            state_dir = str(cfg.get('state_dir') or '').strip()
+            if not state_dir:
+                return 0.0
+            path = Path(state_dir) / 'lastfm.sqlite'
+        db = None
+        try:
+            db = sqlite3.connect(path, timeout=10, isolation_level=None)
+            db.execute('PRAGMA busy_timeout=10000')
+            db.execute('CREATE TABLE IF NOT EXISTS api_rate(key TEXT PRIMARY KEY, ts REAL NOT NULL)')
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("SELECT ts FROM api_rate WHERE key='lastfm_api'").fetchone()
+            now = time.time()
+            last = float(row[0]) if row and row[0] is not None else 0.0
+            if last <= 0 or last > now + 1.0:
+                last = 0.0
+            earliest = max(now, last + _API_MIN_INTERVAL, now + max(0.0, float(min_delay or 0.0)))
+            db.execute("INSERT OR REPLACE INTO api_rate(key,ts) VALUES('lastfm_api',?)", (earliest,))
+            db.execute('COMMIT')
+            return max(0.0, earliest - now)
+        except Exception as exc:
+            if db is not None:
+                try:
+                    db.execute('ROLLBACK')
+                except Exception:
+                    pass
+            LOG.warning('Last.fm 跨进程限流状态不可用，回退保守 %.1fs 限流: %s', _API_MIN_INTERVAL, exc)
+            return _API_MIN_INTERVAL
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+
     def api(self, method, session=None, **params):
         global _API_LAST_REQUEST
-        # 模块级锁 + 上次请求时间：跨实例/跨线程共享 0.4s 限流，避免每次新建 Bridge 后绕过限流。
+        # 模块级锁 + 上次请求时间 + lastfm.sqlite 共享时间戳：同时覆盖同进程多实例与跨进程限流。
         with _API_RATE_LOCK:
-            delay = 0.4 - (time.monotonic() - _API_LAST_REQUEST)
+            local_delay = _API_MIN_INTERVAL - (time.monotonic() - _API_LAST_REQUEST)
+            if local_delay < 0:
+                local_delay = 0.0
+            shared_delay = self._reserve_shared_rate_slot(local_delay)
+            delay = max(local_delay, shared_delay)
             if delay > 0:
                 time.sleep(delay)
             _API_LAST_REQUEST = time.monotonic()

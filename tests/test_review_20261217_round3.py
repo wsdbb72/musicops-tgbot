@@ -283,7 +283,7 @@ def test_round3_7_owner_username_fallback_and_sync_lookup(tmp_path, monkeypatch)
             calls.append((ep, kw))
             if ep == 'getPlaylist':
                 if kw['id'] == 'old-pl':
-                    return {'playlist': {'id': 'old-pl', 'name': 'Old', 'owner': 'alice', 'public': False, 'entry': [{'id': 'orig-1'}]}}
+                    return {'playlist': {'id': 'old-pl', 'name': 'Old', 'owner': 'alice', 'public': False, 'songCount': 1, 'entry': [{'id': 'orig-1'}]}}
                 if kw['id'] == 'pl-1':
                     return {'playlist': {'id': 'pl-1', 'name': 'Sub', 'owner': 'alice', 'public': False,
                                          'entry': [{'id': 's1', 'title': 'Song A', 'artist': 'Artist A'}]}}

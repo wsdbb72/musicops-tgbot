@@ -23,6 +23,8 @@ from bindings import encrypt_token, decrypt_token, load as load_bindings, save a
 from daily import accounts as nav_credentials, save_state
 
 LOG = logging.getLogger('music-account')
+_INTEGRATION_FALLBACK_LOCKS_GUARD = threading.Lock()
+_INTEGRATION_FALLBACK_LOCKS = {}
 USERNAME = re.compile(r'^[A-Za-z0-9_.-]{3,32}$')
 EMAIL = re.compile(r'^[^\s@<>]{1,64}@[^\s@<>]+\.[^\s@<>]+$')
 MIN_SECRET_LENGTH = 8
@@ -70,6 +72,17 @@ def join_link(document):
         if token:
             return 'https://plex.tv/servers/shared_servers/accept?' + urllib.parse.urlencode({'invite_token': token}), True
     return 'https://app.plex.tv/desktop/#!/settings/manage-library-access', False
+
+
+def _integration_fallback_lock(config):
+    raw_state_dir = str((config or {}).get('state_dir') or '').strip()
+    state_dir = str(Path(raw_state_dir).resolve()) if raw_state_dir else ''
+    with _INTEGRATION_FALLBACK_LOCKS_GUARD:
+        lock = _INTEGRATION_FALLBACK_LOCKS.get(state_dir)
+        if lock is None:
+            lock = threading.Lock()
+            _INTEGRATION_FALLBACK_LOCKS[state_dir] = lock
+        return lock
 
 
 class Gateway:
@@ -257,6 +270,7 @@ class AccountService:
         self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.gateway = gateway or Gateway(config)
         self.locks = [threading.RLock() for _ in range(64)]
+        self._integration_fallback_lock = _integration_fallback_lock(config)
         with self.db() as db:
             db.executescript('''
               CREATE TABLE IF NOT EXISTS accounts (
@@ -679,8 +693,11 @@ class AccountService:
             return
         lock = getattr(self, '_integration_fallback_lock', None)
         if lock is None:
-            lock = threading.Lock()
-            self._integration_fallback_lock = lock
+            lock = _integration_fallback_lock(getattr(self, 'config', None))
+            try:
+                self._integration_fallback_lock = lock
+            except Exception:
+                pass
         acquired = lock.acquire(blocking=False)
         try:
             yield acquired

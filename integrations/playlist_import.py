@@ -809,8 +809,9 @@ def _load_catalog_map_index(state_dir: str):
         return None
 
 
-def _load_nav_db_index(service, uid):
-    """按用户权限构建内存标题索引（30 秒缓存）；全库权限优先直读 15MB catalog-map.json，受限用户回退只读 nav_db。"""
+def _load_nav_db_index(service, uid, prefer_catalog_map: bool = True):
+    """按用户权限构建内存标题索引（30 秒缓存）；全库权限优先直读 15MB catalog-map.json，受限用户回退只读 nav_db。
+    prefer_catalog_map=False 时强制读取只读 nav_db（重匹配需要 album_artist/compilation 元数据时使用）。"""
     cfg = getattr(service, 'config', None) or {}
     nav_db = cfg.get('nav_db')
     if not nav_db or not Path(nav_db).exists():
@@ -840,14 +841,14 @@ def _load_nav_db_index(service, uid):
                 except sqlite3.Error:
                     has_all_libs = False
 
-            cache_key = (str(nav_db), scope_key)
+            cache_key = (str(nav_db), scope_key, bool(prefer_catalog_map))
             with _NAV_DB_INDEX_GUARD:
                 cached = _NAV_DB_INDEX_CACHE.get(cache_key)
                 if cached and cached[0] > now_mono:
                     return cached[1]
 
             index = None
-            if is_admin or has_all_libs:
+            if prefer_catalog_map and (is_admin or has_all_libs):
                 index = _load_catalog_map_index(str(cfg.get('state_dir') or '').strip())
 
             if index is None:
@@ -1643,12 +1644,17 @@ def _load_nav_playlist_via_db(service, uid, nav_pl_id='', name=''):
                 'ORDER BY pt.id ASC',
                 (str(pid),),
             ).fetchall()
+            total_tracks = int(db.execute(
+                'SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ?',
+                (str(pid),),
+            ).fetchone()[0] or 0)
             return {
                 'found': True,
                 'playlist': {
                     'id': str(pid),
                     'name': str(pname or ''),
                     'public': bool(pub),
+                    'songCount': total_tracks,
                     'entry': [
                         {
                             'id': str(sid), 'title': title or '', 'artist': artist or '',
@@ -1799,6 +1805,16 @@ def _sync_single_subscription(service, record):
             local_index = _load_nav_db_index(service, nav_uid)
         return local_index
 
+    def _rematch_library_index():
+        index = _local_library_index()
+        # catalog-map 索引可能不完整且没有 album_artist/compilation 字段；
+        # 重匹配原专辑版本时优先回退到按权限读取的 nav_db 索引。
+        if index is not None and getattr(index, 'source', '') == 'catalog-map':
+            fallback = _load_nav_db_index(service, nav_uid, prefer_catalog_map=False)
+            if fallback is not None:
+                return fallback
+        return index
+
     ordered_slots = [None] * len(remote_tracks)
     missing_indices = []
     missing_tracks = []
@@ -1809,7 +1825,7 @@ def _sync_single_subscription(service, record):
             want_album = norm(t.get('album') or '')
             existing_meta = existing_meta_by_id.get(str(matched_sid)) or {}
             if want_album and norm(existing_meta.get('album') or '') != want_album:
-                library_index = _local_library_index()
+                library_index = _rematch_library_index()
                 if library_index is not None:
                     candidates = [existing_meta] if existing_meta else []
                     for candidate in library_index.get(norm(t.get('title') or ''), []) or []:
@@ -1907,6 +1923,29 @@ def _sync_single_subscription(service, record):
         'reordered': reordered,
         'nav_count': final_nav_count,
     }
+
+
+def _entry_ids_from_backup(entries):
+    if not isinstance(entries, list):
+        return None
+    ids = []
+    for item in entries:
+        if not isinstance(item, dict) or not item.get('id'):
+            return None
+        ids.append(str(item.get('id')))
+    return ids
+
+
+def _parse_song_count(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return int(text)
+    return None
 
 
 def _restore_playlist_after_failure(client, playlist_id, name, original_ids):
@@ -2356,7 +2395,30 @@ def apply_stage(service, uid, key, mode, skip_auto_fill=False):
             owner = str(existing_pl.get('owner') or '').strip()
             if owner and not _owner_matches(owner, uid, nav_username):
                 raise AccountError('forbidden', '原歌单不属于当前账号，不能覆盖；请改选生成新歌单。')
-            original_entries = [str(x.get('id')) for x in (existing_pl.get('entry') or []) if x.get('id')]
+            song_count = _parse_song_count(existing_pl.get('songCount'))
+            raw_entries = existing_pl.get('entry')
+            backup_entries = None
+            if song_count is not None:
+                if raw_entries is None and song_count == 0:
+                    backup_entries = []
+                else:
+                    backup_entries = _entry_ids_from_backup(raw_entries)
+                if backup_entries is not None and len(backup_entries) != song_count:
+                    backup_entries = None
+            if backup_entries is None:
+                db_lookup = _load_nav_playlist_via_db(service, uid, nav_pl_id=playlist_id)
+                db_pl = db_lookup.get('playlist') if isinstance(db_lookup, dict) and db_lookup.get('found') else None
+                db_count = _parse_song_count(db_pl.get('songCount')) if isinstance(db_pl, dict) else None
+                expected_count = song_count
+                if expected_count is None:
+                    expected_count = db_count
+                elif db_count is not None and db_count != expected_count:
+                    expected_count = None
+                backup_entries = _entry_ids_from_backup(db_pl.get('entry')) if isinstance(db_pl, dict) else None
+                if (expected_count is None or backup_entries is None
+                        or len(backup_entries) != expected_count):
+                    raise AccountError('temporary', '原歌单条目备份不完整，为保护原歌单内容已中止覆盖，请稍后重试。')
+            original_entries = backup_entries
             original_name = existing_pl.get('name') or name
     new_id = None
     try:

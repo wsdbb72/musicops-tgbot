@@ -965,9 +965,9 @@ class Handler(BaseHTTPRequestHandler):
             act = data.get('action') if 'data' in locals() and isinstance(data, dict) else '?'
             LOG.exception('Account operation deferred: %s action=%s', type(error).__name__, act)
             if type(error).__name__ == 'HTTPError' and hasattr(error, 'code'):
-                self.reply(502, {'ok': False, 'code': 'upstream_http', 'message': f'上游接口返回 HTTP {error.code}（{getattr(error, "reason", "请求失败")}），请稍后重试或换用其他链接/关键词。'})
+                self.reply(502, {'ok': False, 'code': 'upstream_http', 'message': f'上游音乐服务暂时不可用（HTTP {error.code}），请稍后重试或换用其他链接/关键词。'})
                 return
-            self.reply(503, {'ok': False, 'code': 'temporary', 'message': f'账号服务暂时未完成（{type(error).__name__}），请稍后重试或 /status 查看进度。'})
+            self.reply(503, {'ok': False, 'code': 'temporary', 'message': '账号服务暂时不可用，请稍后重试；如持续出现可 /status 查看进度或联系管理员。'})
 
     def reply(self, code, payload):
         body = json.dumps(payload, ensure_ascii=False).encode()

@@ -601,11 +601,12 @@ def test_issue2_3_deezer_parallel_and_mb_throttle_cache_backoff(tmp_path, monkey
     monkeypatch.setattr(mb, '_MB_BACKOFF_UNTIL', 0.0)
     monkeypatch.setattr(mb, '_MB_LAST_REQUEST', 0.0)
     monkeypatch.setattr(mb, '_MB_MIN_INTERVAL', 0.0)
+    monkeypatch.setattr(mb, '_MB_RETRY_DELAYS', (0.0, 0.0, 0.0))
     with pytest.raises(mb.MusicOpsError):
         mb._mb_get('release/', {'query': 'z'})
     with pytest.raises(mb.MusicOpsError):
         mb._mb_get('release/', {'query': 'z'})
-    assert len(fail_calls) == 1
+    assert len(fail_calls) == 4
 
 
 # Issue2 #4: Last.fm 限流跨实例共享

@@ -9,6 +9,8 @@ import base64
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
 import copy
+import datetime
+import email.utils
 import hashlib
 import html
 import ipaddress
@@ -692,10 +694,52 @@ _MB_LAST_REQUEST = 0.0
 _MB_BACKOFF_UNTIL = 0.0
 _MB_CACHE = {}
 _MB_INFLIGHT = {}
+_MB_RETRY_ATTEMPTS = 3
+_MB_RETRY_DELAYS = (1.5, 3.0, 6.0)
+_MB_RETRY_MAX_DELAY = 30.0
+_MB_RETRY_BUDGET = 25.0
+_MB_REQUEST_TIMEOUT = 15.0
+_MB_TRANSIENT_HTTP_CODES = (429, 502, 503, 504)
+
+
+def _mb_retry_after(headers):
+    if not headers:
+        return None
+    try:
+        raw = headers.get('Retry-After')
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+        return value if value >= 0 else None
+    except ValueError:
+        pass
+    try:
+        parsed = email.utils.parsedate_to_datetime(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+        return max(0.0, parsed.timestamp() - time.time())
+    except Exception:
+        return None
+
+
+def _mb_retry_delay(attempt, retry_after=None):
+    if retry_after is not None:
+        delay = max(0.0, float(retry_after))
+    elif attempt < len(_MB_RETRY_DELAYS):
+        delay = float(_MB_RETRY_DELAYS[attempt])
+    else:
+        delay = float(_MB_RETRY_DELAYS[-1]) * (2 ** (attempt - len(_MB_RETRY_DELAYS) + 1))
+    return min(_MB_RETRY_MAX_DELAY, max(0.0, delay))
 
 
 def _mb_get(path, params):
-    """MusicBrainz 查询：无阻塞缓存命中 + 进程级节流（约 1 req/s）+ 同 key single-flight + 失败退避。"""
+    """MusicBrainz 查询：无阻塞缓存命中 + 进程级节流（约 1 req/s）+ 同 key single-flight + 瞬态错误退避重试。"""
     global _MB_LAST_REQUEST, _MB_BACKOFF_UNTIL
     cache_key = (path, tuple(sorted((str(k), str(v)) for k, v in (params or {}).items())))
     with _MB_GUARD:
@@ -722,29 +766,86 @@ def _mb_get(path, params):
             raise err
         return copy.deepcopy(inflight['data'])
     try:
-        # 仅串行化节流时间戳等待，不把网络请求或缓存命中锁在同一临界区。
-        with _MB_RATE_LOCK:
-            with _MB_GUARD:
-                now = time.monotonic()
-                if now < _MB_BACKOFF_UNTIL:
-                    raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
-            wait = _MB_MIN_INTERVAL - (time.monotonic() - _MB_LAST_REQUEST)
-            if wait > 0:
-                time.sleep(wait)
-                # sleep 期间可能已有其它请求失败写入退避，醒来后复检。
-                with _MB_GUARD:
-                    if time.monotonic() < _MB_BACKOFF_UNTIL:
-                        raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
-            _MB_LAST_REQUEST = time.monotonic()
         url = 'https://musicbrainz.org/ws/2/' + path + '?' + urllib.parse.urlencode({**(params or {}), 'fmt': 'json'})
-        req = urllib.request.Request(url, headers={'User-Agent': 'MusicOpsBot/1.0 (https://github.com/wsdbb72/MusicOps)'})
+        data = None
+        succeeded = False
+        last_error = None
+        attempts = max(0, int(_MB_RETRY_ATTEMPTS)) + 1
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode('utf-8', 'replace'))
-        except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError) as e:
+            budget = max(0.0, float(_MB_RETRY_BUDGET))
+        except (TypeError, ValueError):
+            budget = 25.0
+        deadline = time.monotonic() + budget
+        for attempt in range(attempts):
+            if attempt > 0 and deadline - time.monotonic() <= 0:
+                break
+            # 每次重试同样遵守最小请求间隔（>=1s）与全局退避；重试等待受总预算约束。
+            throttle_ok = True
+            with _MB_RATE_LOCK:
+                with _MB_GUARD:
+                    now = time.monotonic()
+                    if now < _MB_BACKOFF_UNTIL:
+                        raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
+                wait = _MB_MIN_INTERVAL - (time.monotonic() - _MB_LAST_REQUEST)
+                if attempt > 0 and wait > 0 and wait >= deadline - time.monotonic():
+                    throttle_ok = False
+                if throttle_ok:
+                    if wait > 0:
+                        time.sleep(wait)
+                        with _MB_GUARD:
+                            if time.monotonic() < _MB_BACKOFF_UNTIL:
+                                raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
+                    _MB_LAST_REQUEST = time.monotonic()
+            if not throttle_ok:
+                break
+            remaining = deadline - time.monotonic()
+            if attempt > 0 and remaining <= 0:
+                break
+            if remaining > 0:
+                request_timeout = min(_MB_REQUEST_TIMEOUT, max(0.05, remaining))
+            else:
+                request_timeout = min(_MB_REQUEST_TIMEOUT, 0.05)
+            req = urllib.request.Request(url, headers={'User-Agent': 'MusicOpsBot/1.0 (https://github.com/wsdbb72/MusicOps)'})
+            retry_after = None
+            transient = False
+            try:
+                with urllib.request.urlopen(req, timeout=request_timeout) as resp:
+                    data = json.loads(resp.read().decode('utf-8', 'replace'))
+                succeeded = True
+                break
+            except urllib.error.HTTPError as e:
+                last_error = e
+                transient = e.code in _MB_TRANSIENT_HTTP_CODES
+                if transient:
+                    retry_after = _mb_retry_after(getattr(e, 'headers', None))
+            except (urllib.error.URLError, TimeoutError, OSError, ConnectionError) as e:
+                last_error = e
+                transient = True
+            except json.JSONDecodeError as e:
+                last_error = e
+                transient = False
+            if not transient or attempt >= attempts - 1:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            delay = _mb_retry_delay(attempt, retry_after)
+            if delay > remaining:
+                logger.warning(
+                    'MusicBrainz 重试预算不足（剩余 %.1fs，需退避 %.1fs），停止重试并降级: %s',
+                    remaining, delay, last_error,
+                )
+                break
+            logger.warning(
+                'MusicBrainz 请求瞬态失败（第 %d/%d 次，%s），%.1fs 后重试',
+                attempt + 1, attempts, last_error, delay,
+            )
+            if delay > 0:
+                time.sleep(delay)
+        if not succeeded:
             with _MB_GUARD:
                 _MB_BACKOFF_UNTIL = time.monotonic() + _MB_BACKOFF_SECONDS
-            raise MusicOpsError(f'MusicBrainz 查询失败：{e}')
+            raise MusicOpsError(f'MusicBrainz 查询失败：{last_error}')
         with _MB_GUARD:
             if len(_MB_CACHE) >= _MB_CACHE_MAX:
                 expired = [k for k, v in _MB_CACHE.items() if v[0] <= time.monotonic()]
@@ -974,7 +1075,9 @@ def fetch_mb_artist_discography(mbid: str, artist_name: str = ''):
             try:
                 data = _mb_get('release-group', {'artist': mbid, 'type': rtypes, 'limit': str(page_size), 'offset': str(offset)})
             except Exception as exc:
-                _mark_truncated(f'MusicBrainz {rtypes} 第 {page + 1} 页拉取失败：{exc}')
+                _mark_truncated(
+                    f'MusicBrainz {rtypes} 第 {page + 1} 页拉取失败（已保留前 {page} 页共 {len(out)} 张）：{exc}'
+                )
                 return
             groups = data.get('release-groups') or []
             if not groups:

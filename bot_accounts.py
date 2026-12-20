@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import html
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,43 @@ import sqlite3
 import threading
 import time
 import requests
+
+LOG = logging.getLogger('bot-accounts')
+_HTTP_429_RE = re.compile(
+    r'(?i)(?:http(?:\s*error)?\s*[:=]?\s*|status(?:\s*code)?\s*[:=]?\s*|code\s*[:=]\s*)429\b'
+    r'|\b429\s+too many requests\b'
+)
+_HTTP_TRANSIENT_RE = re.compile(
+    r'(?i)(?:http(?:\s*error)?\s*[:=]?\s*|status(?:\s*code)?\s*[:=]?\s*|code\s*[:=]\s*)(?:502|503|504)\b'
+    r'|\b(?:502|503|504)\s+(?:bad gateway|service temporarily unavailable|service unavailable|gateway time-?out)\b'
+)
+_TECH_EXCEPTION_RE = re.compile(
+    r'(?i)\b(?:KeyError|ValueError|TypeError|RuntimeError|OperationalError|AttributeError|IndexError|ImportError|ModuleNotFoundError|ConnectionError|TimeoutError|OSError|sqlite3\.\w*Error|Exception)\s*:'
+)
+
+
+def _friendly_error_text(result):
+    code = str((result or {}).get('code') or '').strip().lower()
+    raw = str((result or {}).get('message') or '').strip()
+    low = raw.lower()
+    if code == 'rate_limit' or any(k in low for k in ('too many requests', 'rate limit', '请求过于频繁', '限流')) or _HTTP_429_RE.search(raw):
+        return '请求过于频繁，请稍等 1–2 分钟后再试。'
+    if any(k in low for k in ('未鉴权', '未认证', 'ai 鉴权', 'ai未鉴权', 'unauthorized', 'unauthenticated', 'authentication', 'auth failed', 'auth failure', 'not authenticated', 'invalid token', 'token 无效', '登录已过期', 'cookie 失效')):
+        return '音乐服务需要重新登录或鉴权：请先到 MusicOps 网页端重新登录对应平台/检查服务令牌，再回来重试。'
+    if any(k in low for k in ('cache full', 'cache is full', '缓存已满', '缓存满', '缓存空间不足')):
+        return '音乐服务缓存暂时已满，请稍后重试；如持续出现请联系管理员清理缓存。'
+    if (_HTTP_TRANSIENT_RE.search(raw)
+            or any(k in low for k in ('timeout', 'timed out', '超时', 'connection', '连接失败', '服务不可达', 'unreachable', 'temporarily unavailable'))):
+        if ('超时' in raw and len(raw) <= 40
+                and not any(k in low for k in ('timeout', 'timed out', 'http', 'error', 'exception', 'traceback'))):
+            return raw.rstrip('。') + '，请稍后重试；当前操作未被重复提交。'
+        return '音乐服务或上游平台响应超时/暂时不可用，请稍后重试；当前操作未被重复提交。'
+    if any(k in raw for k in ('Traceback (most recent call last)', 'File "', '\n  File ')) or _TECH_EXCEPTION_RE.search(raw):
+        return '操作暂未完成，请稍后重试；如持续失败可 /status 查看服务状态或联系管理员。'
+    if raw:
+        return raw[:300]
+    return '操作未完成，请稍后重试；如持续失败可 /sync 或 /status 查看进度。'
+
 
 class State:
     CLEANUP_INTERVAL = 1800
@@ -109,17 +147,50 @@ class State:
                 db.execute('DELETE FROM kv WHERE key=?', (key,))
 
 class Client:
+    _READ_RETRY_ACTIONS = {'status', 'find', 'track_links', 'sync_status', 'services', 'health', 'my_stats', 'daily'}
     def __init__(self):
         self.url = os.environ.get('ACCOUNT_API_URL', 'http://127.0.0.1:4538/account')
         self.secret = os.environ.get('ACCOUNT_API_KEY', '')
-    def call(self, uid, action, **data):
+    @staticmethod
+    def _error_kind(exc):
         try:
-            tmo = 300 if action in ('musicops_sub', 'playlist_import') else 45
-            r = requests.post(self.url, json={'tg_id': uid, 'action': action, **data},
-                              headers={'Authorization': 'Bearer '+self.secret}, timeout=tmo)
-            return r.json()
+            exc_mod = getattr(requests, 'exceptions', None)
+            if exc_mod is not None:
+                timeout_cls = getattr(exc_mod, 'Timeout', None)
+                conn_cls = getattr(exc_mod, 'ConnectionError', None)
+                if isinstance(timeout_cls, type) and isinstance(exc, timeout_cls):
+                    return 'timeout'
+                if isinstance(conn_cls, type) and isinstance(exc, conn_cls):
+                    return 'connection'
         except Exception:
-            return {'ok': False, 'code': 'temporary', 'message': '账号服务暂时未完成，请稍后重试。电台仍可正常收听。'}
+            pass
+        name = type(exc).__name__.lower()
+        if 'timeout' in name:
+            return 'timeout'
+        if 'connection' in name or 'connect' in name:
+            return 'connection'
+        return 'other'
+    def call(self, uid, action, **data):
+        tmo = 300 if action in ('musicops_sub', 'playlist_import') else 45
+        attempts = 3 if action in self._READ_RETRY_ACTIONS else 1
+        for attempt in range(attempts):
+            try:
+                r = requests.post(self.url, json={'tg_id': uid, 'action': action, **data},
+                                  headers={'Authorization': 'Bearer '+self.secret}, timeout=tmo)
+                return r.json()
+            except Exception as exc:
+                kind = self._error_kind(exc)
+                if kind in ('timeout', 'connection') and attempt + 1 < attempts:
+                    delay = 0.5 * (2 ** attempt)
+                    LOG.warning('账号服务%s（action=%s），%.1fs 后自动重试: %s',
+                                '超时' if kind == 'timeout' else '连接中断', action, delay, type(exc).__name__)
+                    time.sleep(delay)
+                    continue
+                if kind == 'timeout':
+                    return {'ok': False, 'code': 'temporary', 'message': '账号服务响应超时，请稍后重试；如持续出现可 /status 查看服务状态。'}
+                if kind == 'connection':
+                    return {'ok': False, 'code': 'temporary', 'message': '网络连接暂时不稳定，已自动重试，请稍后继续；无需重复点击提交。'}
+                return {'ok': False, 'code': 'temporary', 'message': '账号服务暂时未完成，请稍后重试；如持续出现可 /status 查看服务状态或联系管理员。'}
 
 class AccountUI:
     _sync_pl_sem = threading.BoundedSemaphore(8)
@@ -192,7 +263,7 @@ class AccountUI:
         self.send(chat_id, '请先私聊我完成账号注册或绑定。绑定完成后，仍可回到群里按原来的写法点歌。',
                   keyboard=[[{'text':'私聊绑定账号','url':'https://t.me/'+self.bot_username+'?start=bind'}]])
     def error(self, chat_id, result):
-        self.send(chat_id, self.esc(result.get('message') or '操作未完成，请稍后重试。'), keyboard=[[{'text':'查看账号状态','callback_data':'acct:status'}]])
+        self.send(chat_id, self.esc(_friendly_error_text(result)), keyboard=[[{'text':'查看账号状态','callback_data':'acct:status'}]])
     def clear(self, uid, tombstone=True):
         self.passwords.pop(uid, None)
         key = 'flow:' + str(uid)

@@ -43,6 +43,7 @@ PASSWORD_FILE = '/opt/stack/musicops/config/web-password'
 STATE_DIR = Path(os.environ.get('STATE_DIR', '').strip() or '/opt/navidrome-plex/state')
 ALBUM_SUBS_FILE = STATE_DIR / 'album-subscriptions.json'
 ARTIST_MB_SUBS_FILE = STATE_DIR / 'artist-mb-subscriptions.json'
+CHART_SUBS_FILE = STATE_DIR / 'chart-subscriptions.json'
 SUB_OWNERS_FILE = STATE_DIR / 'sub-owners.json'
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
 
@@ -58,6 +59,7 @@ ALLOWED_MUSIC_HOSTS = (
     'i.y.qq.com',
     'music.apple.com',
     'itunes.apple.com',
+    'rss.applemarketingtools.com',
     'open.spotify.com',
     'spotify.com',
     'spotify.link',
@@ -226,7 +228,7 @@ def _read_json_unlocked(path: Path, default_factory, *, strict: bool = False):
         if strict:
             backup = _backup_corrupt_json_unlocked(path)
             logger.error('状态文件解析或类型校验失败，已备份至 %s: %s', backup, e)
-            raise MusicOpsError(f'状态文件 {path.name} 已损坏（已备份为 {backup.name}），为保护数据已拒绝覆写') from e
+            raise MusicOpsError('数据文件异常，为保护数据已拒绝写入，请联系管理员。') from e
         logger.warning('读取 JSON 文件失败 %s: %s', path, e)
         return default_factory()
 
@@ -425,7 +427,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def _safe_urlopen(url: str, headers=None, timeout: int = 15, allowed_hosts=None, method=None):
     if not _is_safe_public_url(url, allowed_hosts=allowed_hosts):
-        raise MusicOpsError('不允许访问该链接地址（非白名单域名或指向内网地址）')
+        raise MusicOpsError('不支持该链接地址，请发送音乐平台链接。')
     req = urllib.request.Request(url, headers=headers or {'User-Agent': UA}, method=method)
     opener = urllib.request.build_opener(_SafeRedirectHandler(allowed_hosts=allowed_hosts))
     return opener.open(req, timeout=timeout)
@@ -684,6 +686,62 @@ def _save_mb_artist_subs(rows):
     _save_json_file(ARTIST_MB_SUBS_FILE, rows)
 
 
+def _load_chart_subs():
+    return _load_json_file(CHART_SUBS_FILE, list)
+
+
+# Apple Music 排行榜支持的美/日区 storefront 与展示名
+APPLE_CHART_REGIONS = {
+    'us': '美区',
+    'jp': '日区',
+}
+
+
+def apple_chart_region_label(region: str) -> str:
+    return APPLE_CHART_REGIONS.get(str(region or '').strip().lower(), '未知区域')
+
+
+def fetch_apple_chart_albums(region: str, limit: int = 25):
+    """拉取 Apple Music 指定区域「热门专辑」排行榜（美/日区），返回按名次排序的列表。"""
+    region = str(region or '').strip().lower()
+    if region not in APPLE_CHART_REGIONS:
+        raise MusicOpsError('目前仅支持美区（us）与日区（jp）排行榜')
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 25
+    limit = max(5, min(limit, 100))
+    url = f'https://rss.applemarketingtools.com/api/v2/{region}/music/most-played/{limit}/albums.json'
+    try:
+        with _safe_urlopen(
+            url,
+            headers={'User-Agent': UA},
+            timeout=20,
+            allowed_hosts=('rss.applemarketingtools.com',),
+        ) as resp:
+            data = json.loads(resp.read().decode('utf-8', 'replace'))
+    except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError, ValueError) as e:
+        raise MusicOpsError(f'Apple Music 排行榜拉取失败：{e}')
+    feed = data.get('feed') if isinstance(data, dict) else {}
+    results = (feed or {}).get('results') if isinstance(feed, dict) else []
+    out = []
+    for it in (results or []):
+        if not isinstance(it, dict):
+            continue
+        album = str(it.get('name') or '').strip()
+        artist = str(it.get('artistName') or '').strip()
+        if not album:
+            continue
+        try:
+            rank = int(it.get('rank') or len(out) + 1)
+        except (TypeError, ValueError):
+            rank = len(out) + 1
+        out.append({'position': rank, 'album': album, 'artist': artist})
+    if not out:
+        raise MusicOpsError('暂未获取到排行榜数据，请稍后重试')
+    return out
+
+
 _MB_MIN_INTERVAL = 1.0
 _MB_CACHE_TTL = 300.0
 _MB_CACHE_MAX = 256
@@ -748,7 +806,7 @@ def _mb_get(path, params):
         if cached and cached[0] > now:
             return copy.deepcopy(cached[1])
         if now < _MB_BACKOFF_UNTIL:
-            raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
+            raise MusicOpsError('查询过于频繁，请稍后重试')
         inflight = _MB_INFLIGHT.get(cache_key)
         if inflight is None:
             inflight = {'event': threading.Event(), 'data': None, 'error': None}
@@ -785,7 +843,7 @@ def _mb_get(path, params):
                 with _MB_GUARD:
                     now = time.monotonic()
                     if now < _MB_BACKOFF_UNTIL:
-                        raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
+                        raise MusicOpsError('查询过于频繁，请稍后重试')
                 wait = _MB_MIN_INTERVAL - (time.monotonic() - _MB_LAST_REQUEST)
                 if attempt > 0 and wait > 0 and wait >= deadline - time.monotonic():
                     throttle_ok = False
@@ -794,7 +852,7 @@ def _mb_get(path, params):
                         time.sleep(wait)
                         with _MB_GUARD:
                             if time.monotonic() < _MB_BACKOFF_UNTIL:
-                                raise MusicOpsError('MusicBrainz 查询失败：请求过于频繁，请稍后重试')
+                                raise MusicOpsError('查询过于频繁，请稍后重试')
                     _MB_LAST_REQUEST = time.monotonic()
             if not throttle_ok:
                 break
@@ -845,7 +903,8 @@ def _mb_get(path, params):
         if not succeeded:
             with _MB_GUARD:
                 _MB_BACKOFF_UNTIL = time.monotonic() + _MB_BACKOFF_SECONDS
-            raise MusicOpsError(f'MusicBrainz 查询失败：{last_error}')
+            _code_m = re.search(r'\b(4\d\d|5\d\d)\b', str(last_error))
+            raise MusicOpsError('查询失败，请稍后重试' + (f'（HTTP {_code_m.group(1)}）' if _code_m else ''))
         with _MB_GUARD:
             if len(_MB_CACHE) >= _MB_CACHE_MAX:
                 expired = [k for k, v in _MB_CACHE.items() if v[0] <= time.monotonic()]
@@ -1137,6 +1196,16 @@ def list_subscriptions():
             'paused': bool(alb.get('paused')),
             'last_result': alb.get('last_result', '已入库/追踪中'),
         })
+    for chart in _load_chart_subs():
+        rows.append({
+            'playlist_id': chart.get('id', ''),
+            'name': f'Apple Music {apple_chart_region_label(chart.get("region", ""))} 排行榜 Top {chart.get("top") or 25}',
+            'artist_id': '',
+            'platform': 'apple_chart',
+            'interval_hours': chart.get('interval_hours', 24),
+            'paused': bool(chart.get('paused')),
+            'last_result': chart.get('last_result', '已入库/追踪中'),
+        })
     for art in _load_mb_artist_subs():
         rows.append({
             'playlist_id': art.get('id', ''),
@@ -1160,7 +1229,7 @@ def _fetch_deezer_playlist(url: str, max_tracks: int = 2000):
         with urllib.request.urlopen(req, timeout=20) as resp:
             data = json.loads(resp.read().decode('utf-8', 'replace'))
     except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError) as e:
-        raise MusicOpsError(f'Deezer 歌单拉取失败：{e}')
+        raise MusicOpsError('歌单读取失败，请确认链接有效且歌单已公开')
     if data.get('error'):
         raise MusicOpsError(f"Deezer 接口错误：{data['error'].get('message', '无法读取')}")
     name = str(data.get('title') or f'Deezer-{pid}')
@@ -1226,7 +1295,7 @@ def _fetch_qobuz_playlist(url: str):
     except MusicOpsError:
         raise
     except (urllib.error.HTTPError, urllib.error.URLError, OSError) as e:
-        raise MusicOpsError(f'Qobuz 歌单拉取失败：{e}')
+        raise MusicOpsError('歌单读取失败，请确认链接有效且歌单已公开')
     name = f'Qobuz-{pid}'
     m_t = re.search(r'<title>([^<]+)</title>', html_txt, re.I)
     if m_t:
@@ -1379,7 +1448,7 @@ def _save_and_enqueue_lines(
     remote_sub_skipped = ''
     static_reason = ''
     if subscribe and not subscribe_remote:
-        static_reason = '该平台暂不支持 MusicOps 远端自动追新，已按本地已保存列表静态订阅（不追新）。'
+        static_reason = '该平台暂不支持自动追新，已按当前列表静态订阅（不追新）。'
     if subscribe and pid:
         # 先写占位（已知 playlist_id），再建远端订阅；中途退出也能对账补回 owner
         _record_pending_sub_claim('', tg_id, pid=pid)
@@ -1396,7 +1465,7 @@ def _save_and_enqueue_lines(
                     sub_payload['platform'] = str(plat)
                     sub_payload['remote_id'] = remote_text
                 else:
-                    remote_sub_skipped = f'远端歌单 ID 不合法（需 4–80 位字母/数字/_/-），已按静态订阅处理：{remote_text!r}'
+                    remote_sub_skipped = '歌单链接不合法，已按当前列表静态订阅（不追新）。'
                     static_reason = remote_sub_skipped
                     logger.warning('跳过远端订阅参数 %s: %s', plat, remote_sub_skipped)
             _v1('/v1/subscriptions', sub_payload, timeout=30)
@@ -1447,23 +1516,21 @@ def _save_and_enqueue_lines(
                             err_hint += f'• 错误信息：{html.escape(enqueue_err)}\n'
                         sent = _send_tg_text(
                             notify_uid,
-                            f'⚠️ <b>MusicOps 歌单后台入队部分失败</b>（{mode_lbl}）\n'
+                            f'⚠️ <b>歌单后台入库部分失败</b>\n'
                             f'歌单：<b>{html.escape(str(pl_name))}</b>（共 {total} 首）\n'
-                            f'• 新建入库任务：<b>{created_n}</b> 项（涉及 <b>{albums_n}</b> 张专辑）\n'
-                            f'• 跳过库内已有：<b>{skipped_n}</b> 首\n'
+                            f'已提交：<b>{created_n}</b> 首 · 跳过已有：<b>{skipped_n}</b> 首\n'
                             f'{extra_lines}'
                             f'{err_hint}'
-                            '请稍后重试或联系管理员补偿。',
+                            '请稍后重试或联系管理员。',
                         )
                     else:
                         sent = _send_tg_text(
                             notify_uid,
-                            f'✅ <b>MusicOps 歌单后台入队完成</b>（{mode_lbl}）\n'
+                            f'✅ <b>歌单已提交后台入库</b>\n'
                             f'歌单：<b>{html.escape(str(pl_name))}</b>（共 {total} 首）\n'
-                            f'• 新建入库任务：<b>{created_n}</b> 项（涉及 <b>{albums_n}</b> 张专辑）\n'
-                            f'• 跳过库内已有：<b>{skipped_n}</b> 首\n'
+                            f'已提交：<b>{created_n}</b> 首 · 跳过已有：<b>{skipped_n}</b> 首\n'
                             f'{extra_lines}'
-                            'MusicOps 正在按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。',
+                            '入库完成后会自动加入歌单。',
                         )
                     if not sent:
                         logger.error('后台歌单入队回执推送失败 chat=%s playlist=%s', notify_uid, target_pid)
@@ -1734,23 +1801,21 @@ def process_playlist(
                             err_hint += f'• 错误信息：{html.escape(enqueue_err)}\n'
                         sent = _send_tg_text(
                             notify_uid,
-                            f'⚠️ <b>MusicOps 歌单后台入队部分失败</b>（{mode_lbl}）\n'
+                            f'⚠️ <b>歌单后台入库部分失败</b>\n'
                             f'歌单：<b>{html.escape(str(pl_name))}</b>（共 {total} 首）\n'
-                            f'• 新建入库任务：<b>{created_n}</b> 项（涉及 <b>{albums_n}</b> 张专辑）\n'
-                            f'• 跳过库内已有：<b>{skipped_n}</b> 首\n'
+                            f'已提交：<b>{created_n}</b> 首 · 跳过已有：<b>{skipped_n}</b> 首\n'
                             f'{extra_lines}'
                             f'{err_hint}'
-                            '已暂停本次首查，避免将漏入队曲目误标为已存在；请稍后重试或联系管理员补偿。',
+                            '本次检查已暂停，请稍后重试或联系管理员。',
                         )
                     else:
                         sent = _send_tg_text(
                             notify_uid,
-                            f'✅ <b>MusicOps 歌单后台入队完成</b>（{mode_lbl}）\n'
+                            f'✅ <b>歌单已提交后台入库</b>\n'
                             f'歌单：<b>{html.escape(str(pl_name))}</b>（共 {total} 首）\n'
-                            f'• 新建入库任务：<b>{created_n}</b> 项（涉及 <b>{albums_n}</b> 张专辑）\n'
-                            f'• 跳过库内已有：<b>{skipped_n}</b> 首\n'
+                            f'已提交：<b>{created_n}</b> 首 · 跳过已有：<b>{skipped_n}</b> 首\n'
                             f'{extra_lines}'
-                            'MusicOps 正在按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。',
+                            '入库完成后会自动加入歌单。',
                         )
                     if not sent:
                         logger.error('后台歌单入队回执推送失败 chat=%s playlist=%s', notify_uid, sub_pid or target)
@@ -1833,12 +1898,16 @@ def search_artists(query: str, limit: int = 6):
             if key in seen:
                 continue
             seen.add(key)
+            area = a.get('area') if isinstance(a.get('area'), dict) else {}
             out.append({
                 'id': aid,
                 'name': name,
                 'country': str(a.get('country') or ''),
+                'area': str(area.get('name') or ''),
+                'type': str(a.get('type') or ''),
                 'disambiguation': str(a.get('disambiguation') or ''),
                 'album_size': 0,
+                'album_count': 0,
                 'source': 'musicbrainz',
             })
     except Exception:
@@ -1862,8 +1931,11 @@ def search_artists(query: str, limit: int = 6):
                     'id': f'itunes-artist:{aid}',
                     'name': name,
                     'country': ccode,
+                    'area': ccode,
+                    'genre': str(a.get('primaryGenreName') or ''),
                     'disambiguation': str(a.get('primaryGenreName') or f'Apple Music {ccode}'),
                     'album_size': 0,
+                    'album_count': 0,
                     'source': 'itunes',
                 })
         except Exception:
@@ -1987,11 +2059,11 @@ def process_artist(
                 for rgid in seen_rgids:
                     if rgid and rgid not in merged_seen:
                         merged_seen.append(rgid)
-                last_msg = f'MusicBrainz 正规专辑/EP 共 {len(albums)} 张，已入队 {queued} 张'
+                last_msg = f'已提交 {len(albums)} 张专辑，已入库 {queued} 张'
                 if bg_albums:
-                    last_msg += f'（其余 {len(bg_albums)} 张后台入队中）'
+                    last_msg += f'（其余 {len(bg_albums)} 张后台入库中）'
                 if disc_truncated:
-                    last_msg += f'；发行目录可能不完整：{disc_reason or "达到分页上限或查询异常"}'
+                    last_msg += '；发行目录可能不完整'
                 new_rows.append({
                     'id': sub_id,
                     'mbid': raw,
@@ -2025,7 +2097,7 @@ def process_artist(
                             if r.get('id') == sid:
                                 merged = list(dict.fromkeys(list(r.get('seen_rgids') or []) + bg_rgids))
                                 r['seen_rgids'] = merged
-                                r['last_result'] = f'MusicBrainz 正规专辑/EP 共 {total_n} 张，已入队 {init_q + bg_ok} 张'
+                                r['last_result'] = f'已提交 {total_n} 张专辑，已入库 {init_q + bg_ok} 张'
                                 break
                         return rows
                     try:
@@ -2121,7 +2193,7 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
         s = unicodedata.normalize('NFKC', (s or '')).lower().strip()
         return re.sub(r'\s+', ' ', s)
 
-    def _add(mbid, art_name, title, yr, tcount=0, country=''):
+    def _add(mbid, art_name, title, yr, tcount=0, country='', release_type=''):
         art_name = (art_name or artist or '').strip()
         title = (title or '').strip()
         yr = str(yr or '')[:4]
@@ -2138,6 +2210,7 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
             'year': yr,
             'track_count': tcount,
             'country': str(country or ''),
+            'release_type': str(release_type or ''),
         }
         if key in seen_map:
             idx = seen_map[key]
@@ -2166,6 +2239,7 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
                     item.get('releaseDate'),
                     item.get('trackCount'),
                     item.get('country'),
+                    item.get('collectionType') or '',
                 )
         except Exception:
             pass
@@ -2220,7 +2294,8 @@ def search_albums(artist: str, album: str, year: str = '', limit: int = 6):
                 (c.get('name') or (c.get('artist') or {}).get('name') or '') + (c.get('joinphrase') or '')
                 for c in credits if isinstance(c, dict)
             ).strip()
-            _add(rel.get('id'), art_name, rel.get('title'), rel.get('date'), rel.get('track-count'), rel.get('country'))
+            _add(rel.get('id'), art_name, rel.get('title'), rel.get('date'), rel.get('track-count'), rel.get('country'),
+                 ((rel.get('release-group') or {}).get('primary-type') or ''))
     except Exception:
         pass
 
@@ -2299,6 +2374,56 @@ def process_album(
     }
 
 
+def process_apple_chart(region: str, top: int = 25, subscribe: bool = True, tg_id: int = 0) -> dict:
+    """订阅/单次入库 Apple Music 美/日区热门专辑排行榜（按榜单名次整批入队）。"""
+    region = str(region or '').strip().lower()
+    if region not in APPLE_CHART_REGIONS:
+        raise MusicOpsError('目前仅支持美区（us）与日区（jp）排行榜')
+    try:
+        top = int(top)
+    except (TypeError, ValueError):
+        top = 25
+    top = max(5, min(top, 100))
+    label = apple_chart_region_label(region)
+    albums = fetch_apple_chart_albums(region, top)
+    lines = [f"{a['artist']} - {a['album']}" for a in albums]
+    name = f'Apple Music {label} 排行榜 Top {len(lines)}'
+    pid = _save_and_enqueue_lines(
+        name, lines, 'applemusic-chart',
+        subscribe=False, interval_hours=24, tg_id=tg_id,
+    )
+    sub_id = ''
+    if subscribe:
+        sub_id = f'applechart-{region}'
+        seen = [f"{a['artist']} - {a['album']}".lower() for a in albums]
+
+        def _add_chart_sub(rows):
+            for r in rows:
+                if r.get('id') == sub_id:
+                    r['top'] = max(int(r.get('top') or 0), top)
+                    r['seen'] = seen
+                    r['last_result'] = f'已入库 Top {len(lines)} 张专辑'
+                    return rows
+            rows.append({
+                'id': sub_id,
+                'region': region,
+                'top': top,
+                'interval_hours': 24,
+                'paused': False,
+                'seen': seen,
+                'last_result': f'已入库 Top {len(lines)} 张专辑',
+            })
+            return rows
+
+        _update_json_file(CHART_SUBS_FILE, list, _add_chart_sub)
+    return {
+        'playlist_id': sub_id or pid,
+        'name': name,
+        'queued': len(lines),
+        'subscribed': bool(subscribe),
+    }
+
+
 def check_subscription(playlist_id: str):
     pid = str(playlist_id).strip()
     if pid.startswith('mbartist-'):
@@ -2328,9 +2453,9 @@ def check_subscription(playlist_id: str):
             for r in cur_rows:
                 if r.get('id') == pid:
                     r['seen_rgids'] = list(seen_set)
-                    msg = f'已核查 MusicBrainz（正规共 {len(albums)} 张，新增入队 {added_n} 张）'
+                    msg = f'已检查：共 {len(albums)} 张专辑，新增入库 {added_n} 张'
                     if disc_truncated:
-                        msg += f'；发行目录可能不完整：{disc_reason or "达到分页上限或查询异常"}'
+                        msg += '；发行目录可能不完整'
                     r['last_result'] = msg
                     break
             return cur_rows
@@ -2362,6 +2487,39 @@ def check_subscription(playlist_id: str):
 
         _update_json_file(ALBUM_SUBS_FILE, list, _update_alb)
         return {'ok': True, 'queued': 1}
+    if pid.startswith('applechart-'):
+        rows = _load_chart_subs()
+        target = next((r for r in rows if r.get('id') == pid), None)
+        if not target:
+            raise MusicOpsError('未找到该排行榜订阅')
+        region = str(target.get('region') or pid[len('applechart-'):])
+        top = int(target.get('top') or 25)
+        albums = fetch_apple_chart_albums(region, top)
+        keys = {f"{a['artist']} - {a['album']}".lower() for a in albums}
+        seen = set(target.get('seen') or [])
+        new_lines = [
+            f"{a['artist']} - {a['album']}" for a in albums
+            if f"{a['artist']} - {a['album']}".lower() not in seen
+        ]
+        added_n = 0
+        if new_lines:
+            _save_and_enqueue_lines(
+                f'Apple Music {apple_chart_region_label(region)} 排行榜 Top {len(albums)}',
+                new_lines, 'applemusic-chart',
+                subscribe=False, interval_hours=24,
+            )
+            added_n = len(new_lines)
+
+        def _update_chart(cur_rows):
+            for r in cur_rows:
+                if r.get('id') == pid:
+                    r['seen'] = list(keys)
+                    r['last_result'] = f'已检查：新增入队 {added_n} 张'
+                    break
+            return cur_rows
+
+        _update_json_file(CHART_SUBS_FILE, list, _update_chart)
+        return {'ok': True, 'queued': added_n}
     return _v1('/v1/subscriptions/check', {'playlist_id': pid}, timeout=120)
 
 
@@ -2949,7 +3107,7 @@ def detect_url_kind(url: str) -> str:
 def _resolve_album_or_track_url(url: str, kind: str, plat: str):
     """解析各平台专辑/单曲链接，返回 (artist, title, year)。"""
     if not _is_safe_public_url(url, allowed_hosts=ALLOWED_MUSIC_HOSTS):
-        raise MusicOpsError('不支持或被安全拦截的链接地址，请提供已知音乐平台链接或直接发送「歌手名 - 专辑名」')
+        raise MusicOpsError('暂不支持该链接，请发送音乐平台链接或「歌手名 - 专辑名」')
     artist, title, year = '', '', ''
     try:
         if plat == 'deezer':
@@ -3194,7 +3352,7 @@ def search_tracks(query: str, limit: int = 6):
     def _norm(s: str) -> str:
         return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', s or '').lower().strip())
 
-    def _add(artist, title, album, yr):
+    def _add(artist, title, album, yr, duration=0, country=''):
         artist = (artist or '').strip()
         title = (title or '').strip()
         album = (album or '').strip()
@@ -3205,7 +3363,14 @@ def search_tracks(query: str, limit: int = 6):
         if key in seen:
             return
         seen.add(key)
-        out.append({'artist': artist, 'title': title, 'album': album, 'year': yr})
+        try:
+            duration = int(duration or 0)
+        except (TypeError, ValueError):
+            duration = 0
+        out.append({
+            'artist': artist, 'title': title, 'album': album, 'year': yr,
+            'duration': duration, 'country': str(country or ''),
+        })
 
     # 1. iTunes 多区（中文优先 TW + HK 港台区，日文优先 JP，绕过大陆封禁）
     for ccode in _itunes_countries_for(q):
@@ -3215,7 +3380,7 @@ def search_tracks(query: str, limit: int = 6):
             with urllib.request.urlopen(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode('utf-8', 'replace'))
             for item in (data.get('results') or []):
-                _add(item.get('artistName'), item.get('trackName'), item.get('collectionName'), item.get('releaseDate'))
+                _add(item.get('artistName'), item.get('trackName'), item.get('collectionName'), item.get('releaseDate'), item.get('trackTimeMillis'), item.get('country'))
         except Exception:
             pass
         if len(out) >= limit:
@@ -3451,7 +3616,7 @@ def _qobuz_download_to_file(url: str, part_path: str, max_bytes: int):
 def qobuz_direct_send_async(chat_id: int, track_id: str, title: str = '', artist: str = ''):
     """后台通过 MusicOps /v1/qobuz/direct-download 拉取无损文件并直接发送到 TG（不走入库流程）。"""
     if not _read_tg_bot_token():
-        raise MusicOpsError('未配置 Telegram Bot Token（MUSIC_TELEGRAM_TOKEN / TG_TOKEN），无法直发音频文件，请联系管理员配置。')
+        raise MusicOpsError('直发服务暂未配置，请联系管理员。')
     if not _QDL_SEM.acquire(blocking=False):
         raise MusicOpsError('当前 Qobuz 直下任务较多，请稍候再试。')
 

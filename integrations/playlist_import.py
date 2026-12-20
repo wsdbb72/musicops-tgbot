@@ -1502,7 +1502,7 @@ def _track_already_in_playlist(track, entry_index):
     return _find_matching_entry_id(track, entry_index) is not None
 
 
-def register_sync_stage(service, tg, uid, url, playlist_id='', name='', nav_pl_id=''):
+def register_sync_stage(service, tg, uid, url, playlist_id='', name='', nav_pl_id='', backfill_once=False):
     """登记一条订阅歌单与用户私有歌单的长期增量同步关系。"""
     u = str(url or '').strip()
     pid = str(playlist_id or '').strip()
@@ -1548,6 +1548,8 @@ def register_sync_stage(service, tg, uid, url, playlist_id='', name='', nav_pl_i
             'last_nav_count': existing.get('last_nav_count') or 0,
             'last_added': existing.get('last_added') or 0,
         }
+        if backfill_once:
+            record['backfill_once'] = True
         items[skey] = record
         store['items'] = items
         _write_store_atomic_unlocked(sync_path, store)
@@ -2136,6 +2138,7 @@ def _sync_single_subscription(service, record):
             playlist_exists = True
 
     final_nav_count = len(desired_ids) if order_changed else len(existing_ids)
+    missing_after = sum(1 for sid in ordered_slots if not sid)
     return {
         'status': 'ok',
         'nav_pl_id': nav_pl_id,
@@ -2145,6 +2148,7 @@ def _sync_single_subscription(service, record):
         'added': added_count,
         'reordered': reordered,
         'nav_count': final_nav_count,
+        'missing_after': missing_after,
     }
 
 
@@ -2321,6 +2325,16 @@ def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None, l
                 summary['updated'] += 1
                 summary['total_added'] += added
             summary['details'].append({'key': key, **res})
+            # 一次性导入登记的后台回填：全部曲目已按原顺序补齐后自动结束追踪。
+            if rec.get('backfill_once') and res.get('status') == 'ok' and int(res.get('missing_after') or 0) == 0:
+                with _locked_store(sync_path):
+                    latest = _read_store_unlocked(sync_path)
+                    latest_items = latest.get('items')
+                    if isinstance(latest_items, dict):
+                        cur = latest_items.get(key)
+                        if isinstance(cur, dict) and cur.get('backfill_once'):
+                            latest_items.pop(key, None)
+                            _write_store_atomic_unlocked(sync_path, latest)
         return summary
 
 
@@ -2337,7 +2351,7 @@ def parse_stage(service, uid, url):
             )
         raise AccountError(
             'parse_failed',
-            'MusicOps 暂时没能解析这个歌单（可能正在处理入库任务，队列被占用，或歌单未公开）。请稍后重试。',
+            '暂未能读取该歌单（可能未公开或服务繁忙），请稍后重试。',
         )
     tracks = playlist['tracks'][:MAX_TRACKS]
     if not playlist.get('name'):
@@ -2716,6 +2730,24 @@ def apply_stage(service, uid, key, mode, skip_auto_fill=False):
                     should_launch = True
             if should_launch:
                 auto_queued = len(lines)
+                fill_url = str(latest_pending.get('url') or '').strip()
+                if fill_url and not latest_pending.get('backfill_registered'):
+                    try:
+                        register_sync_stage(
+                            service, uid, uid, fill_url,
+                            playlist_id=str(latest_pending.get('playlist_id') or ''),
+                            name=name,
+                            nav_pl_id=new_id,
+                            backfill_once=True,
+                        )
+                        with _locked_store(path):
+                            cur_store = _read_store_unlocked(path)
+                            p_item = (cur_store.get('_pending') or {}).get(skey)
+                            if isinstance(p_item, dict):
+                                p_item['backfill_registered'] = True
+                                _write_store_atomic_unlocked(path, cur_store)
+                    except Exception as err:
+                        logger.warning('登记后台自动回填失败 %s: %s', skey, err)
 
                 def _bg_fill(pl_name=name, track_lines=lines, store_p=path, pending_key=skey, fill_uid=uid):
                     try:
@@ -3179,6 +3211,7 @@ def handle(service, tg, data):
             playlist_id=str(data.get('playlist_id', '')),
             name=str(data.get('name', '')),
             nav_pl_id=str(data.get('nav_pl_id', '')),
+            backfill_once=bool(data.get('backfill_once', False)),
         )
     if stage == 'unregister_sync':
         return unregister_sync_stage(

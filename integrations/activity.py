@@ -384,5 +384,4 @@ def report_text(rows, names, start, end, weekly=False):
     if weekly:
         active = [u for u, rs in per_user.items() if any(r['kind'] == 'play' and (r['seconds'] or 0) > 0 for r in rs)]
         lines += ['', '本周各位最常听歌的时段（两小时一档）'] + [name(u) + ' · ' + peak_slot(per_user[u]) for u in sorted(active, key=lambda u: -(music.get(u, 0) + radio.get(u, 0)))]
-    lines += ['', '口径：两端按完成播放的曲目时长估算（Roon 来源优先用实际收听秒数），已排除同步副本，单人单小时最多计 60 分钟。统计自本功能上线开始。']
     return '\n'.join(lines)

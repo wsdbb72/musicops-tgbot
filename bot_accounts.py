@@ -27,6 +27,101 @@ _TECH_EXCEPTION_RE = re.compile(
 )
 
 
+def _pick_field(cand, *keys, default=''):
+    for key in keys:
+        if not isinstance(cand, dict):
+            break
+        val = cand.get(key)
+        if val is None or val == '' or val == [] or val == {}:
+            continue
+        return val
+    return default
+
+
+def _candidate_track_samples(cand, limit=2):
+    """兼容新旧搜索接口字段，提取代表曲目/热门曲目用于候选展示。"""
+    for key in ('representative_tracks', 'top_tracks', 'hot_tracks', 'popular_tracks', 'sample_tracks', 'tracks'):
+        val = cand.get(key) if isinstance(cand, dict) else None
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:60]
+        if isinstance(val, list) and val:
+            names = []
+            for item in val[:limit]:
+                if isinstance(item, dict):
+                    name = str(item.get('title') or item.get('name') or '').strip()
+                    art = str(item.get('artist') or '').strip()
+                    if name:
+                        names.append(f'{art} - {name}' if art and art.lower() != str(cand.get('name') or '').lower() else name)
+                elif item:
+                    names.append(str(item).strip())
+            if names:
+                return '、'.join(names)[:60]
+    return ''
+
+
+def _candidate_album_count(cand):
+    val = _pick_field(cand, 'album_count', 'album_size', 'release_count', 'albums_count', default=0)
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return num if num > 0 else 0
+
+
+def _artist_meta_parts(cand):
+    parts = []
+    region = str(_pick_field(cand, 'country', 'area', 'region', default='')).strip()
+    if region:
+        parts.append(region)
+    album_n = _candidate_album_count(cand)
+    if album_n:
+        parts.append(f'{album_n} 张专辑')
+    dis = str(_pick_field(cand, 'disambiguation', 'description', 'genre', 'primaryGenreName', default='')).strip()
+    if dis and not dis.lower().startswith('apple music'):
+        parts.append(dis[:24])
+    rep = _candidate_track_samples(cand, 1)
+    if rep:
+        parts.append('代表作：' + rep)
+    return parts
+
+
+def _album_meta_parts(cand):
+    parts = []
+    year = str(_pick_field(cand, 'year', 'release_year', 'release_date', default='')).strip()[:4]
+    if year:
+        parts.append(year)
+    try:
+        tracks = int(_pick_field(cand, 'track_count', 'tracks_count', 'nb_tracks', default=0) or 0)
+    except (TypeError, ValueError):
+        tracks = 0
+    if tracks > 0:
+        parts.append(f'{tracks} 首')
+    kind = str(_pick_field(cand, 'release_type', 'album_type', 'type', default='')).strip()
+    if kind:
+        parts.append(kind[:12])
+    region = str(_pick_field(cand, 'country', 'region', default='')).strip()
+    if region:
+        parts.append(region)
+    sample = _candidate_track_samples(cand, 2)
+    if sample:
+        parts.append('曲目：' + sample)
+    return parts
+
+
+def _format_duration(ms_or_sec):
+    try:
+        val = float(ms_or_sec or 0)
+    except (TypeError, ValueError):
+        return ''
+    if val <= 0:
+        return ''
+    if val > 1000:
+        val = val / 1000.0
+    mins = int(val) // 60
+    secs = int(val) % 60
+    return f'{mins}:{secs:02d}'
+
+
 def _friendly_error_text(result):
     code = str((result or {}).get('code') or '').strip().lower()
     raw = str((result or {}).get('message') or '').strip()
@@ -34,7 +129,7 @@ def _friendly_error_text(result):
     if code == 'rate_limit' or any(k in low for k in ('too many requests', 'rate limit', '请求过于频繁', '限流')) or _HTTP_429_RE.search(raw):
         return '请求过于频繁，请稍等 1–2 分钟后再试。'
     if any(k in low for k in ('未鉴权', '未认证', 'ai 鉴权', 'ai未鉴权', 'unauthorized', 'unauthenticated', 'authentication', 'auth failed', 'auth failure', 'not authenticated', 'invalid token', 'token 无效', '登录已过期', 'cookie 失效')):
-        return '音乐服务需要重新登录或鉴权：请先到 MusicOps 网页端重新登录对应平台/检查服务令牌，再回来重试。'
+        return '音乐服务需要重新登录：请先在 MusicOps 网页端登录对应平台，再回来重试。'
     if any(k in low for k in ('cache full', 'cache is full', '缓存已满', '缓存满', '缓存空间不足')):
         return '音乐服务缓存暂时已满，请稍后重试；如持续出现请联系管理员清理缓存。'
     if (_HTTP_TRANSIENT_RE.search(raw)
@@ -375,7 +470,7 @@ class AccountUI:
         self.clear(uid, tombstone=False)
         if not raw:
             self.flow(uid, 'direct_dl')
-            self.send(uid, '⬇️ <b>Qobuz 直下无损音频（不入库）</b>\n请直接发送歌名或 <code>歌手 歌名</code>，我将从 Qobuz 拉取无损 FLAC 并直接发送到当前对话。\n\n也可以使用 <code>/download 歌手 歌名</code> 一步检索；/cancel 可取消。')
+            self.send(uid, '⬇️ <b>Qobuz 直下（不入库）</b>\n请发送歌名或 <code>歌手 歌名</code>，无损文件会直接发到当前对话。\n\n也可用 <code>/download 歌手 歌名</code> 一步检索；/cancel 可取消。')
             return
         self.handle_direct_dl_query(uid, raw, auto_single=True)
 
@@ -397,7 +492,7 @@ class AccountUI:
                 self.error(uid, res); return
             items = res.get('items') or []
             if not items:
-                self.send(uid, 'Qobuz 未找到匹配的可用无损曲目，请换个关键词（推荐原版英文/繁体名）重试。'); return
+                self.send(uid, 'Qobuz 未找到可下载的曲目，请换个关键词重试。'); return
             if auto_single and len(items) == 1:
                 it = items[0]
                 track_id = str(it.get('id') or '')
@@ -583,7 +678,7 @@ class AccountUI:
             self.clear(uid, tombstone=False);self.ask_playlist_scope(uid, raw, subscribe=True)
         elif step == 'once_track':
             self.clear(uid, tombstone=False)
-            self.send(uid, f'🔎 正在跨区检索单曲「{self._preview(raw)}」（含港台/日/美区无审查目录）…')
+            self.send(uid, f'🔎 正在搜索单曲「{self._preview(raw)}」…')
             res = self.client.call(uid, 'musicops_sub', op='search_track', query=raw)
             if not res.get('ok'):
                 self.error(uid, res)
@@ -599,7 +694,15 @@ class AccountUI:
             for i, c in enumerate(cands):
                 yr = f' ({self.esc(c["year"])})' if c.get('year') else ''
                 alb = c.get('album') or '未知专辑'
-                lines.append(f'{i+1}. <b>{self.esc(c["artist"])} - {self.esc(c["title"])}</b> · 《{self.esc(alb)}》{yr}')
+                extras = []
+                dur = _format_duration(c.get('duration') or c.get('duration_ms') or c.get('duration_seconds'))
+                if dur:
+                    extras.append(dur)
+                region = str(_pick_field(c, 'country', 'region', default='')).strip()
+                if region:
+                    extras.append(region)
+                extra_txt = (' · ' + ' · '.join(extras)) if extras else ''
+                lines.append(f'{i+1}. <b>{self.esc(c["artist"])} - {self.esc(c["title"])}</b> · 《{self.esc(alb)}》{yr}{self.esc(extra_txt)}')
                 kb.append([
                     {'text': f'🎵 #{i+1} 仅入库单曲', 'callback_data': f'acct:sub:pick_track:single:{i}:{batch_id}'},
                     {'text': f'💿 #{i+1} 入库全专辑', 'callback_data': f'acct:sub:pick_track:album:{i}:{batch_id}'},
@@ -782,11 +885,11 @@ class AccountUI:
             if cnt == 0:
                 self.send(uid, '📭 当前没有可刷新的订阅。')
             else:
-                self.send(uid, f'⚡ 已触发后台一键刷新 {cnt} 个订阅，发现的新专辑/曲目会自动入队去重、保留最高音质并完成全量刮削。')
+                self.send(uid, f'⚡ 已触发后台刷新 {cnt} 个订阅，发现的新内容会自动入库。')
             self._async_sync_user_sub_playlists(uid)
         elif action=='sub:once_track':
             self.flow(uid, 'once_track')
-            self.send(uid, '🎵 <b>单曲搜索入库</b>\n请发送歌名（推荐格式：<code>歌手 歌名</code>），搜出后可任选专辑版本仅入库单曲或入库整张专辑。')
+            self.send(uid, '🎵 <b>单曲搜索入库</b>\n请发送歌名（推荐格式：<code>歌手 歌名</code>），搜出后可选择仅入库单曲或整张专辑。')
         elif action.startswith('sub:pick_track:'):
             parts = action.split(':')
             mode = parts[2] if len(parts) > 2 else 'single'
@@ -802,7 +905,7 @@ class AccountUI:
                     self.error(uid, res)
                 else:
                     tag = '整张专辑' if full_alb else '此版本单曲'
-                    self.send(uid, f'✅ 已提交入库（{tag}）：<b>{self.esc(c.get("artist"))} - {self.esc(c.get("title"))}</b>（{self.esc(c.get("album") or "未知专辑")}）\n入库后将自动去重、保留最高音质并刮削全量标签与带时间轴歌词。')
+                    self.send(uid, f'✅ 已提交入库（{tag}）：<b>{self.esc(c.get("artist"))} - {self.esc(c.get("title"))}</b>（{self.esc(c.get("album") or "未知专辑")}）')
             else:
                 self.send(uid, '⚠️ 该选曲列表已过期，请重新发送歌名检索。')
         elif action.startswith('sub:import_pl:'):
@@ -823,7 +926,7 @@ class AccountUI:
                     raw_url = str(raw_item)
                     sub_pid, is_sub, sub_name, sub_plat = '', False, '', ''
                 url = self._normalize_playlist_import_url(raw_url, platform=sub_plat)
-                self.send(uid, '📂 正在为你创建个人 Navidrome 私有歌单（Plex 将随后自动同步）…')
+                self.send(uid, '📂 正在创建你的 Navidrome 私有歌单…')
                 applied = self.start_import(uid, url, auto_apply=True, skip_auto_fill=True)
                 if is_sub and isinstance(applied, dict) and applied.get('nav_id'):
                     reg = self.client.call(
@@ -833,7 +936,12 @@ class AccountUI:
                         nav_pl_id=applied.get('nav_id') or '',
                     )
                     if reg.get('ok'):
-                        self.send(uid, '🔄 已开启该订阅歌单的个人歌单长期自动同步：后续歌单新增及 MusicOps 新入库曲目都将自动增量同步到你的 Navidrome & Plex 私有歌单。')
+                        self.send(uid, '🔄 已开启自动同步：后续新增及补齐的曲目会自动加入你的 Navidrome & Plex 私有歌单。')
+        elif action.startswith('sub:chart:'):
+            parts = action.split(':')
+            region = parts[2] if len(parts) > 2 else 'us'
+            sub = True if len(parts) <= 3 else (parts[3] != 'once')
+            self.do_sub_chart_flow(uid, region, subscribe=sub)
         elif action=='sub:direct_dl':
             self.start_direct_dl(uid)
         elif action.startswith('sub:qdl_pick:'):
@@ -853,7 +961,7 @@ class AccountUI:
                     res = self.client.call(uid, 'musicops_sub', op='qobuz_dl', track_id=str(it.get('id','')), title=str(it.get('title','')), artist=str(it.get('artist','')))
                 except Exception as err:
                     self.state.remove(once_key)
-                    self.error(uid, {'message': 'Qobuz 直下提交失败，请稍后重试：' + str(err)[:120]})
+                    self.error(uid, {'message': '直下提交失败，请稍后重试。'})
                     return True
                 if not res.get('ok'):
                     self.state.remove(once_key)
@@ -903,9 +1011,9 @@ class AccountUI:
                 mode_txt = '周期订阅歌单' if saved.get('subscribe') else '单次入库歌单'
                 scope_txt = '下载每首歌所属的整张专辑' if saved['scope'] == 'album' else '仅下载歌单里的单曲'
                 sync_desc = (
-                    '选择「是」会在提交 MusicOps 后，自动导入到你绑定的 <b>Navidrome</b> 私有歌单（<b>Plex</b> 约 5 分钟自动同步），且<b>后续歌单新增及新入库补齐的曲目都会自动增量同步</b>到你的双端个人歌单。'
+                    '选择「是」会自动创建你的 <b>Navidrome</b> 私有歌单（<b>Plex</b> 约 5 分钟同步），后续新增与补齐的曲目也会自动更新。'
                     if saved.get('subscribe') else
-                    '选择「是」会在提交 MusicOps 后，自动导入到你绑定的 <b>Navidrome</b> 私有歌单（<b>Plex</b> 约 5 分钟自动同步）。'
+                    '选择「是」会自动创建你的 <b>Navidrome</b> 私有歌单（<b>Plex</b> 约 5 分钟同步）。'
                 )
                 txt = (
                     f'📂 <b>{mode_txt} — 第 2/2 步：是否导入到你的个人歌单？</b>\n'
@@ -954,7 +1062,7 @@ class AccountUI:
             sub = (action == 'sub:add_artist')
             self.flow(uid, 'sub_artist' if sub else 'once_artist')
             title = '🎤 <b>订阅歌手（周期自动追新）</b>' if sub else '📥 <b>单次入库歌手（不订阅）</b>'
-            self.send(uid, title + '\n\n请直接发送歌手名称（自动检索 MusicBrainz + Apple Music 港台/日/美区，绕开大陆屏蔽限制；会发候选按钮供你确认）。\n\n/cancel 可取消。')
+            self.send(uid, title + '\n\n请直接发送歌手名称，我会检索候选供你确认。\n\n/cancel 可取消。')
         elif action in ('sub:add_album','sub:once_album'):
             sub = (action == 'sub:add_album')
             self.flow(uid, 'sub_album' if sub else 'once_album')
@@ -966,11 +1074,11 @@ class AccountUI:
                 self.handle_sub_pick(uid, parts[2], parts[3])
         elif action.startswith('sub:check:'):
             pid=action.split(':',2)[2]
-            self.send(uid,'⏳ 正在触发 MusicOps 检查订阅并入库：<code>'+self.esc(pid)+'</code>…')
+            self.send(uid,'⏳ 正在检查订阅并入库…')
             res=self.client.call(uid,'musicops_sub',op='check',playlist_id=pid)
             if res.get('ok'):
                 checked=res.get('checked') or {}
-                self.send(uid,'✅ 订阅检查已触发：<code>'+self.esc(pid)+'</code>\n新增入队：'+str(checked.get('queued',0))+' 项')
+                self.send(uid,'✅ 检查完成，新增入库：'+str(checked.get('queued',0))+' 项')
                 self._async_sync_user_sub_playlists(uid, playlist_id=pid)
             else:
                 self.error(uid,res)
@@ -1059,7 +1167,7 @@ class AccountUI:
         label={'netease':'网易云音乐','qqmusic':'QQ 音乐','qishui':'汽水音乐','kugou':'酷狗音乐',
                'kuwo':'酷我音乐','migu':'咪咕音乐','bilibili':'bilibili','applemusic':'Apple Music',
                'spotify':'Spotify','youtube':'YouTube Music'}.get(platform,platform)
-        self.send(uid,'这个歌单需要登录 <b>'+self.esc(label)+'</b>。当前版本暂不支持在聊天内扫码或粘贴 Cookie 登录，请先在 MusicOps 网页端登录对应平台，再回来重新发送歌单链接。')
+        self.send(uid,'这个歌单需要登录 <b>'+self.esc(label)+'</b>。请先在 MusicOps 网页端登录对应平台，再回来重新发送歌单链接。')
     _MERGE_PAGE_SIZE = 8
     def _default_merge_name(self):
         return '合并歌单 ' + time.strftime('%m-%d')
@@ -1233,7 +1341,7 @@ class AccountUI:
             self.send(uid, '⏳ 该合并正在处理，请勿重复点击。')
             return None
         try:
-            self.send(uid, '⏳ 正在合并歌单（解析来源、匹配曲库并写入 Navidrome）…')
+            self.send(uid, '⏳ 正在合并歌单，请稍候…')
             result = self.client.call(
                 uid,
                 'playlist_import',
@@ -1255,11 +1363,9 @@ class AccountUI:
         lines = [
             '✅ <b>已合并歌单</b>',
             '<b>' + self.esc(result.get('name')) + '</b>',
-            '来源数：<b>' + str(result.get('source_count', 0)) + '</b>',
-            '新增：<b>' + str(result.get('added_count', 0)) + '</b> 首',
-            '去重跳过：<b>' + str(result.get('skipped_dup_count', 0)) + '</b> 首',
-            '库内缺失：<b>' + str(result.get('missing_count', 0)) + '</b> 首',
-            '最终总首数：<b>' + str(result.get('total_count', 0)) + '</b> 首',
+            '共 <b>' + str(result.get('total_count', 0)) + '</b> 首'
+            '（新增 ' + str(result.get('added_count', 0)) + ' · 去重 ' + str(result.get('skipped_dup_count', 0))
+            + ' · 缺失 ' + str(result.get('missing_count', 0)) + '）',
         ]
         plex_status = str(result.get('plex_sync_status') or '').strip()
         if plex_status:
@@ -1463,8 +1569,7 @@ class AccountUI:
         # 进度汇报节奏：1000 首以内只发开始+汇总；超过才每 1000 首报一次
         step=1000 if total>1000 else 0
         next_report=step
-        self.send(uid,'《%s》共 %d 首，正在匹配曲库%s。' % (
-            self.esc(result.get('name')),total,('（每 %d 首报一次进度）' % step) if step else ''))
+        self.send(uid,'《%s》共 %d 首，正在匹配中…' % (self.esc(result.get('name')),total))
         prev_cursor=-1
         while True:
             batch=self.client.call(uid,'playlist_import',stage='match',key=key)
@@ -1478,7 +1583,7 @@ class AccountUI:
             prev_cursor=cursor
             if step and (cursor>=next_report or cursor>=total):
                 miss=batch.get('missing') or []
-                lines=['已处理 %d/%d 首 · 累计匹配 %d' % (cursor,total,batch.get('cumulative_matched') or 0)]
+                lines=['已处理 %d/%d 首 · 已匹配 %d' % (cursor,total,batch.get('cumulative_matched') or 0)]
                 if miss:
                     lines.append('本批缺 %d 首，例如：' % len(miss))
                     for track in miss[:3]:
@@ -1505,8 +1610,8 @@ class AccountUI:
                self.esc(platform)+' · 共 '+str(result.get('total',0))+' 首',
                '库内匹配 <b>'+str(result.get('matched_count',0))+'</b> 首 · 缺失 '+str(result.get('missing_count',0))+' 首']
         if result.get('incomplete'):
-            lines.append('⚠️ 平台只返回了部分曲目，结果可能不完整：'+self.esc(result.get('reason') or '可见部分'))
-        if result.get('truncated'):lines.append('（单次最多 20000 首，其余未处理）')
+            lines.append('⚠️ 平台只返回了部分曲目，结果可能不完整。')
+        if result.get('truncated'):lines.append('（超过单次上限，仅处理了前部分曲目）')
         missing=result.get('missing') or []
         if missing:
             lines.append('')
@@ -1531,7 +1636,7 @@ class AccountUI:
         ingestible=result.get('ingestible') or 0
         if result.get('matched_count') and result.get('missing_count'):
             lines.append('')
-            lines.append('💡 点击「创建/覆盖歌单」后，系统会自动将缺失曲目提交至 MusicOps 后台补齐入库。')
+            lines.append('💡 点击「创建/覆盖歌单」后，缺失曲目会自动提交后台入库，补齐后按原顺序加入歌单。')
         if ingestible:
             keyboard.append([{'text':'仅把 %d 首缺失提交 MusicOps 入库' % ingestible,'callback_data':'acct:pl|ingest|'+key}])
         keyboard.append([{'text':'取消','callback_data':'acct:pl|cancel|'+key}])
@@ -1544,17 +1649,15 @@ class AccountUI:
             self.send(uid,'已取消，这次歌单没有改动。')
             return {'ok':True,'cancelled':True}
         if mode=='ingest':
-            self.send(uid,'正在把缺失曲目提交到 MusicOps 入库…')
+            self.send(uid,'正在提交缺失曲目入库…')
             result=self.client.call(uid,'playlist_import',stage='ingest',key=key)
             if not result.get('ok'):
                 self.error(uid,result)
                 return False
-            self.send(uid,'✅ 已提交 <b>'+str(result.get('submitted',0))+'</b> 首到 MusicOps\n\n'
-                          'MusicOps 会按它自己的流程搜索音源 → 下载 → 整理入库。\n'
-                          '入库完成后重新发一次歌单链接，就能把这几首也放进歌单。',
+            self.send(uid,'✅ 已提交 <b>'+str(result.get('submitted',0))+'</b> 首，入库存后会自动按原顺序加入歌单。',
                       keyboard=[[{'text':'查看我的歌单同步','callback_data':'acct:sync'}]])
             return {'ok':True,'submitted':int(result.get('submitted',0) or 0)}
-        self.send(uid,'正在写入你绑定的 Navidrome 私有歌单…')
+        self.send(uid,'正在写入你的 Navidrome 私有歌单…')
         apply_mode='overwrite' if mode in ('over','overwrite') else 'new'
         result=self.client.call(uid,'playlist_import',stage='apply',mode=apply_mode,key=key,skip_auto_fill=bool(skip_auto_fill))
         if not result.get('ok'):
@@ -1563,13 +1666,13 @@ class AccountUI:
         verb='覆盖' if result.get('mode')=='overwrite' else '创建'
         extra=''
         if result.get('deduped'):
-            extra='\n（已去掉 %d 首重复曲目 —— Plex 不允许同一首歌在歌单里出现两次）' % result['deduped']
+            extra='\n已去除 %d 首重复曲目' % result['deduped']
         auto_q=int(result.get('auto_queued_missing') or 0)
         if auto_q>0:
-            extra+='\n📥 已自动将缺失的 <b>%d</b> 首提交至 MusicOps 后台补齐入库（入库完成后重新导入即可补全进歌单）' % auto_q
+            extra+='\n📥 已入库 <b>%d</b> 首缺失曲目将自动补齐，完成后会按原顺序加入歌单' % auto_q
         text=('✅ 已'+verb+'歌单\n<b>'+self.esc(result.get('name'))+'</b>\n'
               +str(result.get('count',0))+' 首'+extra+'\n\n'
-              'Navidrome 已生效；Plex 会在约 5 分钟内由同步任务自动生成同一歌单。')
+              'Navidrome 已生效，Plex 约 5 分钟内自动同步。')
         self.send(uid,text,keyboard=[[{'text':'查看同步状态','callback_data':'acct:sync'}]])
         return result
     def gate(self,uid,chat_id):
@@ -1588,7 +1691,7 @@ class AccountUI:
             self.send(uid,'<b>'+self.esc(song['title'])+'</b> — '+self.esc(song['artist'])+'\n'+self.esc(song.get('album','')),keyboard=[buttons] if buttons else None)
     def render_sync(self,uid,result):
         if not result.get('ok'):return self.error(uid,result)
-        self.send(uid,'<b>你的两端同步</b>\n已关联 '+str(result.get('pairs',0))+' 份个人歌单。\n收藏和个人歌单约每 5 分钟同步，播放记录约每 2 分钟同步。\n智能歌单、公开歌单和每日推荐不参与个人歌单双向编辑。\n删除后另一端保留为「已删除 · 原名」；可复制该歌单恢复。')
+        self.send(uid,'<b>你的两端同步</b>\n已关联 '+str(result.get('pairs',0))+' 份个人歌单，约每 5 分钟自动同步。\n删除后另一端会保留为「已删除 · 原名」。')
         for item in result.get('unsupported',[])[:10]:
             self.send(uid,'<b>'+self.esc(item['name'])+'</b>\n'+self.esc(item['reason']))
         for item in result.get('conflicts',[])[:10]:
@@ -1694,13 +1797,13 @@ class AccountUI:
                 unreg = self.client.call(uid, 'playlist_import', stage='unregister_sync', playlist_id=rest)
                 if not isinstance(unreg, dict) or not unreg.get('ok'):
                     err_msg = self.esc((unreg or {}).get('message') or '账号服务未确认') if isinstance(unreg, dict) else '账号服务未响应'
-                    self.send(uid, '⚠️ 已取消 MusicOps 订阅：<code>' + self.esc(rest) + '</code>\n但解除个人歌单自动同步失败（' + err_msg + '），请稍后重试或联系管理员。')
+                    self.send(uid, '⚠️ 已取消订阅，但关闭个人歌单自动同步失败，请稍后重试或联系管理员。')
                 else:
                     self.send(uid, '🗑 已取消订阅：<code>' + self.esc(rest) + '</code>')
                 return self.render_subscriptions(uid)
             return self.error(uid, res)
         if head in ('check', 'run', '检查') and rest:
-            self.send(uid, '⏳ 正在触发 MusicOps 检查订阅…')
+            self.send(uid, '⏳ 正在检查订阅…')
             res = self.client.call(uid, 'musicops_sub', op='check', playlist_id=rest)
             if res.get('ok'):
                 self.send(uid, '✅ 已触发检查：<code>' + self.esc(rest) + '</code>')
@@ -1720,6 +1823,8 @@ class AccountUI:
             return self.do_sub_artist_flow(uid, rest, subscribe=subscribe)
         if head in ('playlist', '歌单') and rest:
             return self.ask_playlist_scope(uid, rest, subscribe=subscribe)
+        if head in ('chart', 'charts', 'rank', '排行', '排行榜', '榜单'):
+            return self.do_sub_chart_flow(uid, rest, subscribe=subscribe)
         raw_link = self.playlist_link(raw)
         low_raw = raw.lower()
         is_playlist_url = bool(raw_link) and any(
@@ -1735,13 +1840,13 @@ class AccountUI:
         raw = (target or '').strip()
         if re.fullmatch(r'\d{2,15}', raw) or 'music.163.com' in raw.lower():
             return self.do_sub_add(uid, 'artist', raw, subscribe=subscribe)
-        self.send(uid, f'🔎 正在检索歌手「{self._preview(raw)}」候选，请稍候…')
+        self.send(uid, f'🔎 正在搜索歌手「{self._preview(raw)}」…')
         res = self.client.call(uid, 'musicops_sub', op='search_artist', target=raw)
         if not res.get('ok'):
             return self.error(uid, res)
         cands = res.get('candidates') or []
         if not cands:
-            return self.send(uid, f'未检索到歌手「{self._preview(raw)}」的精确候选，可尝试输入英文/繁体名或直接使用「🎵 单曲搜索」按歌名检索。')
+            return self.send(uid, f'未找到歌手「{self._preview(raw)}」，可尝试其他名称或用「🎵 单曲搜索」按歌名查找。')
         import hashlib, time as _t
         key = hashlib.sha1(f'{uid}:artist:{raw}:{_t.time()}'.encode()).hexdigest()[:10]
         self.state.put('sub-pick:' + key, {'kind': 'artist', 'subscribe': bool(subscribe), 'candidates': cands, 'raw': raw}, 900)
@@ -1749,10 +1854,17 @@ class AccountUI:
         lines = [f'🎤 <b>请确认要{mode_txt}的歌手：</b>']
         kb = []
         for idx, c in enumerate(cands[:5]):
-            meta_parts = [x for x in [c.get('country'), c.get('disambiguation'), (f'{c.get("album_size")}张专辑' if c.get('album_size') else '')] if x]
-            alb_s = f'（{" · ".join(meta_parts)[:24]}）' if meta_parts else ''
-            lines.append(f'{idx+1}. <b>{self.esc(c.get("name"))}</b> {self.esc(alb_s)} · ID <code>{self.esc(c.get("id"))}</code>')
-            kb.append([{'text': f'{idx+1}. {str(c.get("name"))[:22]} {alb_s}', 'callback_data': f'acct:sub:pick:{key}:{idx}'}])
+            meta_parts = _artist_meta_parts(c)
+            meta_txt = ' · '.join(meta_parts)
+            lines.append(f'{idx+1}. <b>{self.esc(c.get("name"))}</b>' + (f'（{self.esc(meta_txt)}）' if meta_txt else ''))
+            btn_meta = ''
+            region = str(_pick_field(c, 'country', 'area', default='')).strip()
+            album_n = _candidate_album_count(c)
+            rep_one = _candidate_track_samples(c, 1)
+            short = [x for x in (region, (f'{album_n}张专辑' if album_n else ''), (rep_one[:12] if rep_one else '')) if x]
+            if short:
+                btn_meta = ' · ' + ' '.join(short)
+            kb.append([{'text': (f'{idx+1}. {str(c.get("name"))[:22]}' + btn_meta)[:60], 'callback_data': f'acct:sub:pick:{key}:{idx}'}])
         kb.append([{'text': '取消', 'callback_data': 'acct:cancel'}])
         self.send(uid, '\n'.join(lines), keyboard=kb)
 
@@ -1761,7 +1873,7 @@ class AccountUI:
         if not album:
             return self.send(uid, '请按格式发送：<code>歌手名 - 专辑名</code> 或 <code>歌手名 - 专辑名 2024</code>')
         yr_txt = f' ({year})' if year else ''
-        self.send(uid, f'🔎 正在检索专辑「{self._preview((artist + " - " if artist else "") + album)}{yr_txt}」发行信息…')
+        self.send(uid, f'🔎 正在搜索专辑「{self._preview((artist + " - " if artist else "") + album)}{yr_txt}」…')
         res = self.client.call(uid, 'musicops_sub', op='search_album', artist=artist, album=album, year=year)
         if not res.get('ok'):
             return self.error(uid, res)
@@ -1776,13 +1888,20 @@ class AccountUI:
         lines = [f'💿 <b>请确认要{mode_txt}的专辑：</b>']
         kb = []
         for idx, c in enumerate(cands[:5]):
-            meta = ' · '.join(x for x in [c.get('year'), (f"{c.get('track_count')}轨" if c.get('track_count') else ''), c.get('country')] if x)
-            lines.append(f'{idx+1}. <b>{self.esc(c.get("album"))}</b> — {self.esc(c.get("artist"))}' + (f' ({self.esc(meta)})' if meta else ''))
-            btn_txt = f'{idx+1}. {str(c.get("album"))[:18]} ({c.get("year") or "未知年"})'
-            kb.append([{'text': btn_txt, 'callback_data': f'acct:sub:pick:{key}:{idx}'}])
+            meta = ' · '.join(_album_meta_parts(c))
+            lines.append(f'{idx+1}. <b>{self.esc(c.get("album"))}</b> — {self.esc(c.get("artist"))}' + (f'（{self.esc(meta)}）' if meta else ''))
+            btn_bits = [str(c.get("album"))[:16], str(c.get("year") or '')]
+            try:
+                tc = int(c.get('track_count') or 0)
+            except (TypeError, ValueError):
+                tc = 0
+            if tc > 0:
+                btn_bits.append(f'{tc}首')
+            btn_txt = f'{idx+1}. ' + ' '.join(x for x in btn_bits if x)
+            kb.append([{'text': btn_txt[:60], 'callback_data': f'acct:sub:pick:{key}:{idx}'}])
         if not cands:
-            lines.append('未在 MusicBrainz 目录找到精确发行，你仍可直接按原词提交给 MusicOps 检索入库：')
-        kb.append([{'text': f'⚡ 按原词直接{mode_txt}', 'callback_data': f'acct:sub:pick:{key}:raw'}])
+            lines.append('未找到精确匹配的专辑，可直接按原词提交入库：')
+        kb.append([{'text': f'⚡ 直接{mode_txt}', 'callback_data': f'acct:sub:pick:{key}:raw'}])
         kb.append([{'text': '取消', 'callback_data': 'acct:cancel'}])
         self.send(uid, '\n'.join(lines), keyboard=kb)
 
@@ -1824,7 +1943,7 @@ class AccountUI:
 
     def do_sub_album_commit(self, uid, artist, album, year, mbid, subscribe=False):
         mode_txt = '订阅并入库' if subscribe else '单次入库'
-        self.send(uid, f'⏳ 正在向 MusicOps 提交专辑{mode_txt}（Qobuz 优先 → 流媒体回退）…')
+        self.send(uid, f'⏳ 正在提交专辑{mode_txt}…')
         res = self.client.call(uid, 'musicops_sub', op='add_album', artist=artist, album=album, year=year, mbid=mbid, subscribe=subscribe)
         if not res.get('ok'):
             return self.error(uid, res)
@@ -1837,8 +1956,44 @@ class AccountUI:
         ]
         if pid:
             lines.append(f'任务/订阅 ID：<code>{self.esc(pid)}</code>')
-        lines.append('已进入 MusicOps 下载入库队列，将按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。')
+        lines.append('已提交入库，完成后会自动加入订阅。')
         kb = [[{'text': '📡 查看全部订阅', 'callback_data': 'acct:sub:list'}]]
+        self.send(uid, '\n'.join(lines), keyboard=kb)
+
+    def _parse_chart_args(self, raw):
+        text = (raw or '').strip().lower()
+        region = ''
+        if any(k in text for k in ('jp', '日', 'j-pop', 'jpop', 'japan')):
+            region = 'jp'
+        elif any(k in text for k in ('us', '美', 'usa', 'united')):
+            region = 'us'
+        else:
+            region = 'us'
+        m = re.search(r'(\d{1,3})', text)
+        try:
+            top = int(m.group(1)) if m else 25
+        except (TypeError, ValueError):
+            top = 25
+        return region, max(5, min(top, 100))
+
+    def do_sub_chart_flow(self, uid, raw='', subscribe=True):
+        region, top = self._parse_chart_args(raw)
+        label = '美区' if region == 'us' else '日区'
+        mode_txt = '订阅并入库' if subscribe else '单次入库'
+        self.send(uid, f'🏆 正在获取 Apple Music {label}热门专辑榜…')
+        res = self.client.call(uid, 'musicops_sub', op='add_chart', region=region, top=top, subscribe=subscribe)
+        if not res.get('ok'):
+            return self.error(uid, res)
+        added = res.get('added') or {}
+        lines = [
+            f'✅ <b>已提交 Apple Music {label}排行榜专辑</b>',
+            f'数量：Top {int(added.get("queued") or top)} 张（{mode_txt}）',
+        ]
+        pid = added.get('playlist_id') or ''
+        if pid:
+            lines.append(f'订阅 ID：<code>{self.esc(pid)}</code>')
+        lines.append('已提交入库，完成后会自动加入订阅。')
+        kb = [[{'text': '📡 查看订阅', 'callback_data': 'acct:sub:list'}]]
         self.send(uid, '\n'.join(lines), keyboard=kb)
 
     def ask_playlist_scope(self, uid, target, subscribe=True):
@@ -1856,7 +2011,7 @@ class AccountUI:
             [{'text': '💿 下载每首歌所属的整张专辑', 'callback_data': f'acct:sub:pl_scope:album:{pkey}'}],
             [{'text': '取消', 'callback_data': 'acct:cancel'}],
         ]
-        self.send(uid, f'📋 <b>{mode_txt} — 第 1/2 步：选择下载范围</b>\n• <b>仅单曲</b>：只补齐歌单内包含的歌曲\n• <b>整张专辑</b>：把歌单里每首歌所在的完整专辑全部下载入库', keyboard=kb)
+        self.send(uid, f'📋 <b>{mode_txt} — 第 1/2 步：选择下载范围</b>\n• <b>仅单曲</b>：只入库歌单里的歌曲\n• <b>整张专辑</b>：入库每首歌所在的完整专辑', keyboard=kb)
 
     def _async_sync_user_sub_playlists(self, uid, playlist_id=''):
         """后台增量同步该用户已开启跟随的订阅歌单，有新增曲目时主动发回执（带去重与并发上限）。"""
@@ -1874,7 +2029,7 @@ class AccountUI:
                 if not res.get('ok'):
                     return
                 if res.get('skipped') and res.get('reason') == 'busy':
-                    self.send(uid, '⏳ 后台同步任务正在运行中，本次订阅歌单增量同步已顺延至下一轮自动执行。')
+                    self.send(uid, '⏳ 后台同步任务正在运行中，本次同步已顺延到下一轮。')
                     return
                 total_added = int(res.get('total_added') or 0)
                 if total_added > 0:
@@ -1884,7 +2039,7 @@ class AccountUI:
                         if int(d.get('added') or 0) > 0
                     ]
                     detail_txt = ('：' + '、'.join(names[:5])) if names else ''
-                    self.send(uid, f'🔄 已为你同步新增 <b>{total_added}</b> 首曲目到 Navidrome 私有歌单{detail_txt}（Plex 约 5 分钟自动同步）。')
+                    self.send(uid, f'🔄 已同步新增 <b>{total_added}</b> 首到你的私有歌单{detail_txt}（Plex 约 5 分钟同步）。')
             except Exception:
                 pass
             finally:
@@ -1897,7 +2052,7 @@ class AccountUI:
     def do_sub_add(self, uid, kind, target, subscribe=True, display_name='', complete_album=False, auto_import_playlist=False):
         label = '歌单' if kind == 'playlist' else '歌手'
         mode_txt = '周期订阅并入库' if subscribe else '单次入库（不订阅）'
-        self.send(uid, f'⏳ 正在向 MusicOps 提交{label}{mode_txt}（Qobuz 优先 → 流媒体回退）…')
+        self.send(uid, f'⏳ 正在提交{label}{mode_txt}…')
         op = 'add_playlist' if kind == 'playlist' else 'add_artist'
         res = self.client.call(uid, 'musicops_sub', op=op, target=target, subscribe=subscribe, display_name=display_name, complete_album=bool(complete_album))
         if not res.get('ok'):
@@ -1907,9 +2062,9 @@ class AccountUI:
         pid = added.get('playlist_id') or ''
         queued = added.get('queued') or 0
         sub_failed = bool(subscribe) and (added.get('subscribed') is False or bool(added.get('subscribe_error')))
-        header = f'✅ <b>已完成 MusicOps {label}{mode_txt}</b>'
+        header = f'✅ <b>已完成{label}{mode_txt}</b>'
         if sub_failed:
-            header = f'⚠️ <b>MusicOps {label}已入库，但周期订阅创建失败</b>'
+            header = f'⚠️ <b>{label}已入库，但周期订阅创建失败</b>'
         lines = [
             header,
             f'名称：{self._preview(name, 160)}',
@@ -1924,10 +2079,10 @@ class AccountUI:
         if added.get('track_count'):
             lines.append(f'解析曲目：{self.esc(added.get("track_count"))} 首')
         if added.get('async_enqueue'):
-            scope_lbl = '全专辑入库' if complete_album else '仅单曲入库'
-            lines.append(f'大歌单已保存并转入后台分批全量入队（<b>{scope_lbl}</b>，每批 200 首防超时，完成后将自动发送入队统计回执）。')
+            scope_lbl = '整张专辑' if complete_album else '仅单曲'
+            lines.append(f'歌单较大，已转入后台分批入库（{scope_lbl}），完成后会通知你入库数量。')
         else:
-            lines.append(f'已进入 MusicOps 下载入库队列（本次入队：{self.esc(queued)} 项），将按 Qobuz 优先 → 流媒体回退自动无损下载、刮削并入库。')
+            lines.append(f'已提交入库（本次 {self.esc(queued)} 首）。')
         kb = [[{'text': '📡 查看我的/全部订阅', 'callback_data': 'acct:sub:list'}]]
         if subscribe and pid and not sub_failed:
             kb.insert(0, [{'text': '🔄 立即再次检查入库', 'callback_data': 'acct:sub:check:' + pid[:48]}])
@@ -1945,7 +2100,7 @@ class AccountUI:
         self.send(uid, '\n'.join(lines), keyboard=kb)
         if is_playlist_media and auto_import_playlist:
             url = norm_url
-            self.send(uid, '📂 正在自动匹配并为你自己绑定的 <b>Navidrome</b> 账号创建/更新私有歌单（仅你可见，<b>Plex</b> 约 5 分钟自动同步）…')
+            self.send(uid, '📂 正在自动创建/更新你的 <b>Navidrome</b> 私有歌单（<b>Plex</b> 约 5 分钟同步）…')
             applied = self.start_import(uid, url, auto_apply=True, skip_auto_fill=True)
             if subscribe and not sub_failed and isinstance(applied, dict) and applied.get('nav_id'):
                 reg = self.client.call(
@@ -1955,7 +2110,7 @@ class AccountUI:
                     nav_pl_id=applied.get('nav_id') or '',
                 )
                 if reg.get('ok'):
-                    self.send(uid, '🔄 已开启该订阅歌单的个人歌单长期自动同步：后续歌单新增及 MusicOps 新入库补齐的曲目，都会自动增量同步到你的 Navidrome & Plex 私有歌单。')
+                    self.send(uid, '🔄 已开启自动同步：后续新增及补齐的曲目会自动加入你的 Navidrome & Plex 私有歌单。')
 
     def render_subscriptions(self, uid):
         res = self.client.call(uid, 'musicops_sub', op='list')
@@ -1965,13 +2120,13 @@ class AccountUI:
         is_admin = self._is_admin(uid, res)
         scope_txt = '全部订阅' if is_admin else '我的订阅'
         lines = [
-            '<b>📡 MusicOps 入库与订阅中心</b>（Qobuz 优先 → 流媒体回退）',
+            '<b>📡 入库与订阅中心</b>',
             f'当前{scope_txt}：<b>{len(items)}</b> 项',
             '',
             '<b>支持直接发送任意平台链接：</b>歌单 / 专辑 / 单曲（网易云、QQ、汽水、酷狗、酷我、Spotify、Apple Music、YouTube、Qobuz、Deezer）',
             '<b>快捷命令：</b>',
             '• 单次：<code>/sub once 链接</code> · <code>/sub once artist 歌手</code> · <code>/sub once album 歌手 - 专辑 [年份]</code>',
-            '• 订阅：<code>/sub 链接</code> · <code>/sub artist 歌手</code> · <code>/sub album 歌手 - 专辑 [年份]</code>',
+            '• 订阅：<code>/sub 链接</code> · <code>/sub artist 歌手</code> · <code>/sub album 歌手 - 专辑 [年份]</code> · <code>/sub chart 美区|日区</code>',
             '• Qobuz 直下：<code>/download 歌手 歌名</code>（直接发送无损文件到当前对话，不入库）',
         ]
         kb = [
@@ -1990,6 +2145,10 @@ class AccountUI:
             [
                 {'text': '🎵 单曲搜索入库', 'callback_data': 'acct:sub:once_track'},
                 {'text': '⬇️ Qobuz直下文件', 'callback_data': 'acct:sub:direct_dl'},
+            ],
+            [
+                {'text': '🏆 Apple 美区榜', 'callback_data': 'acct:sub:chart:us'},
+                {'text': '🏆 Apple 日区榜', 'callback_data': 'acct:sub:chart:jp'},
             ],
             [
                 {'text': f'📋 管理{scope_txt} ({len(items)})', 'callback_data': 'acct:sub:manage'},
@@ -2013,6 +2172,8 @@ class AccountUI:
             for idx, it in enumerate(items[:20], 1):
                 if it.get('platform') == 'album':
                     kind = '📀 专辑'
+                elif it.get('platform') == 'apple_chart':
+                    kind = '🏆 排行榜'
                 elif it.get('artist_id'):
                     kind = '🎤 歌手'
                 else:

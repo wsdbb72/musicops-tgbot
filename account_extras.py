@@ -97,7 +97,7 @@ def dispatch(service, tg, action, data):
                 return {'text': bridge.backfill(uid)}
             if operation == 'unlink':
                 bridge.unlink(uid)
-                return {'text': '已解除本系统的 Last.fm 绑定并清理待提交记录。Last.fm 现有历史保留；可在 Last.fm 应用设置撤销 MusicOps 授权。'}
+                return {'text': '已解除 Last.fm 绑定，历史记录会保留。'}
             if operation in ('info', 'artist', 'album', 'similar', 'search', 'tag', 'untag'):
                 return {'text': bridge.music(uid, operation, str(data.get('query', ''))[:500])}
             return {'text': bridge.dashboard(uid, operation), 'bound': bool(bridge.user(uid))}
@@ -126,7 +126,7 @@ def dispatch(service, tg, action, data):
                     remote_id = str(r.get('remote_id') or '').strip()
                     # 真实 MusicOps /v1/subscriptions 行：带 platform+remote_id 才会远端追新；
                     # 本地 artist/album 订阅（platform=musicbrainz/album 或 artist_id/album_sub）不属于静态降级。
-                    is_local_tracked = bool(r.get('artist_id') or r.get('album_sub') or plat.lower() in ('album', 'musicbrainz'))
+                    is_local_tracked = bool(r.get('artist_id') or r.get('album_sub') or plat.lower() in ('album', 'musicbrainz', 'apple_chart'))
                     if not static_flag and not is_local_tracked and not (plat and remote_id):
                         static_flag = True
                     items.append({
@@ -185,6 +185,20 @@ def dispatch(service, tg, action, data):
                 if sub and res.get('playlist_id'):
                     _call_bridge(musicops_bridge.record_sub_owner, res['playlist_id'], tg, config=cfg)
                 return {'added': res, 'kind': 'album', 'subscribe': sub}
+            if op == 'add_chart':
+                region = str(data.get('region', '')).strip().lower()
+                try:
+                    top = int(data.get('top', 25) or 25)
+                except (TypeError, ValueError):
+                    top = 25
+                sub = bool(data.get('subscribe', True))
+                res = _call_bridge(
+                    musicops_bridge.process_apple_chart,
+                    region, top=top, subscribe=sub, tg_id=tg, config=cfg,
+                )
+                if sub and res.get('playlist_id'):
+                    _call_bridge(musicops_bridge.record_sub_owner, res['playlist_id'], tg, config=cfg)
+                return {'added': res, 'kind': 'chart', 'subscribe': sub}
             if op == 'check':
                 pid = str(data.get('playlist_id', '')).strip()
                 if not pid:

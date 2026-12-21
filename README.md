@@ -2,32 +2,69 @@
 
 [MusicOps](https://github.com/wsdbb72/MusicOps) 的官方配套 Telegram Bot 与全栈音乐服务集成组件（涵盖 **MusicOps + Navidrome + Plex + Last.fm + 每日推荐**）。
 
-通过 Telegram 聊天窗口即可完成全平台音乐入库与订阅管理、Navidrome/Plex 双端账号绑定、Last.fm 播放记录同步、每日推荐歌单生成以及防刷屏的运维告警。
+通过 Telegram 聊天窗口即可完成全平台音乐入库与订阅管理、歌单合并与导入、Navidrome/Plex 双端账号绑定、Last.fm 播放记录同步、每日推荐歌单生成以及防刷屏的运维告警。
 
 > **核心引擎项目**：本项目需配合 [wsdbb72/MusicOps](https://github.com/wsdbb72/MusicOps) 后端运行，所有入库任务均由 MusicOps 统一执行无损下载、最佳音质去重（`DSD > 24bit Hi-Res > 16bit CD > 有损`）与全量元数据/封面/带时间轴 LRC 歌词刮削。
+
+## 最新版本（v1.0.15）
+
+- **v1.0.15**：Apple Music Wrapper 登录与验证码请求超时调整为 130s，与 MusicOps 端 120s 超时对齐。
+- **v1.0.14**：Apple Music 登录优先展示后端返回的真实 2FA 验证提示，区分双重认证与短信验证码，不再使用写死的固定文案。
+- **v1.0.13**：新增管理员 Apple Music 授权管理 `/am_auth`（状态面板、Wrapper 登录与 APK 上传、Cookie 刷新）；Cookie/Wrapper 失效告警附带刷新按钮，敏感消息收到后立即撤回。
+- **v1.0.12**：精简用户文案，增强搜索候选展示（年份/时长/区服/曲目样例），新增 Apple Music 美/日区排行榜订阅，歌单缺失曲目后台补齐后按原顺序回填。
+- **v1.0.11**：重构交互式 `/merge`（本地歌单多选合并、在线歌单与本地歌单合并），加固权限校验与防重复点击。
+- **v1.0.10**：支持 Apple Music 公开歌单本地解析并修复链接识别、推荐曲目混入过滤、多区参数保留与不完整回退。
+
+> 版本号与发版规则见 [VERSIONING.md](VERSIONING.md)（小版本逢 100 进位，如 `1.0.99 -> 1.1.0`）。
 
 ## 核心特性
 
 ### 1. 音乐入库与订阅（`/sub`）
-- **Qobuz 直下（`/download 歌手 歌名`）**：直接从 Qobuz 拉取无损 / Hi-Res FLAC 并发送到当前 Telegram 对话，不入库；`/download` 不带参数时进入交互检索，多条候选点选后发送到当前对话。
-- **嵌套式 `/sub` 菜单 & 权限隔离**：主菜单保持清爽 3 排入口，点击「管理订阅」后才展开列表；管理员（`ADMIN_TG_ID`）可查看、刷新和管理全部订阅，普通用户仅操作自己的订阅。
-- **⚡ 一键刷新全部订阅**：在「管理订阅」中一键后台异步触发全部订阅检查，新发现的专辑/曲目自动入队去重与刮削。
-- **全平台歌单 / 专辑 / 单曲链接直达**：支持网易云音乐、QQ 音乐、汽水音乐（含短链）、酷我、酷狗、Apple Music、YouTube Music、Spotify、Qobuz、Deezer。
-- **歌手权威目录订阅（MusicBrainz）**：按歌手名搜索并展示候选，拉取正规专辑与 EP 目录（自动过滤杂烩合辑/混音），支持单次入库或周期订阅。
-- **三源专辑搜索 & 跨地区智能去重**：融合 iTunes + Deezer + MusicBrainz，自动补齐发行年份；合并跨地区与罗马音别名的同曲目数重复版本，同时保留普通版/豪华版等实质曲目数差异供选择。
-- **🎵 单曲多版本搜索**：搜出同一首歌在不同专辑/版本中的候选，支持连续点选 **「仅入库此单曲」** 或 **「入库所属全专辑」**。
+
+- **Qobuz 直下（`/download 歌手 歌名`）**：直接从 Qobuz 拉取无损 / Hi-Res FLAC 并发送到当前 Telegram 对话，不入库；不带参数时进入交互检索，多条候选点选后发送到当前对话。
+- **嵌套式菜单与权限隔离**：`/sub`（别名 `/subscribe`、`/订阅`）主菜单保持清爽入口，点击管理订阅后才展开列表；管理员（`ADMIN_TG_ID`）可查看、刷新和管理全部订阅，普通用户仅操作自己的订阅。
+- **⚡ 一键刷新全部订阅**：在订阅管理中一键后台异步检查全部订阅，新内容自动入库。
+- **全平台链接直达**：支持网易云音乐、QQ 音乐、汽水音乐（含短链）、酷我、酷狗、咪咕、Apple Music、YouTube Music、Spotify、Qobuz、Deezer 的歌单 / 专辑 / 单曲链接。
+- **歌手权威目录订阅（MusicBrainz）**：`/sub artist 歌手` 搜索并展示候选，拉取正规专辑与 EP 目录（自动过滤杂烩合辑/混音），支持单次入库或周期订阅。
+- **三源专辑搜索 & 智能去重**：`/sub album 歌手 - 专辑 [年份]` 融合 iTunes + Deezer + MusicBrainz，自动补齐发行年份；合并跨地区与罗马音别名的同曲目数重复版本，保留普通版/豪华版等实质差异供选择。候选会展示后端返回的年份、曲目数、时长、区服、代表作/曲目样例等信息。
+- **🎵 单曲多版本搜索**：搜出同一首歌在不同专辑/版本中的候选，支持连续点选「仅入库单曲」或「入库全专辑」。
 - **🏆 Apple Music 排行榜订阅**：`/sub chart 美区` / `/sub chart 日区 [数量]`（或 `/sub once chart 美区`），也可在 `/sub` 菜单一键订阅美/日区热门专辑榜。
-- **📂 歌单后台按原顺序回填**：缺失曲目后台补齐后会自动按原顺序加入歌单。
-- **🔐 管理员 Apple Music 授权管理（`/am_auth`，别名 `/apple_auth`）**：仅管理员私聊可用，查看 Cookie / Wrapper / ALAC 状态，按按钮完成 Apple ID 短信登录、Cookie 文本或文件刷新；失效告警自动附带刷新按钮，敏感消息收到后立即撤回。
+- **📂 歌单导入与按原顺序回填**：直接发送歌单链接或使用 `/import`（别名 `/歌单`），支持覆盖原歌单或生成新歌单（单次最多 20000 首）；缺失曲目可提交后台入库，补齐后按原顺序加入歌单。
+- **🔀 歌单合并（`/merge`，别名 `/合并`）**：发送 `/merge` 进入交互菜单，可多选已有 Navidrome 歌单合并，或将在线歌单与本地歌单合并，支持合并进目标歌单或另存新歌单；也支持快捷命令 `/merge 新歌单名 | 来源1 | 来源2`、`/merge 链接1 链接2`。结果去重保序，缺失的在线来源可一键走 `/sub` 补齐，并防止重复点击。
+- **🔐 管理员 Apple Music 授权管理（`/am_auth`，别名 `/apple_auth`）**：仅管理员私聊可用：
+  - 状态面板展示 Cookie 有效状态/区服，以及 Wrapper / ALAC 是否启用、APK 是否缺失、登录是否就绪，提供「刷新 Wrapper 登录」「刷新 Cookie」「重新检测」「取消」按钮。
+  - 刷新 Wrapper 登录对接 MusicOps 内置 `wrapper-v2`：按提示私聊发送 Apple ID 邮箱与密码，选择验证手机号并回复 6 位验证码；双重认证与短信验证码提示优先展示后端返回的真实文案。
+  - 支持上传 Apple Music Wrapper APK（可直接发送 `.apk` 文件）；APK 仅持久化到服务器配置卷，不随仓库或镜像分发。
+  - 支持发送 `music.apple.com_cookies.json` / `.txt` 文件或粘贴 Cookie 文本刷新凭据，并返回区服与订阅状态。
+  - Wrapper 登录/验证码请求超时为 130s（对应 MusicOps 端 120s 超时）；账号密码、验证码、Cookie 等敏感消息收到后立即撤回，登录流程 10 分钟超时自动取消。
+  - Cookie / Wrapper 失效告警自动附带「刷新 Wrapper 登录」「刷新 Cookie」按钮，便于管理员直接从告警处理。
 
-> 版本号与发版规则见 [VERSIONING.md](VERSIONING.md)（小版本逢 100 进位，如 `1.0.99 -> 1.1.0`）。
+### 2. 常用命令
 
-### 2. Navidrome / Plex / Last.fm 全栈集成（`integrations/`）
+| 命令 | 说明 |
+| --- | --- |
+| `/sub`、`/subscribe`、`/订阅` | 打开入库与订阅中心，支持歌单/专辑/单曲、歌手目录与 Apple Music 榜单订阅 |
+| `/download [歌手 歌名]` | Qobuz 无损直下到当前对话（不入库），不带参数进入交互检索 |
+| `/merge`、`/合并` | 交互式合并已有歌单或在线歌单 + 本地歌单 |
+| `/import`、`/歌单` | 查看歌单导入说明，直接发送歌单链接即可导入 |
+| `/daily` | 查看每日推荐歌单 |
+| `/sync` | 双端收藏与个人歌单同步状态 |
+| `/find 歌名或歌手` | 查歌并打开 Navidrome / Plex 双端入口 |
+| `/status`、`/bindstatus` | 查看账号绑定状态 |
+| `/stats` | 查看过去 24 小时收听统计 |
+| `/services` | 查看服务地址与使用指南 |
+| `/lastfm` | 绑定 Last.fm、同步听歌记录与查看榜单 |
+| `/unbind`、`/解绑` | 解绑 Navidrome 或 Plex 账号 |
+| `/cancel` | 取消当前输入或操作 |
+| `/am_auth`、`/apple_auth` | 管理员私聊专用：Apple Music 授权状态与刷新 |
+
+### 3. Navidrome / Plex / Last.fm 全栈集成（`integrations/`）
+
 - `integrations/account_service.py`：Navidrome 账号自助注册、登录与统一网关服务。
 - `integrations/bindings.py`：Plex 官方授权绑定、音乐库邀请与状态同步。
 - `integrations/lastfm_bridge.py`：Last.fm 播放记录（Scrobble）自动同步桥接。
 - `integrations/daily.py`：基于 Last.fm 与曲库的每日推荐歌单自动生成。
-- `integrations/activity.py`：活动统计与告警防抖（6 小时同类告警冷却 + 单用户 `TimeoutError` 连续 3 次防抖）。
+- `integrations/activity.py`：活动统计与告警防抖（6 小时同类告警冷却 + 单用户 `TimeoutError` 连续 3 次防抖），支持 Apple Music 失效告警按钮与恢复投递。
 
 ## 环境变量配置
 

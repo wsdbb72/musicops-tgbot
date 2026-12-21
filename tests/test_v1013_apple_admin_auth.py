@@ -85,9 +85,11 @@ def test_bridge_apple_admin_methods_paths_and_payloads(monkeypatch):
     import musicops_bridge as mb
 
     calls = []
+    timeouts = {}
 
     def fake_v1(path, payload=None, method=None, timeout=60):
         calls.append((path, payload))
+        timeouts[path] = timeout
         return {'ok': True}
 
     monkeypatch.setattr(mb, '_v1', fake_v1)
@@ -106,6 +108,8 @@ def test_bridge_apple_admin_methods_paths_and_payloads(monkeypatch):
         ('/api/applemusic/wrapper/login/cancel', {'session_id': 'sess-1'}),
         ('/api/applemusic/cookies/refresh', {'content': 'cookie-text', 'format': 'json'}),
     ]
+    assert timeouts['/api/applemusic/wrapper/login/start'] == 130
+    assert timeouts['/api/applemusic/wrapper/login/verify'] == 130
 
 
 def test_bridge_upload_wrapper_apk_multipart(monkeypatch):

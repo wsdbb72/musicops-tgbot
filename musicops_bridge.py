@@ -3483,7 +3483,7 @@ def start_apple_music_wrapper_login(email, password, prefer_sms=True):
         'email': str(email or ''),
         'password': str(password or ''),
         'prefer_sms': bool(prefer_sms),
-    })
+    }, timeout=130)
 
 
 def select_apple_music_wrapper_phone(session_id, phone_id):
@@ -3499,7 +3499,7 @@ def verify_apple_music_wrapper_login(session_id, code):
     return _v1('/api/applemusic/wrapper/login/verify', {
         'session_id': str(session_id or ''),
         'code': str(code or '').strip(),
-    })
+    }, timeout=130)
 
 
 def cancel_apple_music_wrapper_login(session_id):

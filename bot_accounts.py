@@ -681,16 +681,20 @@ class AccountUI:
         low = str(state or '').strip().lower()
         if low in ('awaiting_phone_selection', 'phone_selection', 'select_phone', 'awaiting_phone', 'choose_phone'):
             return 'phone'
-        if low in ('awaiting_sms_code', 'awaiting_code', 'sms_code', 'awaiting_sms', 'awaiting_verification', 'sms'):
+        if low in ('awaiting_sms_code', 'sms_code', 'awaiting_sms', 'sms'):
             return 'sms'
+        if low in ('awaiting_code', 'awaiting_two_factor', 'two_factor', 'two_factor_code', '2fa', 'challenge', 'awaiting_verification', 'verification', 'code'):
+            return 'two_factor'
         if low in ('authenticated', 'success', 'logged_in', 'ready', 'complete', 'completed', 'ok', 'done', 'active'):
             return 'authenticated'
         if low in ('failed', 'error', 'cancelled', 'canceled', 'invalid', 'expired'):
             return 'failed'
         if 'phone' in low and ('await' in low or 'select' in low):
             return 'phone'
-        if 'sms' in low or ('code' in low and 'await' in low):
+        if 'sms' in low and 'verification' not in low:
             return 'sms'
+        if 'two_factor' in low or '2fa' in low or ('code' in low and 'await' in low) or 'verification' in low:
+            return 'two_factor'
         if 'auth' in low and ('success' in low or 'ready' in low):
             return 'authenticated'
         if has_phones:
@@ -702,10 +706,20 @@ class AccountUI:
                 if res.get('authenticated') is True or res.get('alac_ready') is True or res.get('success') is True:
                     return 'authenticated'
             if session_id:
-                return 'sms'
+                return 'two_factor'
             if isinstance(res, dict) and res.get('ok') is True:
                 return 'authenticated'
         return low or 'failed'
+
+    def _am_backend_message(self, res, src=None):
+        for item in (res, src):
+            if not isinstance(item, dict):
+                continue
+            for key in ('message', 'msg'):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    return self._am_reason(val)
+        return ''
 
     def _am_status_text(self, res):
         cookie = self._am_section(res, 'cookie', 'cookies', 'cookie_status')
@@ -734,7 +748,7 @@ class AccountUI:
         if enabled is None:
             enabled = self._am_as_bool(self._am_find(wrapper, 'enabled', 'is_enabled', 'available', 'supported', 'configured'))
         if enabled is None:
-            enabled = self._am_as_bool(self._am_find(res, 'wrapper_enabled', 'apple_music_wrapper_enabled', 'alac_enabled'))
+            enabled = self._am_as_bool(self._am_find(res, 'wrapper_enabled', 'apple_music_wrapper_enabled', 'alac_enabled', 'wrapper_configured', 'configured'))
         state_txt = str(
             self._am_find(wrapper, 'state', 'status', 'login_state', 'wrapper_state')
             or self._am_find(res, 'wrapper_state', 'wrapper_status', 'alac_status')
@@ -757,7 +771,7 @@ class AccountUI:
         )
         apk_val = self._am_find(wrapper, 'apk_uploaded', 'apk_present', 'has_apk', 'apk_exists', 'apk_ready', 'apk_installed')
         if apk_val is None:
-            apk_val = self._am_find(res, 'wrapper_apk_uploaded', 'wrapper_apk_present', 'wrapper_has_apk', 'wrapper_apk_exists', 'apk_uploaded', 'apk_present', 'has_apk', 'apk_exists')
+            apk_val = self._am_find(res, 'wrapper_apk_uploaded', 'wrapper_apk_present', 'wrapper_has_apk', 'wrapper_apk_exists', 'apk_uploaded', 'apk_present', 'has_apk', 'apk_exists', 'apk_ready', 'wrapper_apk_ready')
         apk_ok = self._am_as_bool(apk_val) if apk_val is not None else None
         logged = self._am_as_bool(self._am_find(wrapper, 'logged_in', 'authenticated', 'authorized', 'login_ok', 'alac_ready', 'ready', 'session_active'))
         if logged is None:
@@ -768,7 +782,7 @@ class AccountUI:
         if enabled is False or state_txt in ('disabled', 'not_enabled', 'off', 'unavailable'):
             wrapper_line = '🎛 Wrapper / ALAC：未启用'
         elif apk_missing or apk_ok is False or state_txt in ('missing_apk', 'apk_missing', 'no_apk', 'apk_not_found'):
-            wrapper_line = '🎛 Wrapper / ALAC：缺少 APK'
+            wrapper_line = '🎛 Wrapper / ALAC：缺少 APK（请上传 Apple Music 3.6.0-beta build 1109 x86_64 APK/APKM）'
         elif logged is True or state_txt in ('ready', 'authenticated', 'logged_in', 'ok', 'active'):
             wrapper_line = '🎛 Wrapper / ALAC：已就绪'
         else:
@@ -808,13 +822,19 @@ class AccountUI:
             kb = [[{'text': p['label'], 'callback_data': f'acct:amauth:phone:{idx}'}] for idx, p in enumerate(phones)]
             kb.append([{'text': '❌ 取消', 'callback_data': 'acct:amauth:cancel'}])
             self.send(uid, '请选择验证手机号：', keyboard=kb)
-        elif normalized == 'sms':
+        elif normalized in ('sms', 'two_factor'):
             if not session_id:
                 self._am_abort_flow(uid, call_cancel=True)
                 self.send(uid, '❌ 登录失败：未获取到登录会话，请稍后重试。')
                 return
             self._am_put_flow(uid, 'wrapper_sms', session_id=session_id)
-            self.send(uid, '短信验证码已发送，请直接回复 6 位验证码。')
+            backend_message = self._am_backend_message(res, src)
+            if backend_message:
+                self.send(uid, backend_message)
+            elif normalized == 'sms':
+                self.send(uid, '短信验证码已发送，请直接回复 6 位验证码。')
+            else:
+                self.send(uid, 'Apple 已触发双重认证，请查看受信任设备弹窗或短信验证码，回复 6 位验证码。')
         elif normalized == 'authenticated':
             self._am_clear_flow(uid)
             self.send(uid, '✅ 登录成功，ALAC 已就绪。')

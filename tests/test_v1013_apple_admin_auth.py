@@ -282,7 +282,7 @@ def test_am_auth_wrapper_multi_phone_selection_and_masked_labels(tmp_path, monke
     ui.handle_callback({'id': 'cb2', 'data': phone_cb, 'from': {'id': ADMIN},
                         'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
     assert selects == [('s2', 'p1')]
-    assert '短信验证码已发送' in sent[-1][0][1]
+    assert '双重认证' in sent[-1][0][1] and '短信验证码已发送' not in sent[-1][0][1]
     ui.handle_message(_msg(ADMIN, '654321', message_id=32))
     assert verifies == [('s2', '654321')]
 
@@ -346,10 +346,49 @@ def test_am_auth_wrapper_failure_responses_clear_state(tmp_path, monkeypatch):
     ui.handle_callback({'id': 'cb2', 'data': 'acct:amauth:login', 'from': {'id': ADMIN},
                         'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
     ui.handle_message(_msg(ADMIN, 'f@example.com pw', message_id=52))
-    assert 'awaiting' not in sent[-1][0][1] and '短信验证码已发送' in sent[-1][0][1]
+    assert 'awaiting' not in sent[-1][0][1] and '双重认证' in sent[-1][0][1]
+    assert '短信验证码已发送' not in sent[-1][0][1]
     ui.handle_message(_msg(ADMIN, '000000', message_id=53))
     assert '登录失败' in sent[-1][0][1] and '验证码错误' in sent[-1][0][1]
     assert ui.state.get('amflow:' + str(ADMIN)) is None
+
+
+def test_am_auth_prefers_backend_message_for_two_factor_and_sms(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    ui, ba, sent, _ = _make_ui(tmp_path)
+    monkeypatch.setattr(mb, 'cancel_apple_music_wrapper_login', lambda session_id: {'ok': True})
+
+    # two_factor 状态：展示真实后端文案，不伪造“短信已发送”
+    expected = 'Apple 已触发双重认证，请查看受信任设备弹窗或短信验证码，回复 6 位验证码'
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login',
+                        lambda email, password, prefer_sms=True: {
+                            'state': 'awaiting_code', 'session_id': 's7', 'message': expected,
+                        })
+    ui.handle_callback({'id': 'cb1', 'data': 'acct:amauth:login', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    ui.handle_message(_msg(ADMIN, 'g@example.com pw', message_id=54))
+    assert sent[-1][0][1] == expected
+    assert ui.state.get('amflow:' + str(ADMIN)).get('step') == 'wrapper_sms'
+
+    # 裸 two_factor 状态也进入验证码流程
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login',
+                        lambda email, password, prefer_sms=True: {'state': 'two_factor', 'session_id': 's8'})
+    ui.handle_callback({'id': 'cb2', 'data': 'acct:amauth:login', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    ui.handle_message(_msg(ADMIN, 'h@example.com pw', message_id=55))
+    assert '双重认证' in sent[-1][0][1] and '短信验证码已发送' not in sent[-1][0][1]
+
+    # SMS 状态优先展示后端 message
+    custom = '短信验证码已发送至 +86 ***1234，请回复 6 位验证码'
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login',
+                        lambda email, password, prefer_sms=True: {
+                            'state': 'awaiting_sms_code', 'session_id': 's9', 'message': custom,
+                        })
+    ui.handle_callback({'id': 'cb3', 'data': 'acct:amauth:login', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    ui.handle_message(_msg(ADMIN, 'i@example.com pw', message_id=56))
+    assert sent[-1][0][1] == custom
 
 
 # ── 4. Cookie 文本/文件刷新与 APK 上传 ────────────────────────────────────

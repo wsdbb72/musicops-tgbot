@@ -3472,6 +3472,94 @@ def qobuz_direct_search(query: str, limit: int = 6) -> list:
     return list((body or {}).get('items') or [])
 
 
+def get_apple_music_wrapper_status():
+    """查询 Apple Music Wrapper / ALAC 与 Cookie 当前状态。"""
+    return _v1('/api/applemusic/wrapper/status')
+
+
+def start_apple_music_wrapper_login(email, password, prefer_sms=True):
+    """发起 Apple Music Wrapper 登录，默认优先短信验证码。"""
+    return _v1('/api/applemusic/wrapper/login/start', {
+        'email': str(email or ''),
+        'password': str(password or ''),
+        'prefer_sms': bool(prefer_sms),
+    })
+
+
+def select_apple_music_wrapper_phone(session_id, phone_id):
+    """在 Wrapper 登录会话中选择接收短信验证码的手机号。"""
+    return _v1('/api/applemusic/wrapper/login/select-phone', {
+        'session_id': str(session_id or ''),
+        'phone_id': str(phone_id or ''),
+    })
+
+
+def verify_apple_music_wrapper_login(session_id, code):
+    """提交短信验证码完成 Wrapper 登录。"""
+    return _v1('/api/applemusic/wrapper/login/verify', {
+        'session_id': str(session_id or ''),
+        'code': str(code or '').strip(),
+    })
+
+
+def cancel_apple_music_wrapper_login(session_id):
+    """取消当前 Wrapper 登录会话。"""
+    return _v1('/api/applemusic/wrapper/login/cancel', {
+        'session_id': str(session_id or ''),
+    })
+
+
+def refresh_apple_music_cookies(content, fmt='auto'):
+    """使用 Cookie 文本刷新 Apple Music 凭据。"""
+    return _v1('/api/applemusic/cookies/refresh', {
+        'content': str(content or ''),
+        'format': str(fmt or 'auto'),
+    })
+
+
+def upload_apple_music_wrapper_apk(filename, file_bytes):
+    """上传 Apple Music Wrapper APK（multipart/form-data，字段名 file）。"""
+    raw_bytes = bytes(file_bytes or b'')
+    safe_name = os.path.basename(str(filename or 'wrapper.apk')).replace('\r', '').replace('\n', '').replace('"', '_') or 'wrapper.apk'
+    boundary = '----MusicOpsBoundary' + uuid.uuid4().hex
+    head = (
+        f'--{boundary}\r\n'
+        f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+        'Content-Type: application/vnd.android.package-archive\r\n\r\n'
+    ).encode('utf-8')
+    tail = f'\r\n--{boundary}--\r\n'.encode('ascii')
+    body_bytes = head + raw_bytes + tail
+    headers = {
+        'Authorization': _auth(),
+        'Accept': 'application/json',
+        'Content-Type': f'multipart/form-data; boundary={boundary}',
+        'Content-Length': str(len(body_bytes)),
+    }
+    req = urllib.request.Request(
+        _resolve_base_url() + '/api/applemusic/wrapper/apk',
+        data=body_bytes,
+        headers=headers,
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            raw = resp.read().decode('utf-8', 'replace')
+            body = json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode('utf-8', 'replace')
+        try:
+            body = json.loads(raw)
+            msg = body.get('error') or body.get('message') or body.get('code') or f'HTTP {e.code}'
+        except Exception:
+            msg = f'HTTP {e.code}'
+        raise MusicOpsError(f'MusicOps 返回错误：{msg}')
+    except Exception as e:
+        raise MusicOpsError(f'MusicOps 服务不可达：{e}')
+    if isinstance(body, dict) and body.get('ok') is False:
+        raise MusicOpsError(body.get('error') or body.get('message') or body.get('code') or 'MusicOps 返回失败')
+    return body
+
+
 def _read_tg_bot_token() -> str:
     for env_key in ('MUSIC_TELEGRAM_TOKEN', 'TG_TOKEN', 'TELEGRAM_BOT_TOKEN'):
         env_tok = os.environ.get(env_key, '').strip()

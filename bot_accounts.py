@@ -388,6 +388,730 @@ class AccountUI:
                   keyboard=[[{'text':'私聊绑定账号','url':'https://t.me/'+self.bot_username+'?start=bind'}]])
     def error(self, chat_id, result):
         self.send(chat_id, self.esc(_friendly_error_text(result)), keyboard=[[{'text':'查看账号状态','callback_data':'acct:status'}]])
+    # ── Apple Music 管理员授权管理（/am_auth） ────────────────────────────
+    _AM_FLOW_PREFIX = 'amflow:'
+    _AM_FLOW_TTL = 600
+    _AM_BUTTONS = [
+        [{'text': '🔄 刷新 Wrapper 登录', 'callback_data': 'acct:amauth:login'}],
+        [{'text': '🍪 刷新 Cookie', 'callback_data': 'acct:amauth:cookie'}],
+        [
+            {'text': '📊 重新检测', 'callback_data': 'acct:amauth:status'},
+            {'text': '❌ 取消', 'callback_data': 'acct:amauth:cancel'},
+        ],
+    ]
+
+    def _am_bridge(self):
+        import musicops_bridge
+        return musicops_bridge
+
+    @staticmethod
+    def _am_reason(value, fallback='请稍后重试'):
+        if isinstance(value, dict):
+            for key in ('error', 'message', 'reason', 'detail', 'description'):
+                val = value.get(key)
+                if isinstance(val, str) and val.strip():
+                    text = val.strip()
+                    if 'MusicOps 返回错误：' in text:
+                        text = text.split('MusicOps 返回错误：', 1)[1]
+                    return text[:200]
+            return fallback
+        text = str(value or '').strip()
+        if 'Traceback (most recent call last)' in text or '\n  File ' in text:
+            return fallback
+        if 'MusicOps 返回错误：' in text:
+            text = text.split('MusicOps 返回错误：', 1)[1]
+        return (text or fallback)[:200]
+
+    @staticmethod
+    def _am_as_bool(value):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in ('true', '1', 'yes', 'ok', 'valid', 'active', 'authenticated', 'ready', 'enabled', 'logged_in'):
+                return True
+            if low in ('false', '0', 'no', 'invalid', 'expired', 'failed', 'disabled', 'missing', 'not_logged_in', 'unauthenticated', 'off', 'none'):
+                return False
+        return None
+
+    def _am_find(self, obj, *keys):
+        if not isinstance(obj, dict):
+            return None
+        sources = [obj]
+        for nest in ('data', 'result', 'payload'):
+            val = obj.get(nest)
+            if isinstance(val, dict):
+                sources.append(val)
+        for src in sources:
+            for key in keys:
+                if key in src:
+                    val = src[key]
+                    if val is not None and val != '' and val != [] and val != {}:
+                        return val
+        return None
+
+    def _am_find_deep(self, obj, keys):
+        if not isinstance(obj, dict):
+            return None
+        queue = [obj]
+        seen = 0
+        while queue and seen < 200:
+            cur = queue.pop(0)
+            seen += 1
+            for key in keys:
+                if key in cur and cur[key] not in (None, '', [], {}):
+                    return cur[key]
+            for val in cur.values():
+                if isinstance(val, dict):
+                    queue.append(val)
+        return None
+
+    def _am_section(self, res, *names):
+        if not isinstance(res, dict):
+            return {}
+        sources = [res]
+        for nest in ('data', 'result', 'payload'):
+            val = res.get(nest)
+            if isinstance(val, dict):
+                sources.append(val)
+        for src in sources:
+            for name in names:
+                val = src.get(name)
+                if isinstance(val, dict):
+                    return val
+        return {}
+
+    def _am_flow_key(self, uid):
+        return self._AM_FLOW_PREFIX + str(uid)
+
+    def _am_has_flow(self, uid):
+        val = self.state.get(self._am_flow_key(uid), allow_expired=True)
+        return isinstance(val, dict)
+
+    def _am_clear_flow(self, uid):
+        self.state.remove(self._am_flow_key(uid))
+
+    def _am_abort_flow(self, uid, notify=False, call_cancel=True):
+        flow = self.state.get(self._am_flow_key(uid), allow_expired=True)
+        self._am_clear_flow(uid)
+        sid = str(flow.get('session_id') or '') if isinstance(flow, dict) else ''
+        if call_cancel and sid:
+            try:
+                self._am_bridge().cancel_apple_music_wrapper_login(sid)
+            except Exception:
+                pass
+        if notify:
+            self.send(uid, '✅ 已取消。')
+
+    def _am_put_flow(self, uid, step, **data):
+        payload = {'step': step, 'until': time.time() + self._AM_FLOW_TTL}
+        payload.update(data)
+        self.state.put(self._am_flow_key(uid), payload, ttl=self._AM_FLOW_TTL)
+
+    def _am_active_flow(self, uid):
+        flow = self.state.get(self._am_flow_key(uid), allow_expired=True)
+        if not isinstance(flow, dict):
+            return None
+        try:
+            expired = time.time() > float(flow.get('until') or 0)
+        except (TypeError, ValueError):
+            expired = True
+        if expired:
+            self._am_abort_flow(uid, call_cancel=True)
+            self.send(uid, '本次操作已超时，请重新 /am_auth。')
+            return None
+        return flow
+
+    def _delete_sensitive_message(self, uid, msg):
+        if not isinstance(msg, dict):
+            return
+        mid = msg.get('message_id')
+        if mid in (None, ''):
+            return
+        try:
+            self.tg('deleteMessage', chat_id=uid, message_id=mid)
+        except Exception:
+            try:
+                self.tg('delete_message', chat_id=uid, message_id=mid)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _extract_document(msg):
+        if not isinstance(msg, dict):
+            return None
+        for key in ('document', 'file'):
+            val = msg.get(key)
+            if isinstance(val, dict):
+                return val
+        return None
+
+    def _download_tg_file(self, file_id):
+        token = ''
+        try:
+            token = self._am_bridge()._read_tg_bot_token() or ''
+        except Exception:
+            token = ''
+        if not token:
+            for env_key in ('MUSIC_TELEGRAM_TOKEN', 'TG_TOKEN', 'TELEGRAM_BOT_TOKEN'):
+                token = os.environ.get(env_key, '').strip()
+                if token:
+                    break
+        if not token:
+            raise RuntimeError('未配置 Telegram 文件下载')
+        info = self.tg('getFile', file_id=file_id)
+        result = info.get('result') if isinstance(info, dict) and isinstance(info.get('result'), dict) else info
+        file_path = ''
+        if isinstance(result, dict):
+            file_path = str(result.get('file_path') or '')
+        if not file_path and isinstance(info, dict):
+            file_path = str(info.get('file_path') or '')
+        if not file_path:
+            raise RuntimeError('未获取到文件路径')
+        resp = requests.get(
+            'https://api.telegram.org/file/bot' + token + '/' + file_path.lstrip('/'),
+            timeout=30,
+        )
+        raise_for_status = getattr(resp, 'raise_for_status', None)
+        if callable(raise_for_status):
+            raise_for_status()
+        return resp.content if hasattr(resp, 'content') else resp.read()
+
+    def _am_read_document_bytes(self, msg, doc):
+        for key in ('content', 'file_bytes', 'bytes', 'data', 'content_bytes'):
+            for src in (doc, msg if isinstance(msg, dict) else {}):
+                if isinstance(src, dict) and src.get(key) is not None:
+                    val = src.get(key)
+                    if isinstance(val, str):
+                        return val.encode('utf-8')
+                    if isinstance(val, (bytes, bytearray, memoryview)):
+                        return bytes(val)
+        for key in ('local_path', 'path', 'file_path'):
+            val = doc.get(key) if isinstance(doc, dict) else None
+            val = val if val is not None else (msg.get(key) if isinstance(msg, dict) else None)
+            if val and os.path.isfile(str(val)):
+                with open(str(val), 'rb') as fh:
+                    return fh.read()
+        file_id = ''
+        if isinstance(doc, dict):
+            file_id = str(doc.get('file_id') or '')
+        if not file_id and isinstance(msg, dict):
+            file_id = str(msg.get('file_id') or '')
+        if file_id:
+            return self._download_tg_file(file_id)
+        raise RuntimeError('未读取到文件内容')
+
+    def _am_read_document_text(self, msg, doc):
+        raw = self._am_read_document_bytes(msg, doc)
+        if isinstance(raw, str):
+            return raw
+        return bytes(raw or b'').decode('utf-8', 'replace')
+
+    @staticmethod
+    def _mask_phone(value):
+        text = str(value or '').strip()
+        if not text:
+            return '***'
+        if any(ch in text for ch in ('*', '•', '×')):
+            return text
+        digits = re.sub(r'\D', '', text)
+        if len(digits) <= 4:
+            return '*' * max(2, len(digits) - 1) + digits[-1:]
+        return ('+' if text.startswith('+') else '') + '*' * max(3, len(digits) - 4) + digits[-4:]
+
+    def _am_normalize_phones(self, raw):
+        items = []
+        if isinstance(raw, dict):
+            raw = list(raw.values())
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, dict):
+                    pid = item.get('id') or item.get('phone_id') or item.get('value') or item.get('number') or item.get('phone')
+                    if pid in (None, ''):
+                        continue
+                    label = (
+                        item.get('masked') or item.get('masked_phone') or item.get('display')
+                        or item.get('label') or item.get('phone') or item.get('number') or pid
+                    )
+                    items.append({'id': str(pid), 'label': self._mask_phone(label)})
+                elif item is not None and str(item).strip():
+                    val = str(item).strip()
+                    items.append({'id': val, 'label': self._mask_phone(val)})
+        return items
+
+    def _am_login_info(self, res):
+        sources = []
+        if isinstance(res, dict):
+            sources.append(res)
+            for nest in ('data', 'result', 'payload'):
+                val = res.get(nest)
+                if isinstance(val, dict):
+                    sources.append(val)
+        state = ''
+        session_id = ''
+        raw_phones = None
+        src = sources[0] if sources else {}
+        for item in sources:
+            if not state:
+                val = item.get('state') or item.get('next_state') or item.get('step') or item.get('status')
+                if isinstance(val, str):
+                    state = val.strip().lower()
+            if not session_id:
+                val = (
+                    item.get('session_id') or item.get('sessionId')
+                    or item.get('login_session_id') or item.get('login_id')
+                )
+                if val not in (None, ''):
+                    session_id = str(val)
+            if raw_phones is None:
+                val = (
+                    item.get('phones') or item.get('phone_numbers') or item.get('phone_options')
+                    or item.get('phone_list') or item.get('available_phones') or item.get('phone_candidates')
+                    or item.get('candidates') or item.get('numbers') or item.get('items')
+                )
+                if val:
+                    raw_phones = val
+                    src = item
+        normalized = self._am_normalize_login_state(state, res, bool(raw_phones), session_id)
+        return normalized, session_id, raw_phones, src
+
+    def _am_normalize_login_state(self, state, res, has_phones, session_id):
+        low = str(state or '').strip().lower()
+        if low in ('awaiting_phone_selection', 'phone_selection', 'select_phone', 'awaiting_phone', 'choose_phone'):
+            return 'phone'
+        if low in ('awaiting_sms_code', 'awaiting_code', 'sms_code', 'awaiting_sms', 'awaiting_verification', 'sms'):
+            return 'sms'
+        if low in ('authenticated', 'success', 'logged_in', 'ready', 'complete', 'completed', 'ok', 'done', 'active'):
+            return 'authenticated'
+        if low in ('failed', 'error', 'cancelled', 'canceled', 'invalid', 'expired'):
+            return 'failed'
+        if 'phone' in low and ('await' in low or 'select' in low):
+            return 'phone'
+        if 'sms' in low or ('code' in low and 'await' in low):
+            return 'sms'
+        if 'auth' in low and ('success' in low or 'ready' in low):
+            return 'authenticated'
+        if has_phones:
+            return 'phone'
+        if not low:
+            if isinstance(res, dict):
+                if res.get('ok') is False or res.get('success') is False:
+                    return 'failed'
+                if res.get('authenticated') is True or res.get('alac_ready') is True or res.get('success') is True:
+                    return 'authenticated'
+            if session_id:
+                return 'sms'
+            if isinstance(res, dict) and res.get('ok') is True:
+                return 'authenticated'
+        return low or 'failed'
+
+    def _am_status_text(self, res):
+        cookie = self._am_section(res, 'cookie', 'cookies', 'cookie_status')
+        wrapper = self._am_section(res, 'wrapper', 'apple_music_wrapper', 'applemusic')
+        alac = self._am_section(res, 'alac')
+        cookie_valid = self._am_find(cookie, 'valid', 'is_valid', 'ok', 'available', 'authenticated', 'logged_in', 'status', 'state')
+        if cookie_valid is None:
+            cookie_valid = self._am_find(res, 'cookie_valid', 'cookies_valid', 'cookie_ok', 'apple_music_cookie_valid', 'cookie_status', 'cookie_state')
+        cookie_ok = self._am_as_bool(cookie_valid)
+        region = (
+            self._am_find(cookie, 'region', 'storefront', 'area', 'country', 'zone', 'sf')
+            or self._am_find(res, 'cookie_region', 'cookie_storefront', 'storefront', 'region', 'area', 'country', 'zone', 'sf')
+            or ''
+        )
+        if cookie_ok is True:
+            cookie_line = '🍪 Cookie：有效' + (f'（{self.esc(region)}）' if region else '')
+        elif cookie_ok is False:
+            cookie_line = '🍪 Cookie：失效' + (f'（{self.esc(region)}）' if region else '')
+        else:
+            cookie_line = '🍪 Cookie：未知' + (f'（{self.esc(region)}）' if region else '')
+
+        raw_wrapper = self._am_find(res, 'wrapper')
+        enabled = None
+        if isinstance(raw_wrapper, bool):
+            enabled = raw_wrapper
+        if enabled is None:
+            enabled = self._am_as_bool(self._am_find(wrapper, 'enabled', 'is_enabled', 'available', 'supported', 'configured'))
+        if enabled is None:
+            enabled = self._am_as_bool(self._am_find(res, 'wrapper_enabled', 'apple_music_wrapper_enabled', 'alac_enabled'))
+        state_txt = str(
+            self._am_find(wrapper, 'state', 'status', 'login_state', 'wrapper_state')
+            or self._am_find(res, 'wrapper_state', 'wrapper_status', 'alac_status')
+            or (raw_wrapper if isinstance(raw_wrapper, str) else '')
+            or ''
+        ).strip().lower()
+        if not state_txt and isinstance(res, dict):
+            top_state = str(res.get('status') or res.get('state') or '').strip().lower()
+            if top_state in (
+                'ready', 'authenticated', 'logged_in', 'ok', 'active', 'not_logged_in',
+                'unauthenticated', 'login_required', 'logged_out', 'expired', 'needs_login',
+                'missing_apk', 'apk_missing', 'no_apk', 'apk_not_found',
+                'disabled', 'not_enabled', 'off', 'unavailable',
+            ):
+                state_txt = top_state
+        apk_missing = (
+            self._am_as_bool(self._am_find(wrapper, 'apk_missing', 'missing_apk'))
+            or self._am_as_bool(self._am_find(res, 'wrapper_apk_missing', 'apk_missing'))
+            or state_txt in ('missing_apk', 'apk_missing', 'no_apk', 'apk_not_found')
+        )
+        apk_val = self._am_find(wrapper, 'apk_uploaded', 'apk_present', 'has_apk', 'apk_exists', 'apk_ready', 'apk_installed')
+        if apk_val is None:
+            apk_val = self._am_find(res, 'wrapper_apk_uploaded', 'wrapper_apk_present', 'wrapper_has_apk', 'wrapper_apk_exists', 'apk_uploaded', 'apk_present', 'has_apk', 'apk_exists')
+        apk_ok = self._am_as_bool(apk_val) if apk_val is not None else None
+        logged = self._am_as_bool(self._am_find(wrapper, 'logged_in', 'authenticated', 'authorized', 'login_ok', 'alac_ready', 'ready', 'session_active'))
+        if logged is None:
+            logged = self._am_as_bool(self._am_find(res, 'wrapper_logged_in', 'wrapper_authenticated', 'wrapper_ready', 'alac_ready', 'alac_available', 'alac_logged_in'))
+        if logged is None:
+            logged = self._am_as_bool(self._am_find(alac, 'ready', 'logged_in', 'authenticated', 'available', 'enabled'))
+
+        if enabled is False or state_txt in ('disabled', 'not_enabled', 'off', 'unavailable'):
+            wrapper_line = '🎛 Wrapper / ALAC：未启用'
+        elif apk_missing or apk_ok is False or state_txt in ('missing_apk', 'apk_missing', 'no_apk', 'apk_not_found'):
+            wrapper_line = '🎛 Wrapper / ALAC：缺少 APK'
+        elif logged is True or state_txt in ('ready', 'authenticated', 'logged_in', 'ok', 'active'):
+            wrapper_line = '🎛 Wrapper / ALAC：已就绪'
+        else:
+            wrapper_line = '🎛 Wrapper / ALAC：未登录'
+        return '🎵 Apple Music 授权状态\n' + cookie_line + '\n' + wrapper_line
+
+    def render_am_auth_status(self, uid):
+        try:
+            res = self._am_bridge().get_apple_music_wrapper_status()
+        except Exception as exc:
+            self.send(uid, '❌ 状态检测失败：' + self._am_reason(exc), keyboard=self._AM_BUTTONS)
+            return None
+        text = self._am_status_text(res)
+        self.send(uid, text, keyboard=self._AM_BUTTONS)
+        return res
+
+    def _am_begin_wrapper_login(self, uid):
+        self._am_abort_flow(uid, call_cancel=True)
+        self._am_put_flow(uid, 'wrapper_credentials')
+        self.send(uid, '请直接发送 Apple ID 邮箱与密码（两行或空格分隔），也可先发邮箱再发密码。\n\n/cancel 可取消。')
+
+    def _am_begin_cookie_refresh(self, uid):
+        self._am_abort_flow(uid, call_cancel=True)
+        self._am_put_flow(uid, 'cookie')
+        self.send(uid, '请直接发送 music.apple.com_cookies.json / .txt 文件，或粘贴 Cookie 文本。\n\n/cancel 可取消。')
+
+    def _am_handle_login_response(self, uid, res, fallback_sid=''):
+        normalized, session_id, raw_phones, src = self._am_login_info(res)
+        session_id = session_id or str(fallback_sid or '')
+        if normalized == 'phone':
+            phones = self._am_normalize_phones(raw_phones)
+            if not phones:
+                self._am_abort_flow(uid, call_cancel=True)
+                self.send(uid, '❌ 未获取到可选手机号，请稍后重试。')
+                return
+            self._am_put_flow(uid, 'wrapper_phone', session_id=session_id, phones=phones)
+            kb = [[{'text': p['label'], 'callback_data': f'acct:amauth:phone:{idx}'}] for idx, p in enumerate(phones)]
+            kb.append([{'text': '❌ 取消', 'callback_data': 'acct:amauth:cancel'}])
+            self.send(uid, '请选择验证手机号：', keyboard=kb)
+        elif normalized == 'sms':
+            if not session_id:
+                self._am_abort_flow(uid, call_cancel=True)
+                self.send(uid, '❌ 登录失败：未获取到登录会话，请稍后重试。')
+                return
+            self._am_put_flow(uid, 'wrapper_sms', session_id=session_id)
+            self.send(uid, '短信验证码已发送，请直接回复 6 位验证码。')
+        elif normalized == 'authenticated':
+            self._am_clear_flow(uid)
+            self.send(uid, '✅ 登录成功，ALAC 已就绪。')
+        else:
+            reason_val = self._am_find_deep(res, ('error', 'message', 'reason', 'detail', 'description'))
+            if reason_val is None and isinstance(src, dict) and any(k in src for k in ('error', 'message', 'reason', 'detail')):
+                reason_val = src
+            reason = self._am_reason(reason_val if reason_val is not None else (src if isinstance(src, dict) else res))
+            self._am_abort_flow(uid, call_cancel=True)
+            self.send(uid, '❌ 登录失败：' + reason)
+
+    def _am_submit_login(self, uid, email, password):
+        try:
+            res = self._am_bridge().start_apple_music_wrapper_login(email, password, prefer_sms=True)
+        except Exception as exc:
+            self._am_abort_flow(uid, call_cancel=True)
+            self.send(uid, '❌ 登录失败：' + self._am_reason(exc))
+            return
+        self._am_handle_login_response(uid, res)
+
+    def _am_verify_code(self, uid, flow, code):
+        session_id = str(flow.get('session_id') or '')
+        try:
+            res = self._am_bridge().verify_apple_music_wrapper_login(session_id, code)
+        except Exception as exc:
+            self._am_abort_flow(uid, call_cancel=True)
+            self.send(uid, '❌ 登录失败：' + self._am_reason(exc))
+            return
+        normalized, _, _, src = self._am_login_info(res)
+        self._am_clear_flow(uid)
+        if normalized == 'authenticated':
+            self.send(uid, '✅ 登录成功，ALAC 已就绪。')
+        else:
+            reason_val = self._am_find_deep(res, ('error', 'message', 'reason', 'detail', 'description'))
+            if reason_val is None and isinstance(src, dict) and any(k in src for k in ('error', 'message', 'reason', 'detail')):
+                reason_val = src
+            reason = self._am_reason(reason_val if reason_val is not None else (src if isinstance(src, dict) else res))
+            self.send(uid, '❌ 登录失败：' + reason)
+
+    @staticmethod
+    def _am_format_subscription(value):
+        if isinstance(value, bool):
+            return '已订阅' if value else '未订阅'
+        if isinstance(value, dict):
+            for key in ('active', 'subscribed', 'is_subscribed', 'valid'):
+                if key in value:
+                    flag = AccountUI._am_as_bool(value.get(key))
+                    if flag is not None:
+                        return '已订阅' if flag else '未订阅'
+            for key in ('status', 'state', 'plan', 'name', 'type'):
+                if value.get(key) not in (None, ''):
+                    return AccountUI._am_format_subscription(value.get(key))
+            return ''
+        text = str(value or '').strip()
+        if not text:
+            return ''
+        low = text.lower()
+        if low in ('active', 'valid', 'true', 'yes', 'subscribed', 'apple_music', 'apple music', 'ok'):
+            return '已订阅'
+        if low in ('inactive', 'invalid', 'false', 'no', 'expired', 'none', 'unsubscribed'):
+            return '未订阅'
+        return text[:40]
+
+    def _am_refresh_cookie_content(self, uid, content):
+        try:
+            res = self._am_bridge().refresh_apple_music_cookies(str(content or ''), fmt='auto')
+        except Exception as exc:
+            self._am_abort_flow(uid, call_cancel=True)
+            self.send(uid, '❌ Cookie 更新失败：' + self._am_reason(exc))
+            return
+        self._am_clear_flow(uid)
+        res = res if isinstance(res, dict) else {}
+        state_txt = str(self._am_find_deep(res, ('state', 'status')) or '').strip().lower()
+        valid = self._am_as_bool(self._am_find_deep(res, ('valid', 'is_valid', 'cookie_valid')))
+        if (res.get('ok') is False or res.get('success') is False
+                or valid is False
+                or state_txt in ('failed', 'error', 'invalid', 'expired')):
+            reason_val = self._am_find_deep(res, ('error', 'message', 'reason', 'detail', 'description'))
+            reason = self._am_reason(reason_val) if reason_val is not None else '请检查 Cookie 是否完整有效'
+            self.send(uid, '❌ Cookie 更新失败：' + reason)
+            return
+        region = self._am_find_deep(res, ('storefront', 'region', 'area', 'country', 'zone', 'sf'))
+        sub = self._am_find_deep(res, (
+            'subscription_status', 'subscription_active', 'has_subscription', 'is_subscribed',
+            'subscribed', 'subscription', 'plan',
+        ))
+        parts = []
+        if region not in (None, '', [], {}):
+            region_text = region.get('storefront') or region.get('region') or region.get('code') if isinstance(region, dict) else region
+            if region_text:
+                parts.append('区服：' + self.esc(region_text))
+        sub_text = self._am_format_subscription(sub) if sub is not None else ''
+        if sub_text:
+            parts.append('订阅：' + self.esc(sub_text))
+        text = '✅ Cookie 已更新' + ('（' + '，'.join(parts) + '）' if parts else '')
+        self.send(uid, text)
+
+    @staticmethod
+    def _am_looks_cookie_document(doc):
+        name = str((doc or {}).get('file_name') or (doc or {}).get('name') or '').lower()
+        if 'cookie' in name:
+            return True
+        if 'music.apple.com' in name and (name.endswith('.json') or name.endswith('.txt')):
+            return True
+        return False
+
+    @staticmethod
+    def _am_looks_cookie_text(raw):
+        text = str(raw or '')
+        if len(text) < 12:
+            return False
+        low = text.lower()
+        if 'music.apple.com' in low:
+            return True
+        if '# netscape http cookie file' in low:
+            return True
+        if '"cookies"' in low and (text.lstrip().startswith(('{', '['))):
+            return True
+        if re.search(r'(?m)^[^\t\r\n]+\t(?:TRUE|FALSE)\t', text):
+            return True
+        return False
+
+    def _am_upload_apk_document(self, uid, msg, doc):
+        filename = str(doc.get('file_name') or doc.get('name') or 'wrapper.apk')
+        try:
+            data = self._am_read_document_bytes(msg, doc)
+        except Exception as exc:
+            self.send(uid, '❌ APK 上传失败：' + self._am_reason(exc))
+            return
+        if not data:
+            self.send(uid, '❌ APK 文件为空，请重新发送。')
+            return
+        self.send(uid, '⏳ 正在上传 APK…')
+        try:
+            res = self._am_bridge().upload_apple_music_wrapper_apk(filename, data)
+        except Exception as exc:
+            self.send(uid, '❌ APK 上传失败：' + self._am_reason(exc))
+            return
+        if isinstance(res, dict) and res.get('ok') is False:
+            self.send(uid, '❌ APK 上传失败：' + self._am_reason(res))
+            return
+        self.send(uid, '✅ APK 已上传。')
+
+    def _am_parse_credentials(self, entered):
+        text = str(entered or '').strip()
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        email = ''
+        password = ''
+        if len(lines) >= 2:
+            email = lines[0]
+            password = lines[1]
+        else:
+            m = re.match(r'^\s*(\S+@\S+)\s+(.+)$', text, re.S)
+            if m:
+                email, password = m.group(1).strip(), m.group(2).strip()
+            else:
+                email = text.split()[0] if text else ''
+        email_ok = bool(re.fullmatch(r'[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+', email or ''))
+        return email if email_ok else '', password
+
+    def _handle_am_flow_message(self, uid, msg, entered, raw, flow, doc=None):
+        step = flow.get('step')
+        if step == 'cookie':
+            if doc:
+                name = str(doc.get('file_name') or doc.get('name') or '').lower()
+                if name.endswith('.apk') and not self._am_looks_cookie_document(doc):
+                    self._am_upload_apk_document(uid, msg, doc)
+                    return True
+                self._delete_sensitive_message(uid, msg)
+                try:
+                    content = self._am_read_document_text(msg, doc)
+                except Exception as exc:
+                    self.send(uid, '❌ 读取 Cookie 文件失败：' + self._am_reason(exc))
+                    return True
+                if not str(content or '').strip():
+                    self.send(uid, '未读取到 Cookie 内容，请重新发送或 /cancel 取消。')
+                    return True
+                self._am_refresh_cookie_content(uid, content)
+                return True
+            if raw:
+                self._delete_sensitive_message(uid, msg)
+                self._am_refresh_cookie_content(uid, raw)
+                return True
+            return True
+        if step in ('wrapper_credentials', 'wrapper_password'):
+            if doc:
+                if self._am_looks_cookie_document(doc):
+                    self._delete_sensitive_message(uid, msg)
+                    try:
+                        content = self._am_read_document_text(msg, doc)
+                    except Exception:
+                        content = ''
+                    if content:
+                        self._am_refresh_cookie_content(uid, content)
+                        return True
+                else:
+                    self._delete_sensitive_message(uid, msg)
+                self.send(uid, '请发送 Apple ID 邮箱与密码文本，或 /cancel 取消。')
+                return True
+            if not raw:
+                return True
+            self._delete_sensitive_message(uid, msg)
+            if step == 'wrapper_credentials':
+                email, password = self._am_parse_credentials(entered)
+                if not email:
+                    self.send(uid, '格式不正确，请发送 Apple ID 邮箱与密码（两行或空格分隔），也可先发邮箱再发密码。')
+                    return True
+                if not password:
+                    self._am_put_flow(uid, 'wrapper_password', email=email)
+                    self.send(uid, '请输入 Apple ID 密码。')
+                    return True
+                self._am_submit_login(uid, email, password)
+                return True
+            email = str(flow.get('email') or '')
+            password = entered.strip()
+            if not email:
+                self._am_put_flow(uid, 'wrapper_credentials')
+                self.send(uid, '请重新发送 Apple ID 邮箱与密码。')
+                return True
+            if not password:
+                self.send(uid, '请输入 Apple ID 密码。')
+                return True
+            self._am_submit_login(uid, email, password)
+            return True
+        if step == 'wrapper_sms':
+            if doc:
+                self._delete_sensitive_message(uid, msg)
+                self.send(uid, '请输入 6 位数字验证码，或 /cancel 取消。')
+                return True
+            if not raw:
+                return True
+            self._delete_sensitive_message(uid, msg)
+            code = raw.strip()
+            if not re.fullmatch(r'\d{6}', code):
+                self.send(uid, '请输入 6 位数字验证码。')
+                return True
+            self._am_verify_code(uid, flow, code)
+            return True
+        if step == 'wrapper_phone':
+            if doc:
+                self._delete_sensitive_message(uid, msg)
+                self.send(uid, '请点击上方按钮选择手机号，或 /cancel 取消。')
+                return True
+            if raw:
+                if re.fullmatch(r'\d{6}', raw.strip()):
+                    self._delete_sensitive_message(uid, msg)
+                self.send(uid, '请点击上方按钮选择手机号，或 /cancel 取消。')
+                return True
+            return True
+        return False
+
+    def _handle_am_callback(self, uid, action, cq, chat):
+        prefix = 'amauth:' if action.startswith('amauth:') else 'am_auth:'
+        rest = action[len(prefix):]
+        if rest in ('login', 'wrapper_login', 'wrapper'):
+            self._am_begin_wrapper_login(uid)
+            return True
+        if rest in ('cookie', 'refresh_cookie', 'refresh'):
+            self._am_begin_cookie_refresh(uid)
+            return True
+        if rest in ('status', 'check', 'refresh_status'):
+            self._am_abort_flow(uid, call_cancel=True)
+            self.render_am_auth_status(uid)
+            return True
+        if rest in ('cancel', 'cancel_all'):
+            self._am_abort_flow(uid, notify=True, call_cancel=True)
+            return True
+        if rest.startswith('phone:'):
+            idx_text = rest.split(':', 1)[1]
+            had_flow = self._am_has_flow(uid)
+            flow = self._am_active_flow(uid) if had_flow else None
+            if had_flow and not flow:
+                return True
+            if not flow or flow.get('step') != 'wrapper_phone':
+                self.send(uid, '该按钮已失效，请重新 /am_auth。')
+                return True
+            phones = flow.get('phones') or []
+            try:
+                idx = int(idx_text)
+            except (TypeError, ValueError):
+                idx = -1
+            if not (0 <= idx < len(phones)):
+                self.send(uid, '该手机号选项已失效，请重新 /am_auth。')
+                return True
+            session_id = str(flow.get('session_id') or '')
+            phone_id = str(phones[idx].get('id') or '')
+            try:
+                res = self._am_bridge().select_apple_music_wrapper_phone(session_id, phone_id)
+            except Exception as exc:
+                self._am_abort_flow(uid, call_cancel=True)
+                self.send(uid, '❌ 登录失败：' + self._am_reason(exc))
+                return True
+            self._am_handle_login_response(uid, res, fallback_sid=session_id)
+            return True
+        self.send(uid, '该按钮已失效，请重新 /am_auth。')
+        return True
+
     def clear(self, uid, tombstone=True):
         self.passwords.pop(uid, None)
         key = 'flow:' + str(uid)
@@ -527,12 +1251,25 @@ class AccountUI:
 
     def handle_message(self,msg):
         entered=msg.get('text') or '';raw=entered.strip();uid=(msg.get('from') or {}).get('id');chat=msg.get('chat') or {};chat_id=chat.get('id')
-        if not uid or not raw:return False
+        doc=self._extract_document(msg)
+        if not uid or (not raw and not doc):return False
         cmd=raw.split(None,1)[0].split('@')[0].lower() if raw.startswith('/') else ''
         args=raw.split(None,1)[1].strip().lower() if len(raw.split(None,1))>1 else ''
         commands={'/signup','/login','/unbind','/解绑','/sub','/subscribe','/订阅','/download','/status','/bindstatus','/cancel','/services','/daily','/start','/help','/menu','/find','/sync','/health','/stats','/lastfm','/import','/歌单','/merge','/合并'}
+        if cmd in ('/am_auth','/apple_auth'):
+            if chat.get('type','private')!='private':
+                self.send(chat_id or uid,'请私聊机器人操作。');return True
+            if not self._is_admin(uid):
+                self.send(uid,'仅管理员可用。');return True
+            self._am_abort_flow(uid, call_cancel=True)
+            self.render_am_auth_status(uid)
+            return True
         if chat.get('type','private')!='private':
             if cmd in commands: self.private_link(chat_id);return True
+            if self._is_admin(uid) and self._am_has_flow(uid) and (doc or not raw.startswith('/')):
+                self._delete_sensitive_message(uid, msg)
+                self.send(chat_id or uid, '请私聊机器人操作。')
+                return True
             return False
         if cmd:
             # 任何斜杠命令（包括白名单命令）都说明用户已回到主流程，先清理 closed tombstone，
@@ -587,6 +1324,8 @@ class AccountUI:
                 text+='\n🔀 /merge 合并外部链接或已有 Navidrome 歌单（去重保序）'
                 text+='\n📡 /sub 订阅歌单或歌手（自动走 MusicOps 无损下载入库）\n🔓 /unbind 解绑 Navidrome 或 Plex 账号'
                 text+='\n⬇️ /download 歌手 歌名：从 Qobuz 直接下载无损文件到当前对话（不入库）'
+                if self._is_admin(uid):
+                    text+='\n\n🔐 管理员命令：/am_auth（别名 /apple_auth）Apple Music 授权管理'
                 self.send(uid,text,keyboard=self.buttons(status if status.get('ok') else None))
             elif cmd=='/signup': self.start_navi(uid,True)
             elif cmd=='/login':
@@ -603,7 +1342,10 @@ class AccountUI:
                 self.start_direct_dl(uid, raw_args)
             elif cmd in ('/status','/bindstatus'): self.render_status(uid,self.client.call(uid,'status'))
             elif cmd=='/cancel':
-                self.clear(uid);self._clear_merge_session(uid);self.client.call(uid,'cancel');self.send(uid,'✅ 已取消当前操作。')
+                had_am=self._am_has_flow(uid)
+                self.clear(uid);self._clear_merge_session(uid);self.client.call(uid,'cancel')
+                if had_am:self._am_abort_flow(uid, call_cancel=True)
+                self.send(uid,'✅ 已取消当前操作。')
             elif cmd=='/services':
                 result=self.client.call(uid,'services')
                 if result.get('ok'):self.send(uid,self.esc(result['guide']))
@@ -615,6 +1357,35 @@ class AccountUI:
                                ('当前批次：'+self.esc(result['date'])+' · '+str(result['count'])+' 首' if result.get('date') else '首次推荐正在准备，稍后在音乐客户端的歌单中查看。')+
                                '\nPlex：'+('已同步' if result.get('plex_ready') else '绑定并加入 Plex 音乐库后自动同步'))
             return True
+        if self._is_admin(uid):
+            had_am_flow = self._am_has_flow(uid)
+            am_flow = self._am_active_flow(uid) if had_am_flow else None
+            if had_am_flow and not am_flow:
+                return True
+            if am_flow:
+                if self._handle_am_flow_message(uid, msg, entered, raw, am_flow, doc):
+                    return True
+            elif doc:
+                if self._am_looks_cookie_document(doc):
+                    self._delete_sensitive_message(uid, msg)
+                    try:
+                        content = self._am_read_document_text(msg, doc)
+                    except Exception as exc:
+                        self.send(uid, '❌ 读取 Cookie 文件失败：' + self._am_reason(exc))
+                        return True
+                    if content:
+                        self._am_refresh_cookie_content(uid, content)
+                    else:
+                        self.send(uid, '未读取到 Cookie 内容，请稍后重试。')
+                    return True
+                name = str(doc.get('file_name') or doc.get('name') or '').lower()
+                if name.endswith('.apk'):
+                    self._am_upload_apk_document(uid, msg, doc)
+                    return True
+            elif raw and self._am_looks_cookie_text(raw):
+                self._delete_sensitive_message(uid, msg)
+                self._am_refresh_cookie_content(uid, raw)
+                return True
         flow=self.state.get('flow:'+str(uid),allow_expired=True)
         if flow and flow.get('step') == 'closed':
             if time.time() <= float(flow.get('until') or 0):
@@ -788,11 +1559,23 @@ class AccountUI:
             action=data
         elif data.startswith('merge:'):
             action=data
+        elif data.startswith(('amauth:','am_auth:')):
+            action=data
         else:
             return False
         uid=(cq.get('from') or {}).get('id');chat=(cq.get('message') or {}).get('chat') or {}
         self.tg('answerCallbackQuery',callback_query_id=cq.get('id'),text='正在处理…')
-        if not uid or chat.get('type','private')!='private':self.private_link(chat.get('id'));return True
+        if not uid or chat.get('type','private')!='private':
+            if action.startswith(('amauth:','am_auth:')):
+                self.send(chat.get('id') or uid, '请私聊机器人操作。')
+            else:
+                self.private_link(chat.get('id'))
+            return True
+        if action.startswith(('amauth:','am_auth:')):
+            if not self._is_admin(uid):
+                self.send(uid, '仅管理员可用。')
+                return True
+            return self._handle_am_callback(uid, action, cq, chat)
         if action.startswith('merge:'):
             return self._handle_merge_callback(cq, action, chat)
         if action.startswith('pl|'):

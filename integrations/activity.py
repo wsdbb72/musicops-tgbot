@@ -99,7 +99,7 @@ class Activity:
                         db.executescript('''PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,uid TEXT NOT NULL,source TEXT,kind TEXT,track TEXT,artist TEXT,seconds REAL,count INT,at REAL);
 CREATE INDEX IF NOT EXISTS event_time ON events(at,uid);
-CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,chat INTEGER,text TEXT,state TEXT,created REAL,updated REAL);
+CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,chat INTEGER,text TEXT,state TEXT,created REAL,updated REAL,keyboard TEXT);
 CREATE TABLE IF NOT EXISTS alerts(key TEXT PRIMARY KEY,opened REAL,last_sent REAL,message TEXT);
 CREATE TABLE IF NOT EXISTS radio_links(hash TEXT PRIMARY KEY,tg INTEGER,uid TEXT,expires REAL);
 CREATE TABLE IF NOT EXISTS radio_sessions(key TEXT PRIMARY KEY,uid TEXT,track TEXT,occurrence TEXT,last REAL,position REAL,seconds REAL,completed INT);
@@ -113,6 +113,9 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
                         rc_cols = {r[1] for r in db.execute('PRAGMA table_info(radio_credits)')}
                         if 'plex_remaining' not in rc_cols:
                             db.execute('ALTER TABLE radio_credits ADD COLUMN plex_remaining INT')
+                        d_cols = {r[1] for r in db.execute('PRAGMA table_info(deliveries)')}
+                        if 'keyboard' not in d_cols:
+                            db.execute('ALTER TABLE deliveries ADD COLUMN keyboard TEXT')
                     try:
                         self.path.chmod(0o600)
                     except OSError:
@@ -265,9 +268,35 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
                 )
                 db.execute("UPDATE radio_plays SET state='done' WHERE id=?", (row['id'],))
 
-    def queue(self, key, chat, text):
+    @staticmethod
+    def apple_music_alert_buttons(key, text):
+        combined = (str(key or '') + ' ' + str(text or '')).lower()
+        has_am = any(tok in combined for tok in (
+            'apple music', 'applemusic', 'apple_music', 'music.apple.com', 'alac', 'wrapper',
+        ))
+        if not has_am:
+            return None
+        failure = any(tok in combined for tok in (
+            'cookie 失效', 'cookie失效', 'cookie expired', 'cookie invalid', 'invalid cookie', 'expired cookie',
+            'wrapper 失效', 'wrapper失效', 'wrapper expired', 'wrapper invalid',
+            '登录失效', '登录已失效', '未登录', 'not logged', 'not_logged', 'login required', 'login expired',
+            'unauthenticated', 'authentication failed', 'auth expired',
+            '失效', '过期', 'expired', 'invalid', 'unauthorized', 'needs login', 'login required',
+        ))
+        if not failure:
+            return None
+        return [[
+            {'text': '🔄 刷新 Wrapper 登录', 'callback_data': 'acct:amauth:login'},
+            {'text': '🍪 刷新 Cookie', 'callback_data': 'acct:amauth:cookie'},
+        ]]
+
+    def queue(self, key, chat, text, keyboard=None):
+        kb_json = json.dumps(keyboard, ensure_ascii=False) if keyboard else None
         with self.db() as db:
-            db.execute("INSERT OR IGNORE INTO deliveries VALUES(?,?,?,'pending',?,?)", (key, chat, text, time.time(), time.time()))
+            db.execute(
+                "INSERT OR IGNORE INTO deliveries(id,chat,text,state,created,updated,keyboard) VALUES(?,?,?,'pending',?,?,?)",
+                (key, chat, text, time.time(), time.time(), kb_json),
+            )
 
     def alert(self, key, text):
         now = time.time()
@@ -301,7 +330,12 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
             delivery = 'alert:' + key + ':' + str(int(incident * 1000)) + ':' + str(slot)
             chat_id = self.admin_chat()
             if chat_id:
-                db.execute("INSERT OR IGNORE INTO deliveries VALUES(?,?,?,'pending',?,?)", (delivery, chat_id, '⚠️ 音乐服务告警\n' + text, now, now))
+                keyboard = self.apple_music_alert_buttons(key, text)
+                kb_json = json.dumps(keyboard, ensure_ascii=False) if keyboard else None
+                db.execute(
+                    "INSERT OR IGNORE INTO deliveries(id,chat,text,state,created,updated,keyboard) VALUES(?,?,?,'pending',?,?,?)",
+                    (delivery, chat_id, '⚠️ 音乐服务告警\n' + text, now, now, kb_json),
+                )
             else:
                 LOG.warning('未配置管理员 Telegram chat_id，跳过告警投递 key=%s', key)
 

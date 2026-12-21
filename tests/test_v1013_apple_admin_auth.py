@@ -1,0 +1,450 @@
+"""v1.0.13 Apple Music 管理员授权管理（/am_auth）回归测试。"""
+import json
+import sys
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+INTEGRATIONS = ROOT / 'integrations'
+for p in (str(ROOT), str(INTEGRATIONS)):
+    if str(p) not in sys.path:
+        sys.path.insert(0, p)
+
+try:
+    import requests  # noqa: F401
+except ImportError:
+    sys.modules['requests'] = types.SimpleNamespace(post=lambda *a, **k: None, get=lambda *a, **k: None)
+
+ADMIN = 9001
+
+
+class _Resp:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def read(self):
+        return json.dumps(self._payload).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _msg(uid, text='', message_id=None, chat_type='private', **extra):
+    msg = {'text': text, 'from': {'id': uid}, 'chat': {'id': uid, 'type': chat_type}}
+    if message_id is not None:
+        msg['message_id'] = message_id
+    msg.update(extra)
+    return msg
+
+
+def _make_ui(tmp_path):
+    import bot_accounts as ba
+
+    sent, tg_calls = [], []
+
+    class DummyClient:
+        def call(self, uid, action, **data):
+            return {'ok': True}
+
+    ui = ba.AccountUI(
+        send=lambda *a, **k: sent.append((a, k)) or {'ok': True},
+        tg=lambda *a, **k: tg_calls.append((a, k)),
+        bot_username='testbot',
+        legacy_help='help',
+        state=ba.State(filename=str(tmp_path / 'bot.sqlite')),
+        client=DummyClient(),
+    )
+    return ui, ba, sent, tg_calls
+
+
+def _buttons(record):
+    args, kwargs = record
+    kb = kwargs.get('keyboard')
+    if kb is None and len(args) >= 3:
+        kb = args[2]
+    return kb or []
+
+
+def _flat_buttons(record):
+    return [b for row in _buttons(record) for b in row]
+
+
+@pytest.fixture(autouse=True)
+def _admin_env(monkeypatch):
+    monkeypatch.setenv('ADMIN_TG_ID', str(ADMIN))
+
+
+# ── 1. MusicOps 客户端新方法 ───────────────────────────────────────────────
+def test_bridge_apple_admin_methods_paths_and_payloads(monkeypatch):
+    import musicops_bridge as mb
+
+    calls = []
+
+    def fake_v1(path, payload=None, method=None, timeout=60):
+        calls.append((path, payload))
+        return {'ok': True}
+
+    monkeypatch.setattr(mb, '_v1', fake_v1)
+    assert mb.get_apple_music_wrapper_status() == {'ok': True}
+    mb.start_apple_music_wrapper_login('a@example.com', 'secret', prefer_sms=False)
+    mb.select_apple_music_wrapper_phone('sess-1', 'phone-1')
+    mb.verify_apple_music_wrapper_login('sess-1', '123456')
+    mb.cancel_apple_music_wrapper_login('sess-1')
+    mb.refresh_apple_music_cookies('cookie-text', fmt='json')
+
+    assert calls == [
+        ('/api/applemusic/wrapper/status', None),
+        ('/api/applemusic/wrapper/login/start', {'email': 'a@example.com', 'password': 'secret', 'prefer_sms': False}),
+        ('/api/applemusic/wrapper/login/select-phone', {'session_id': 'sess-1', 'phone_id': 'phone-1'}),
+        ('/api/applemusic/wrapper/login/verify', {'session_id': 'sess-1', 'code': '123456'}),
+        ('/api/applemusic/wrapper/login/cancel', {'session_id': 'sess-1'}),
+        ('/api/applemusic/cookies/refresh', {'content': 'cookie-text', 'format': 'json'}),
+    ]
+
+
+def test_bridge_upload_wrapper_apk_multipart(monkeypatch):
+    import musicops_bridge as mb
+
+    seen = {}
+
+    def fake_urlopen(req, timeout=60):
+        seen['url'] = req.full_url
+        seen['headers'] = {k.lower(): v for k, v in req.header_items()}
+        seen['data'] = req.data
+        return _Resp({'ok': True, 'uploaded': True})
+
+    monkeypatch.setattr(mb, '_auth', lambda: 'Basic token')
+    monkeypatch.setattr(mb, '_resolve_base_url', lambda: 'http://127.0.0.1:8080')
+    monkeypatch.setattr(mb.urllib.request, 'urlopen', fake_urlopen)
+    out = mb.upload_apple_music_wrapper_apk('wrapper.apk', b'PKAPK-DATA')
+    assert out == {'ok': True, 'uploaded': True}
+    assert seen['url'].endswith('/api/applemusic/wrapper/apk')
+    assert seen['headers']['authorization'] == 'Basic token'
+    assert 'multipart/form-data' in seen['headers']['content-type']
+    assert b'filename="wrapper.apk"' in seen['data']
+    assert b'name="file"' in seen['data']
+    assert b'PKAPK-DATA' in seen['data']
+
+
+# ── 2. 状态面板、权限与群聊拦截 ────────────────────────────────────────────
+def test_am_auth_status_panel_and_admin_help(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    called = []
+    monkeypatch.setattr(mb, 'get_apple_music_wrapper_status', lambda: called.append(1) or {
+        'cookie': {'valid': True, 'storefront': 'US'},
+        'wrapper': {'enabled': True, 'apk_uploaded': True, 'logged_in': True},
+    })
+    ui, ba, sent, tg_calls = _make_ui(tmp_path)
+    assert ui.handle_message(_msg(ADMIN, '/am_auth')) is True
+    text = sent[-1][0][1]
+    assert 'Cookie：有效' in text and 'US' in text
+    assert 'Wrapper / ALAC：已就绪' in text
+    labels = [b['text'] for b in _flat_buttons(sent[-1])]
+    assert labels == ['🔄 刷新 Wrapper 登录', '🍪 刷新 Cookie', '📊 重新检测', '❌ 取消']
+    assert called == [1]
+
+    assert ui.handle_message(_msg(ADMIN, '/apple_auth')) is True
+    assert called == [1, 1]
+
+    # 管理员帮助展示命令与别名
+    ui.handle_message(_msg(ADMIN, '/help'))
+    help_text = sent[-1][0][1]
+    assert '/am_auth' in help_text and '/apple_auth' in help_text
+
+
+@pytest.mark.parametrize('payload,expect', [
+    ({'cookie': {'valid': False, 'region': 'JP'}, 'wrapper': {'enabled': False}}, ['Cookie：失效', 'JP', '未启用']),
+    ({'cookie': {'valid': True, 'region': 'US'}, 'wrapper': {'enabled': True, 'apk_uploaded': False}}, ['Cookie：有效', '缺少 APK']),
+    ({'cookie_valid': True, 'cookie_region': 'HK', 'wrapper_state': 'not_logged_in'}, ['Cookie：有效', 'HK', '未登录']),
+])
+def test_am_auth_status_variants(tmp_path, monkeypatch, payload, expect):
+    import musicops_bridge as mb
+    monkeypatch.setattr(mb, 'get_apple_music_wrapper_status', lambda: payload)
+    ui, ba, sent, _ = _make_ui(tmp_path)
+    ui.handle_message(_msg(ADMIN, '/am_auth'))
+    text = sent[-1][0][1]
+    for token in expect:
+        assert token in text
+
+
+def test_am_auth_blocks_non_admin_and_group(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    called = []
+    monkeypatch.setattr(mb, 'get_apple_music_wrapper_status', lambda: called.append(1) or {'ok': True})
+    ui, ba, sent, _ = _make_ui(tmp_path)
+    assert ui.handle_message(_msg(12345, '/am_auth')) is True
+    assert '仅管理员' in sent[-1][0][1]
+    assert called == []
+
+    group_ui, _, group_sent, _ = _make_ui(tmp_path / 'grp')
+    assert group_ui.handle_message(_msg(ADMIN, '/am_auth', chat_type='group')) is True
+    assert '私聊' in group_sent[-1][0][1]
+    assert called == []
+
+    # 非管理员点击回调按钮被拦截
+    assert ui.handle_callback({'id': 'cb0', 'data': 'acct:amauth:login', 'from': {'id': 54321},
+                               'message': {'chat': {'id': 54321, 'type': 'private'}}}) is True
+    assert '仅管理员' in sent[-1][0][1]
+
+
+# ── 3. Wrapper 登录 / 短信 2FA / 取消 / 超时 ────────────────────────────────
+def test_am_auth_wrapper_single_phone_sms_flow_and_message_delete(tmp_path, monkeypatch, caplog):
+    import musicops_bridge as mb
+
+    starts, verifies = [], []
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login',
+                        lambda email, password, prefer_sms=True: starts.append((email, password, prefer_sms)) or {'state': 'awaiting_sms_code', 'session_id': 's1'})
+    monkeypatch.setattr(mb, 'verify_apple_music_wrapper_login',
+                        lambda session_id, code: verifies.append((session_id, code)) or {'ok': True, 'state': 'authenticated'})
+    ui, ba, sent, tg_calls = _make_ui(tmp_path)
+
+    ui.handle_callback({'id': 'cb1', 'data': 'acct:amauth:login', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    assert 'Apple ID 邮箱与密码' in sent[-1][0][1]
+
+    assert ui.handle_message(_msg(ADMIN, 'a@example.com\nsecret-pass', message_id=11)) is True
+    assert any(a and a[0] == 'deleteMessage' and k.get('message_id') == 11 for a, k in tg_calls)
+    assert starts == [('a@example.com', 'secret-pass', True)]
+    assert '短信验证码已发送' in sent[-1][0][1] and '6 位验证码' in sent[-1][0][1]
+
+    assert ui.handle_message(_msg(ADMIN, '123456', message_id=12)) is True
+    assert any(a and a[0] == 'deleteMessage' and k.get('message_id') == 12 for a, k in tg_calls)
+    assert verifies == [('s1', '123456')]
+    assert '登录成功' in sent[-1][0][1] and 'ALAC 已就绪' in sent[-1][0][1]
+    assert ui.state.get('amflow:' + str(ADMIN)) is None
+    # 日志不包含密码/验证码
+    log_text = '\n'.join(r.getMessage() for r in caplog.records)
+    assert 'secret-pass' not in log_text and '123456' not in log_text
+
+
+def test_am_auth_wrapper_email_then_password_and_direct_authenticated(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    starts = []
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login',
+                        lambda email, password, prefer_sms=True: starts.append((email, password, prefer_sms)) or {'state': 'authenticated'})
+    ui, ba, sent, tg_calls = _make_ui(tmp_path)
+
+    # 空格分隔一步提交
+    ui.handle_callback({'id': 'cb1', 'data': 'acct:amauth:login', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    ui.handle_message(_msg(ADMIN, 'b@example.com pass one', message_id=21))
+    assert starts[-1] == ('b@example.com', 'pass one', True)
+    assert '登录成功' in sent[-1][0][1]
+
+    # 分步先邮箱再密码
+    ui.handle_callback({'id': 'cb2', 'data': 'acct:amauth:login', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    ui.handle_message(_msg(ADMIN, 'c@example.com', message_id=22))
+    assert '请输入 Apple ID 密码' in sent[-1][0][1]
+    assert ui.state.get('amflow:' + str(ADMIN)).get('step') == 'wrapper_password'
+    ui.handle_message(_msg(ADMIN, 'pw2', message_id=23))
+    assert starts[-1] == ('c@example.com', 'pw2', True)
+
+
+def test_am_auth_wrapper_multi_phone_selection_and_masked_labels(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    selects, verifies = [], []
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login', lambda email, password, prefer_sms=True: {
+        'state': 'awaiting_phone_selection',
+        'session_id': 's2',
+        'phones': [
+            {'phone_id': 'p1', 'phone': '13800138000'},
+            {'phone_id': 'p2', 'masked': '+86 139****1111'},
+        ],
+    })
+    monkeypatch.setattr(mb, 'select_apple_music_wrapper_phone',
+                        lambda session_id, phone_id: selects.append((session_id, phone_id)) or {'state': 'awaiting_code'})
+    monkeypatch.setattr(mb, 'verify_apple_music_wrapper_login',
+                        lambda session_id, code: verifies.append((session_id, code)) or {'ok': True, 'state': 'authenticated'})
+    ui, ba, sent, tg_calls = _make_ui(tmp_path)
+
+    ui.handle_callback({'id': 'cb1', 'data': 'acct:amauth:login', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    ui.handle_message(_msg(ADMIN, 'd@example.com\npw', message_id=31))
+    buttons = _flat_buttons(sent[-1])
+    assert any(b['text'].startswith('*') and b['text'].endswith('8000') for b in buttons)
+    assert all('13800138000' not in b['text'] for b in buttons)
+    assert any(b['text'] == '+86 139****1111' for b in buttons)
+    phone_cb = buttons[0]['callback_data']
+    assert phone_cb == 'acct:amauth:phone:0'
+    assert '请选择验证手机号' in sent[-1][0][1]
+
+    ui.handle_callback({'id': 'cb2', 'data': phone_cb, 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    assert selects == [('s2', 'p1')]
+    assert '短信验证码已发送' in sent[-1][0][1]
+    ui.handle_message(_msg(ADMIN, '654321', message_id=32))
+    assert verifies == [('s2', '654321')]
+
+
+def test_am_auth_wrapper_cancel_button_and_command_and_timeout(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    cancels = []
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login', lambda email, password, prefer_sms=True: {'state': 'awaiting_sms_code', 'session_id': 's3'})
+    monkeypatch.setattr(mb, 'cancel_apple_music_wrapper_login', lambda session_id: cancels.append(session_id) or {'ok': True})
+    ui, ba, sent, tg_calls = _make_ui(tmp_path)
+
+    def begin(sid):
+        monkeypatch.setattr(mb, 'start_apple_music_wrapper_login', lambda email, password, prefer_sms=True: {'state': 'awaiting_sms_code', 'session_id': sid})
+        ui.handle_callback({'id': 'cb-' + sid, 'data': 'acct:amauth:login', 'from': {'id': ADMIN},
+                            'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+        ui.handle_message(_msg(ADMIN, f'u{sid}@example.com\npw', message_id=41))
+        assert ui.state.get('amflow:' + str(ADMIN)).get('session_id') == sid
+
+    begin('s3')
+    ui.handle_callback({'id': 'cb3', 'data': 'acct:amauth:cancel', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    assert cancels == ['s3']
+    assert ui.state.get('amflow:' + str(ADMIN)) is None
+    assert '已取消' in sent[-1][0][1]
+
+    begin('s4')
+    ui.handle_message(_msg(ADMIN, '/cancel'))
+    assert cancels == ['s3', 's4']
+    assert ui.state.get('amflow:' + str(ADMIN)) is None
+
+    # 超时自动清理并取消远端会话
+    begin('s5')
+    key = 'amflow:' + str(ADMIN)
+    flow = ui.state.get(key)
+    flow['until'] = time.time() - 1
+    ui.state.put(key, flow, ttl=600)
+    assert ui.handle_message(_msg(ADMIN, '111111', message_id=42)) is True
+    assert cancels == ['s3', 's4', 's5']
+    assert ui.state.get(key) is None
+    assert '超时' in sent[-1][0][1]
+
+
+def test_am_auth_wrapper_failure_responses_clear_state(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login',
+                        lambda email, password, prefer_sms=True: {'state': 'failed', 'error': '密码错误'})
+    ui, ba, sent, _ = _make_ui(tmp_path)
+    ui.handle_callback({'id': 'cb1', 'data': 'acct:amauth:login', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    ui.handle_message(_msg(ADMIN, 'e@example.com pw', message_id=51))
+    assert '登录失败' in sent[-1][0][1] and '密码错误' in sent[-1][0][1]
+    assert ui.state.get('amflow:' + str(ADMIN)) is None
+
+    # 验证码错误（返回 ok=False 而非抛异常）
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login',
+                        lambda email, password, prefer_sms=True: {'state': 'awaiting_code', 'session_id': 's6'})
+    monkeypatch.setattr(mb, 'verify_apple_music_wrapper_login',
+                        lambda session_id, code: {'ok': False, 'error': '验证码错误'})
+    ui.handle_callback({'id': 'cb2', 'data': 'acct:amauth:login', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    ui.handle_message(_msg(ADMIN, 'f@example.com pw', message_id=52))
+    assert 'awaiting' not in sent[-1][0][1] and '短信验证码已发送' in sent[-1][0][1]
+    ui.handle_message(_msg(ADMIN, '000000', message_id=53))
+    assert '登录失败' in sent[-1][0][1] and '验证码错误' in sent[-1][0][1]
+    assert ui.state.get('amflow:' + str(ADMIN)) is None
+
+
+# ── 4. Cookie 文本/文件刷新与 APK 上传 ────────────────────────────────────
+def test_am_auth_cookie_text_and_file_refresh(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    calls = []
+    responses = iter([
+        {'ok': True, 'storefront': 'JP', 'subscribed': True},
+        {'ok': True, 'cookie': {'region': 'US', 'subscription': 'active'}},
+    ])
+    monkeypatch.setattr(mb, 'refresh_apple_music_cookies',
+                        lambda content, fmt='auto': calls.append((content, fmt)) or next(responses))
+    ui, ba, sent, tg_calls = _make_ui(tmp_path)
+
+    ui.handle_callback({'id': 'cb1', 'data': 'acct:amauth:cookie', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    assert 'Cookie' in sent[-1][0][1] and 'music.apple.com_cookies.json' in sent[-1][0][1]
+    cookie_text = '{"cookies":[{"domain":"music.apple.com","value":"secret-cookie-value"}]}'
+    ui.handle_message(_msg(ADMIN, cookie_text, message_id=61))
+    assert any(a and a[0] == 'deleteMessage' and k.get('message_id') == 61 for a, k in tg_calls)
+    assert calls == [(cookie_text, 'auto')]
+    assert 'Cookie 已更新' in sent[-1][0][1] and '区服：JP' in sent[-1][0][1] and '订阅：已订阅' in sent[-1][0][1]
+    assert ui.state.get('amflow:' + str(ADMIN)) is None
+
+    # Cookie 文件
+    ui.handle_callback({'id': 'cb2', 'data': 'acct:amauth:cookie', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    file_content = b'[{"domain":"music.apple.com","value":"file-cookie"}]'
+    doc_msg = _msg(ADMIN, '', message_id=62, document={
+        'file_name': 'music.apple.com_cookies.json', 'file_bytes': file_content,
+    })
+    ui.handle_message(doc_msg)
+    assert any(a and a[0] == 'deleteMessage' and k.get('message_id') == 62 for a, k in tg_calls)
+    assert calls[-1] == (file_content.decode('utf-8'), 'auto')
+    assert 'Cookie 已更新' in sent[-1][0][1] and '区服：US' in sent[-1][0][1] and '订阅：已订阅' in sent[-1][0][1]
+
+
+def test_am_auth_cookie_failure_and_unsolicited_cookie_file_deleted(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    monkeypatch.setattr(mb, 'refresh_apple_music_cookies',
+                        lambda content, fmt='auto': {'ok': False, 'error': 'Cookie 格式无效'})
+    ui, ba, sent, tg_calls = _make_ui(tmp_path)
+    # 未进入流程时管理员误发 Cookie 文件也应撤回并尝试刷新
+    ui.handle_message(_msg(ADMIN, '', message_id=71, document={
+        'file_name': 'music.apple.com_cookies.txt', 'content': 'music.apple.com\tTRUE\t/\tFALSE\t0\tx\ty',
+    }))
+    assert any(a and a[0] == 'deleteMessage' and k.get('message_id') == 71 for a, k in tg_calls)
+    assert 'Cookie 更新失败' in sent[-1][0][1] and 'Cookie 格式无效' in sent[-1][0][1]
+
+
+def test_am_auth_apk_upload_document(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    uploads = []
+    monkeypatch.setattr(mb, 'upload_apple_music_wrapper_apk',
+                        lambda filename, data: uploads.append((filename, data)) or {'ok': True})
+    ui, ba, sent, tg_calls = _make_ui(tmp_path)
+    ui.handle_message(_msg(ADMIN, '', message_id=81, document={
+        'file_name': 'wrapper.apk', 'file_bytes': b'PK-APK',
+    }))
+    assert uploads == [('wrapper.apk', b'PK-APK')]
+    assert 'APK 已上传' in sent[-1][0][1]
+
+
+# ── 5. 失效提醒联动按钮 ────────────────────────────────────────────────────
+def test_alert_delivery_attaches_apple_refresh_buttons(tmp_path):
+    from integrations.activity import Activity
+
+    cfg = {'state_dir': str(tmp_path), 'admin_tg_id': ADMIN}
+    act = Activity(cfg)
+
+    assert act.apple_music_alert_buttons('applemusic-cookie', 'Apple Music Cookie 已失效，请重新登录。')
+    assert act.apple_music_alert_buttons('applemusic-wrapper-expired', 'Wrapper 登录已过期')
+    assert act.apple_music_alert_buttons('job:disk-full', '磁盘空间不足') is None
+
+    act.alert('applemusic-cookie-expired', 'Apple Music Cookie 已失效，请重新登录。')
+    with act.db() as db:
+        row = db.execute("SELECT id, text, keyboard FROM deliveries WHERE id LIKE 'alert:applemusic-cookie-expired:%'").fetchone()
+    assert row is not None
+    keyboard = json.loads(row['keyboard'])
+    flat = [b for r in keyboard for b in r]
+    assert [b['text'] for b in flat] == ['🔄 刷新 Wrapper 登录', '🍪 刷新 Cookie']
+    assert [b['callback_data'] for b in flat] == ['acct:amauth:login', 'acct:amauth:cookie']
+
+    # 按钮回调可直接进入管理员刷新流程
+    ui, ba, sent, _ = _make_ui(tmp_path / 'ui')
+    login_cb = flat[0]['callback_data']
+    assert ui.handle_callback({'id': 'cb-alert', 'data': login_cb, 'from': {'id': ADMIN},
+                               'message': {'chat': {'id': ADMIN, 'type': 'private'}}}) is True
+    assert 'Apple ID 邮箱与密码' in sent[-1][0][1]
+
+    # 普通告警不附带按钮
+    act.alert('job:disk-full', '磁盘空间不足')
+    with act.db() as db:
+        plain = db.execute("SELECT keyboard FROM deliveries WHERE id LIKE 'alert:job:disk-full:%'").fetchone()
+    assert plain is not None and plain['keyboard'] is None

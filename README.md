@@ -4,7 +4,7 @@
 
 通过 Telegram 聊天窗口即可完成全平台音乐入库与订阅管理、歌单合并与导入、Navidrome/Plex 双端账号绑定、Last.fm 播放记录同步、每日推荐歌单生成以及防刷屏的运维告警。
 
-> **核心引擎项目**：本项目需配合 [wsdbb72/MusicOps](https://github.com/wsdbb72/MusicOps) 后端运行，所有入库任务均由 MusicOps 统一执行无损下载、最佳音质去重（`DSD > 24bit Hi-Res > 16bit CD > 有损`）与全量元数据/封面/带时间轴 LRC 歌词刮削。
+> **核心引擎项目**：本项目需配合 [wsdbb72/MusicOps](https://github.com/wsdbb72/MusicOps) 后端运行，所有入库任务均由 MusicOps 统一执行无损下载、最佳音质去重（`DSD > 24bit Hi-Res > 16bit CD > 有损`）与全量元数据/封面/带时间轴 LRC 歌词刮削，歌词与简介署名统一为 `Present by MusicOps`。
 
 ## 最新版本（v1.0.15）
 
@@ -29,7 +29,7 @@
 - **三源专辑搜索 & 智能去重**：`/sub album 歌手 - 专辑 [年份]` 融合 iTunes + Deezer + MusicBrainz，自动补齐发行年份；合并跨地区与罗马音别名的同曲目数重复版本，保留普通版/豪华版等实质差异供选择。候选会展示后端返回的年份、曲目数、时长、区服、代表作/曲目样例等信息。
 - **🎵 单曲多版本搜索**：搜出同一首歌在不同专辑/版本中的候选，支持连续点选「仅入库单曲」或「入库全专辑」。
 - **🏆 Apple Music 排行榜订阅**：`/sub chart 美区` / `/sub chart 日区 [数量]`（或 `/sub once chart 美区`），也可在 `/sub` 菜单一键订阅美/日区热门专辑榜。
-- **📂 歌单导入与按原顺序回填**：直接发送歌单链接或使用 `/import`（别名 `/歌单`），支持覆盖原歌单或生成新歌单（单次最多 20000 首）；缺失曲目可提交后台入库，补齐后按原顺序加入歌单。
+- **📂 歌单导入与按原顺序回填**：直接发送歌单链接或使用 `/import`（别名 `/歌单`），支持覆盖原歌单或生成新歌单（单次最多 20000 首）；缺失曲目可提交后台入库（手动单次最多 1000 首，自动补齐最多 500 首），补齐后按原顺序加入歌单。
 - **🔀 歌单合并（`/merge`，别名 `/合并`）**：发送 `/merge` 进入交互菜单，可多选已有 Navidrome 歌单合并，或将在线歌单与本地歌单合并，支持合并进目标歌单或另存新歌单；也支持快捷命令 `/merge 新歌单名 | 来源1 | 来源2`、`/merge 链接1 链接2`。结果去重保序，缺失的在线来源可一键走 `/sub` 补齐，并防止重复点击。
 - **🔐 管理员 Apple Music 授权管理（`/am_auth`，别名 `/apple_auth`）**：仅管理员私聊可用：
   - 状态面板展示 Cookie 有效状态/区服，以及 Wrapper / ALAC 是否启用、APK 是否缺失、登录是否就绪，提供「刷新 Wrapper 登录」「刷新 Cookie」「重新检测」「取消」按钮。
@@ -43,13 +43,19 @@
 
 | 命令 | 说明 |
 | --- | --- |
+| `/start`、`/help`、`/menu` | 打开音乐入口菜单与使用说明 |
+| `/signup` | 自助注册 Navidrome 账号 |
+| `/login`（`navi` / `plex`） | 绑定已有 Navidrome 或 Plex 账号 |
 | `/sub`、`/subscribe`、`/订阅` | 打开入库与订阅中心，支持歌单/专辑/单曲、歌手目录与 Apple Music 榜单订阅 |
 | `/download [歌手 歌名]` | Qobuz 无损直下到当前对话（不入库），不带参数进入交互检索 |
 | `/merge`、`/合并` | 交互式合并已有歌单或在线歌单 + 本地歌单 |
 | `/import`、`/歌单` | 查看歌单导入说明，直接发送歌单链接即可导入 |
+| `/song` | 点歌并交给 DJ 安排播放 |
+| `/queue` | 查看当前播放与待播队列 |
 | `/daily` | 查看每日推荐歌单 |
 | `/sync` | 双端收藏与个人歌单同步状态 |
 | `/find 歌名或歌手` | 查歌并打开 Navidrome / Plex 双端入口 |
+| `/health` | 查看服务健康状态 |
 | `/status`、`/bindstatus` | 查看账号绑定状态 |
 | `/stats` | 查看过去 24 小时收听统计 |
 | `/services` | 查看服务地址与使用指南 |
@@ -78,7 +84,9 @@ ADMIN_TG_ID=123456789
 STATE_DIR=/opt/navidrome-plex/state
 ```
 
-> `MUSICOPS_TOKEN` 留空时自动回退读取 `/opt/stack/musicops/config/web-password`；`ADMIN_TG_ID` 支持逗号、空格或分号分隔多个管理员 UID（告警恢复投递也支持负数群组 chat_id）。
+> `MUSICOPS_TOKEN` 留空时自动回退读取 `/opt/stack/musicops/config/web-password`；`MUSIC_TELEGRAM_TOKEN` 兼容 `TG_TOKEN` / `TELEGRAM_BOT_TOKEN`，并会回退读取 `/opt/navidrome-plex/telegram.env`；`ADMIN_TG_ID` 支持逗号、空格或分号分隔多个管理员 UID（告警恢复投递也支持负数群组 chat_id）。
+>
+> 可选环境变量：`BOT_STATE_DB`（Bot 状态 SQLite 路径，默认 `/data/bot-state.sqlite`）、`ACCOUNT_API_URL`（账号服务地址，默认 `http://127.0.0.1:4538/account`）、`ACCOUNT_API_KEY`（账号服务共享密钥，默认空）。
 >
 > 配置文件（如 config.json）可选键：`admin_username`（指定用于后台管理操作的 Navidrome 管理员用户名，未配置时自动取任一 `is_admin=1` 管理员）、`nav_public_url` / `plex_public_url`（`/find` 跳转链接使用的对外地址，缺省按 `nav_url` / `plex_url` 推导）。
 

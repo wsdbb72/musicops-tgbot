@@ -6,8 +6,9 @@
 
 > **核心引擎项目**：本项目需配合 [wsdbb72/MusicOps](https://github.com/wsdbb72/MusicOps) 后端运行，所有入库任务均由 MusicOps 统一执行无损下载、最佳音质去重（`DSD > 24bit Hi-Res > 16bit CD > 有损`）与全量元数据/封面/带时间轴 LRC 歌词刮削，歌词与简介署名统一为 `Present by MusicOps`。
 
-## 最新版本（v1.0.15）
+## 最新版本（v1.0.16）
 
+- **v1.0.16**：升级 `/am_auth` 流程：检测到 MusicOps 已加密保存 Apple 凭据时，主按钮直接以 `use_saved=True` 发送 2FA 验证码（免重输账号密码），保留「更换账号密码」与「清除已保存账号」按钮；后端尚未升级时返回优雅错误提示。
 - **v1.0.15**：Apple Music Wrapper 登录与验证码请求超时调整为 130s，与 MusicOps 端 120s 超时对齐。
 - **v1.0.14**：Apple Music 登录优先展示后端返回的真实 2FA 验证提示，区分双重认证与短信验证码，不再使用写死的固定文案。
 - **v1.0.13**：新增管理员 Apple Music 授权管理 `/am_auth`（状态面板、Wrapper 登录与 APK 上传、Cookie 刷新）；Cookie/Wrapper 失效告警附带刷新按钮，敏感消息收到后立即撤回。
@@ -33,7 +34,7 @@
 - **🔀 歌单合并（`/merge`，别名 `/合并`）**：发送 `/merge` 进入交互菜单，可多选已有 Navidrome 歌单合并，或将在线歌单与本地歌单合并，支持合并进目标歌单或另存新歌单；也支持快捷命令 `/merge 新歌单名 | 来源1 | 来源2`、`/merge 链接1 链接2`。结果去重保序，缺失的在线来源可一键走 `/sub` 补齐，并防止重复点击。
 - **🔐 管理员 Apple Music 授权管理（`/am_auth`，别名 `/apple_auth`）**：仅管理员私聊可用：
   - 状态面板展示 Cookie 有效状态/区服，以及 Wrapper / ALAC 是否启用、APK 是否缺失、登录是否就绪，提供「刷新 Wrapper 登录」「刷新 Cookie」「重新检测」「取消」按钮。
-  - 刷新 Wrapper 登录对接 MusicOps 内置 `wrapper-v2`：按提示私聊发送 Apple ID 邮箱与密码，选择验证手机号并回复 6 位验证码；双重认证与短信验证码提示优先展示后端返回的真实文案。
+  - 刷新 Wrapper 登录对接 MusicOps 内置 `wrapper-v2`：按提示私聊发送 Apple ID 邮箱与密码（成功后服务端加密保存），选择验证手机号并回复 6 位验证码；双重认证与短信验证码提示优先展示后端返回的真实文案。检测到已保存凭据时，主按钮直接以 `use_saved=True` 发送 2FA 验证码（免重输账号密码），并保留「更换账号密码」与「清除已保存账号」按钮；后端尚未升级时给出优雅错误提示。
   - 支持上传 Apple Music Wrapper APK（可直接发送 `.apk` 文件）；APK 仅持久化到服务器配置卷，不随仓库或镜像分发。
   - 支持发送 `music.apple.com_cookies.json` / `.txt` 文件或粘贴 Cookie 文本刷新凭据，并返回区服与订阅状态。
   - Wrapper 登录/验证码请求超时为 130s（对应 MusicOps 端 120s 超时）；账号密码、验证码、Cookie 等敏感消息收到后立即撤回，登录流程 10 分钟超时自动取消。

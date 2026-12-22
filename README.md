@@ -6,8 +6,9 @@
 
 > **核心引擎项目**：本项目需配合 [wsdbb72/MusicOps](https://github.com/wsdbb72/MusicOps) 后端运行，所有入库任务均由 MusicOps 统一执行无损下载、最佳音质去重（`DSD > 24bit Hi-Res > 16bit CD > 有损`）与全量元数据/封面/带时间轴 LRC 歌词刮削，歌词与简介署名统一为 `Present by MusicOps`。
 
-## 最新版本（v1.0.16）
+## 最新版本（v1.0.17）
 
+- **v1.0.17**：为 Telegram Bot API 调用（`sendMessage`、`editMessageText`、`answerCallbackQuery`、`deleteMessage` 等）增加稳健的瞬时故障自动重试与短退避：仅重试连接错误/超时、HTTP 5xx 与 429（遵循 `retry_after` 并封顶 10s），400/401/403/404 等业务错误不重试，日志全程脱敏不泄露 Bot Token。
 - **v1.0.16**：升级 `/am_auth` 流程：检测到 MusicOps 已加密保存 Apple 凭据时，主按钮直接以 `use_saved=True` 发送 2FA 验证码（免重输账号密码），保留「更换账号密码」与「清除已保存账号」按钮；后端尚未升级时返回优雅错误提示。
 - **v1.0.15**：Apple Music Wrapper 登录与验证码请求超时调整为 130s，与 MusicOps 端 120s 超时对齐。
 - **v1.0.14**：Apple Music 登录优先展示后端返回的真实 2FA 验证提示，区分双重认证与短信验证码，不再使用写死的固定文案。

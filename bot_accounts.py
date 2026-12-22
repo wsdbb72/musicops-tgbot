@@ -145,6 +145,107 @@ def _friendly_error_text(result):
     return '操作未完成，请稍后重试；如持续失败可 /sync 或 /status 查看进度。'
 
 
+
+TG_API_BASE = 'https://api.telegram.org'
+
+
+def _tg_env_token() -> str:
+    for env_key in ('MUSIC_TELEGRAM_TOKEN', 'TG_TOKEN', 'TELEGRAM_BOT_TOKEN'):
+        val = os.environ.get(env_key, '').strip()
+        if val:
+            return val
+    try:
+        from musicops_bridge import _read_tg_bot_token
+        return _read_tg_bot_token() or ''
+    except Exception:
+        return ''
+
+
+def _tg_module():
+    import musicops_bridge as mb
+    return mb
+
+
+def _tg_is_retryable_exc(exc) -> bool:
+    try:
+        exc_mod = getattr(requests, 'exceptions', None)
+        if exc_mod is not None:
+            for cls_name in ('Timeout', 'ConnectionError'):
+                cls = getattr(exc_mod, cls_name, None)
+                if isinstance(cls, type) and isinstance(exc, cls):
+                    return True
+    except Exception:
+        pass
+    name = type(exc).__name__.lower()
+    if 'httperror' in name or 'http_error' in name:
+        return False
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    return 'timeout' in name or 'connection' in name
+
+
+def tg_api(method, token=None, timeout=30, **params):
+    """统一 Telegram Bot API 调用：瞬时网络错误/5xx/429 自动重试退避，业务/鉴权错误不重试。
+
+    返回 Telegram JSON 响应 dict；所有日志均脱敏，绝不输出 Bot Token 或含 token 的 URL。
+    """
+    mb = _tg_module()
+    tok = str(token or '').strip() or _tg_env_token()
+    if not tok:
+        LOG.error('Telegram API %s 缺少 Bot Token，无法发送请求', method)
+        return {}
+    url = f'{TG_API_BASE}/bot{tok}/{method}'
+    max_attempts = getattr(mb, 'TG_MAX_ATTEMPTS', 3)
+    retryable = getattr(mb, 'TG_RETRYABLE_STATUS', frozenset({429, 500, 502, 503, 504}))
+    for attempt in range(max_attempts):
+        try:
+            resp = requests.post(url, json=params, timeout=timeout)
+        except Exception as exc:
+            if _tg_is_retryable_exc(exc) and attempt + 1 < max_attempts:
+                delay = mb._tg_retry_delay(attempt)
+                LOG.warning(
+                    'Telegram API %s 网络抖动，%.1fs 后自动重试（%s/%s）: %s',
+                    method, delay, attempt + 2, max_attempts, type(exc).__name__,
+                )
+                time.sleep(delay)
+                continue
+            LOG.warning('Telegram API %s 请求失败: %s', method, type(exc).__name__)
+            return {}
+        status = getattr(resp, 'status_code', 0) or 0
+        try:
+            body = resp.json() if hasattr(resp, 'json') else resp
+            if not isinstance(body, dict):
+                raise ValueError('non-dict Telegram response')
+        except Exception:
+            body = {'ok': False, 'description': f'HTTP {status}' if status else 'invalid response'}
+        if body.get('ok') is True:
+            return body
+        try:
+            code = int(status or body.get('error_code') or 0)
+        except (TypeError, ValueError):
+            code = 0
+        desc = body.get('description') or (f'HTTP {code}' if code else 'unknown error')
+        if code in retryable and attempt + 1 < max_attempts:
+            delay = mb._tg_retry_delay(
+                attempt, status=code, body=body, headers=getattr(resp, 'headers', None),
+            )
+            LOG.warning(
+                'Telegram API %s 暂时失败 status=%s，%.1fs 后自动重试（%s/%s）: %s',
+                method, code, delay, attempt + 2, max_attempts, mb._tg_safe_log(desc, tok),
+            )
+            time.sleep(delay)
+            continue
+        LOG.warning(
+            'Telegram API %s 返回失败 status=%s: %s',
+            method, code, mb._tg_safe_log(desc, tok),
+        )
+        return body
+    return {}
+
+
+# 兼容旧命名/通用封装别名。
+_tg_call = tg_api
+
 class State:
     CLEANUP_INTERVAL = 1800
     def __init__(self, filename=None):

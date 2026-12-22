@@ -3599,6 +3599,79 @@ def _read_tg_bot_token() -> str:
     return ''
 
 
+# Telegram Bot API 瞬时故障自动重试参数：最多 3 次尝试（两次重试退避 0.5s / 1.5s）。
+TG_MAX_ATTEMPTS = 3
+TG_RETRY_BACKOFF = (0.5, 1.5)
+TG_RETRY_MAX_DELAY = 10.0
+TG_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
+def _tg_safe_log(value, token: str = '', max_len: int = 300) -> str:
+    """日志脱敏：去除 Bot Token、带 token 的 API URL 与控制字符。"""
+    text = str(value or '')
+    tok = str(token or '')
+    if tok:
+        text = text.replace(tok, '<redacted>')
+    text = re.sub(r'(?i)(https?://api\.telegram\.org/(?:file/)?bot)[^/\s]+', r'\1<redacted>', text)
+    text = re.sub(r'bot\d+:[A-Za-z0-9_-]+', 'bot<redacted>', text)
+    text = re.sub(r'[\r\n\x00-\x1f\x7f]+', ' ', text)
+    return text.strip()[:max_len]
+
+
+def _tg_is_transient_exception(exc) -> bool:
+    """仅把连接中断/超时类异常视为可重试瞬时故障。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, OSError)):
+        return True
+    name = type(exc).__name__.lower()
+    return 'timeout' in name or 'connection' in name
+
+
+def _tg_parse_retry_after(body, headers=None):
+    candidates = []
+    if isinstance(body, dict):
+        params = body.get('parameters')
+        if isinstance(params, dict):
+            candidates.append(params.get('retry_after'))
+        candidates.append(body.get('retry_after'))
+    if headers:
+        for key in ('Retry-After', 'retry-after'):
+            try:
+                val = headers.get(key)
+            except Exception:
+                val = None
+            if val is not None:
+                candidates.append(val)
+    for val in candidates:
+        if val is None or val == '':
+            continue
+        try:
+            sec = float(val)
+        except (TypeError, ValueError):
+            continue
+        if sec >= 0:
+            return min(sec, TG_RETRY_MAX_DELAY)
+    return None
+
+
+def _tg_retry_delay(attempt: int, status=None, body=None, headers=None) -> float:
+    """计算重试退避：429 优先使用 retry_after（封顶 10s），否则使用短退避。"""
+    if status == 429:
+        retry_after = _tg_parse_retry_after(body, headers)
+        if retry_after is not None:
+            return retry_after
+    idx = min(max(int(attempt), 0), len(TG_RETRY_BACKOFF) - 1)
+    return TG_RETRY_BACKOFF[idx]
+
+
+def _tg_decode_json(raw):
+    try:
+        return json.loads(raw) if raw and str(raw).strip() else {}
+    except Exception:
+        return {}
+
+
 def _send_tg_audio_file(chat_id: int, file_path: str, title: str, performer: str, caption: str = ''):
     """直接通过 Python 标准库 multipart/form-data 调用 Telegram sendAudio，杜绝 curl 注入与 Token 命令行泄露。"""
     token = _read_tg_bot_token()
@@ -3636,30 +3709,52 @@ def _send_tg_audio_file(chat_id: int, file_path: str, title: str, performer: str
         body_fp.write(b'\r\n')
         body_fp.write(f'--{boundary}--\r\n'.encode('ascii'))
         body_size = body_fp.tell()
-        body_fp.seek(0)
-        req = urllib.request.Request(
-            f'https://api.telegram.org/bot{token}/sendAudio',
-            data=body_fp,
-            headers={
-                'Content-Type': f'multipart/form-data; boundary={boundary}',
-                'Content-Length': str(body_size),
-            },
-            method='POST',
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                raw = resp.read().decode('utf-8', 'replace')
-                res = json.loads(raw) if raw.strip() else {}
-        except urllib.error.HTTPError as e:
-            raw = e.read().decode('utf-8', 'replace')
+        res = {}
+        for attempt in range(TG_MAX_ATTEMPTS):
+            body_fp.seek(0)
+            req = urllib.request.Request(
+                f'https://api.telegram.org/bot{token}/sendAudio',
+                data=body_fp,
+                headers={
+                    'Content-Type': f'multipart/form-data; boundary={boundary}',
+                    'Content-Length': str(body_size),
+                },
+                method='POST',
+            )
             try:
-                err_body = json.loads(raw)
-                desc = err_body.get('description') or f'HTTP {e.code}'
-            except Exception:
-                desc = f'HTTP {e.code}'
-            raise RuntimeError(desc)
-    if not res.get('ok'):
-        raise RuntimeError(res.get('description') or 'Telegram sendAudio failed')
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    raw = resp.read().decode('utf-8', 'replace')
+                    res = _tg_decode_json(raw)
+                break
+            except urllib.error.HTTPError as e:
+                try:
+                    raw = e.read().decode('utf-8', 'replace')
+                except Exception:
+                    raw = ''
+                err_body = _tg_decode_json(raw)
+                status = getattr(e, 'code', 0) or err_body.get('error_code') or 0
+                desc = err_body.get('description') or f'HTTP {status}'
+                if status in TG_RETRYABLE_STATUS and attempt + 1 < TG_MAX_ATTEMPTS:
+                    delay = _tg_retry_delay(attempt, status=status, body=err_body, headers=getattr(e, 'headers', None))
+                    logger.warning(
+                        'Telegram sendAudio 暂时失败 chat=%s status=%s，%.1fs 后重试（%s/%s）: %s',
+                        chat_id, status, delay, attempt + 2, TG_MAX_ATTEMPTS, _tg_safe_log(desc, token),
+                    )
+                    time.sleep(delay)
+                    continue
+                raise RuntimeError(_tg_safe_log(desc, token))
+            except Exception as e:
+                if _tg_is_transient_exception(e) and attempt + 1 < TG_MAX_ATTEMPTS:
+                    delay = _tg_retry_delay(attempt)
+                    logger.warning(
+                        'Telegram sendAudio 网络抖动 chat=%s，%.1fs 后重试（%s/%s）: %s',
+                        chat_id, delay, attempt + 2, TG_MAX_ATTEMPTS, type(e).__name__,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise RuntimeError(f'Telegram sendAudio 网络错误: {type(e).__name__}')
+    if not isinstance(res, dict) or not res.get('ok'):
+        raise RuntimeError(_tg_safe_log((res or {}).get('description') if isinstance(res, dict) else '', token) or 'Telegram sendAudio failed')
     return True
 
 
@@ -3669,27 +3764,76 @@ def _send_tg_text(chat_id: int, text: str) -> bool:
         logger.error('缺少 Telegram Bot Token (MUSIC_TELEGRAM_TOKEN / TG_TOKEN)，无法发送异步消息 chat=%s', chat_id)
         return False
     payload = json.dumps({'chat_id': int(chat_id), 'text': text, 'parse_mode': 'HTML'}).encode('utf-8')
-    req = urllib.request.Request(
-        f'https://api.telegram.org/bot{token}/sendMessage',
-        data=payload,
-        headers={'Content-Type': 'application/json'},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read().decode('utf-8', 'replace')
-            body = json.loads(raw) if raw.strip() else {}
-        if isinstance(body, dict) and body.get('ok') is False:
+    for attempt in range(TG_MAX_ATTEMPTS):
+        req = urllib.request.Request(
+            f'https://api.telegram.org/bot{token}/sendMessage',
+            data=payload,
+            headers={'Content-Type': 'application/json'},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read().decode('utf-8', 'replace')
+                body = _tg_decode_json(raw)
+            if isinstance(body, dict) and body.get('ok') is False:
+                code = body.get('error_code') or 0
+                if code in TG_RETRYABLE_STATUS and attempt + 1 < TG_MAX_ATTEMPTS:
+                    delay = _tg_retry_delay(attempt, status=code, body=body)
+                    logger.warning(
+                        'Telegram sendMessage 暂时失败 chat=%s status=%s，%.1fs 后重试（%s/%s）: %s',
+                        chat_id, code, delay, attempt + 2, TG_MAX_ATTEMPTS,
+                        _tg_safe_log(body.get('description') or '', token),
+                    )
+                    time.sleep(delay)
+                    continue
+                logger.warning(
+                    'Telegram sendMessage 返回失败 chat=%s: %s',
+                    chat_id,
+                    _tg_safe_log(body.get('description') or 'unknown error', token),
+                )
+                return False
+            return True
+        except urllib.error.HTTPError as e:
+            try:
+                raw = e.read().decode('utf-8', 'replace')
+            except Exception:
+                raw = ''
+            err_body = _tg_decode_json(raw)
+            status = getattr(e, 'code', 0) or err_body.get('error_code') or 0
+            desc = err_body.get('description') or (f'HTTP {status}' if status else 'HTTP error')
+            if status in TG_RETRYABLE_STATUS and attempt + 1 < TG_MAX_ATTEMPTS:
+                delay = _tg_retry_delay(attempt, status=status, body=err_body, headers=getattr(e, 'headers', None))
+                logger.warning(
+                    'Telegram sendMessage 暂时失败 chat=%s status=%s，%.1fs 后重试（%s/%s）: %s',
+                    chat_id, status, delay, attempt + 2, TG_MAX_ATTEMPTS, _tg_safe_log(desc, token),
+                )
+                time.sleep(delay)
+                continue
             logger.warning(
-                'Telegram sendMessage 返回失败 chat=%s: %s',
-                chat_id,
-                body.get('description') or 'unknown error',
+                'Telegram sendMessage 返回失败 chat=%s status=%s: %s',
+                chat_id, status, _tg_safe_log(desc, token),
             )
             return False
-        return True
-    except Exception as e:
-        logger.warning('发送 Telegram 文本消息失败 chat=%s: %s', chat_id, e)
-        return False
+        except Exception as e:
+            if _tg_is_transient_exception(e) and attempt + 1 < TG_MAX_ATTEMPTS:
+                delay = _tg_retry_delay(attempt)
+                logger.warning(
+                    '发送 Telegram 文本消息网络抖动 chat=%s，%.1fs 后重试（%s/%s）: %s',
+                    chat_id, delay, attempt + 2, TG_MAX_ATTEMPTS, type(e).__name__,
+                )
+                time.sleep(delay)
+                continue
+            logger.warning('发送 Telegram 文本消息失败 chat=%s: %s', chat_id, type(e).__name__)
+            return False
+    return False
 
+
+def tg_api(method: str, **kwargs):
+    """统一 Telegram Bot API 调用入口（请求重试逻辑在 bot_accounts.tg_api）。"""
+    from bot_accounts import tg_api as _call
+    return _call(method, **kwargs)
+
+
+_tg_call = tg_api
 
 def _sanitize_log_value(val, max_len: int = 200) -> str:
     """过滤日志中的换行与控制字符，防止用户输入伪造日志行。"""

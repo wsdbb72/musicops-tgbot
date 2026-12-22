@@ -3477,13 +3477,34 @@ def get_apple_music_wrapper_status():
     return _v1('/api/applemusic/wrapper/status')
 
 
-def start_apple_music_wrapper_login(email, password, prefer_sms=True):
-    """发起 Apple Music Wrapper 登录，默认优先短信验证码。"""
-    return _v1('/api/applemusic/wrapper/login/start', {
-        'email': str(email or ''),
-        'password': str(password or ''),
-        'prefer_sms': bool(prefer_sms),
-    }, timeout=130)
+def start_apple_music_wrapper_login(email='', password='', prefer_sms=True, use_saved=False):
+    """发起 Apple Music Wrapper 登录，默认优先短信验证码。
+
+    use_saved=True 或未提供邮箱密码时，使用后端已加密保存的账号凭据，仅触发 2FA 验证码。
+    """
+    if use_saved or (not str(email or '') and not str(password or '')):
+        payload = {'use_saved': True}
+    else:
+        payload = {
+            'email': str(email or ''),
+            'password': str(password or ''),
+            'prefer_sms': bool(prefer_sms),
+        }
+    return _v1('/api/applemusic/wrapper/login/start', payload, timeout=130)
+
+
+def clear_apple_music_wrapper_credentials():
+    """清除 MusicOps 后端已加密保存的 Apple Music Wrapper 账号凭据。"""
+    try:
+        return _v1('/api/applemusic/wrapper/credentials', method='DELETE', timeout=30)
+    except MusicOpsError as exc:
+        low = str(exc or '').lower()
+        if any(tok in low for tok in (
+            'http 404', 'http 405', 'http 501', 'not found', 'method not allowed',
+            'not implemented', 'unsupported', 'no such route',
+        )):
+            raise MusicOpsError('当前 MusicOps 后端尚未升级，暂不支持清除已保存账号。') from exc
+        raise
 
 
 def select_apple_music_wrapper_phone(session_id, phone_id):

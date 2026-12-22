@@ -491,3 +491,155 @@ def test_alert_delivery_attaches_apple_refresh_buttons(tmp_path):
     with act.db() as db:
         plain = db.execute("SELECT keyboard FROM deliveries WHERE id LIKE 'alert:job:disk-full:%'").fetchone()
     assert plain is not None and plain['keyboard'] is None
+
+
+# ── 6. 已保存账号快照：直接 2FA / 更换凭据 / 清除已保存 ─────────────────────
+def test_bridge_saved_login_and_clear_credentials(monkeypatch):
+    import musicops_bridge as mb
+
+    calls = []
+    timeouts = {}
+
+    def fake_v1(path, payload=None, method=None, timeout=60):
+        calls.append((path, payload, method))
+        timeouts[(path, method)] = timeout
+        return {'ok': True}
+
+    monkeypatch.setattr(mb, '_v1', fake_v1)
+    assert mb.start_apple_music_wrapper_login('', '', prefer_sms=True, use_saved=True) == {'ok': True}
+    assert mb.start_apple_music_wrapper_login() == {'ok': True}
+    assert mb.start_apple_music_wrapper_login('user@example.com', 'pw', prefer_sms=False) == {'ok': True}
+    assert mb.clear_apple_music_wrapper_credentials() == {'ok': True}
+    assert calls == [
+        ('/api/applemusic/wrapper/login/start', {'use_saved': True}, None),
+        ('/api/applemusic/wrapper/login/start', {'use_saved': True}, None),
+        ('/api/applemusic/wrapper/login/start',
+         {'email': 'user@example.com', 'password': 'pw', 'prefer_sms': False}, None),
+        ('/api/applemusic/wrapper/credentials', None, 'DELETE'),
+    ]
+    assert timeouts[('/api/applemusic/wrapper/login/start', None)] == 130
+    assert timeouts[('/api/applemusic/wrapper/credentials', 'DELETE')] == 30
+
+    # 后端未升级（404/405）时给出明确可读错误
+    def old_backend(path, payload=None, method=None, timeout=60):
+        raise mb.MusicOpsError('MusicOps 返回错误：HTTP 404')
+
+    monkeypatch.setattr(mb, '_v1', old_backend)
+    with pytest.raises(mb.MusicOpsError) as excinfo:
+        mb.clear_apple_music_wrapper_credentials()
+    assert '尚未升级' in str(excinfo.value) and '不支持' in str(excinfo.value)
+
+
+def test_am_auth_saved_credentials_panel_and_buttons(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    masked = 'a***@example.com'
+    monkeypatch.setattr(mb, 'get_apple_music_wrapper_status', lambda: {
+        'cookie': {'valid': True, 'storefront': 'US'},
+        'wrapper': {'enabled': True, 'apk_uploaded': True, 'logged_in': True},
+        'saved_credentials_configured': True,
+        'saved_account_masked': masked,
+    })
+    ui, ba, sent, _ = _make_ui(tmp_path)
+    ui.handle_message(_msg(ADMIN, '/am_auth'))
+    text = sent[-1][0][1]
+    assert masked in text and '已保存账号' in text
+    labels = [b['text'] for b in _flat_buttons(sent[-1])]
+    assert '🔐 直接发送 2FA 验证码' in labels
+    assert '🔑 更换账号密码' in labels
+    assert '🗑 清除已保存账号' in labels
+    assert labels[0] == '🔐 直接发送 2FA 验证码'
+
+    # saved_credentials_configured=False：保留原引导并明确提示加密保存
+    monkeypatch.setattr(mb, 'get_apple_music_wrapper_status', lambda: {
+        'cookie': {'valid': False, 'region': 'JP'},
+        'wrapper': {'enabled': True, 'apk_uploaded': True, 'logged_in': False},
+        'saved_credentials_configured': False,
+    })
+    ui.handle_message(_msg(ADMIN, '/am_auth'))
+    text = sent[-1][0][1]
+    assert '未保存' in text and masked not in text
+    labels = [b['text'] for b in _flat_buttons(sent[-1])]
+    assert labels == ['🔄 刷新 Wrapper 登录', '🍪 刷新 Cookie', '📊 重新检测', '❌ 取消']
+    buttons = _flat_buttons(sent[-1])
+    login_cb = next(b['callback_data'] for b in buttons if b['text'] == '🔄 刷新 Wrapper 登录')
+    ui.handle_callback({'id': 'cb1', 'data': login_cb, 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    prompt = sent[-1][0][1]
+    assert 'Apple ID 邮箱与密码' in prompt and '加密保存' in prompt and '2FA 验证码' in prompt
+
+
+def test_am_auth_saved_login_direct_2fa_and_message_delete(tmp_path, monkeypatch, caplog):
+    import musicops_bridge as mb
+
+    starts, verifies = [], []
+    monkeypatch.setattr(mb, 'get_apple_music_wrapper_status', lambda: {
+        'saved_credentials_configured': True,
+        'saved_account_masked': 'b***@example.com',
+        'wrapper': {'enabled': True, 'apk_uploaded': True, 'logged_in': False},
+    })
+
+    def fake_start(email='', password='', prefer_sms=True, use_saved=False):
+        starts.append((email, password, prefer_sms, use_saved))
+        return {'state': 'awaiting_2fa_code', 'session_id': 'saved-1', 'message': '已使用已保存账号，请输入 6 位 2FA 验证码。'}
+
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login', fake_start)
+    monkeypatch.setattr(mb, 'verify_apple_music_wrapper_login',
+                        lambda session_id, code: verifies.append((session_id, code)) or {'ok': True, 'state': 'authenticated'})
+    ui, ba, sent, tg_calls = _make_ui(tmp_path)
+    ui.handle_message(_msg(ADMIN, '/am_auth'))
+    buttons = _flat_buttons(sent[-1])
+    saved_cb = next(b['callback_data'] for b in buttons if b['text'] == '🔐 直接发送 2FA 验证码')
+    assert ui.handle_callback({'id': 'cb1', 'data': saved_cb, 'from': {'id': ADMIN},
+                               'message': {'chat': {'id': ADMIN, 'type': 'private'}}}) is True
+    assert starts == [('', '', True, True)]
+    assert '2FA' in sent[-1][0][1] or '6 位' in sent[-1][0][1]
+    assert ui.state.get('amflow:' + str(ADMIN)).get('step') == 'wrapper_sms'
+    assert ui.state.get('amflow:' + str(ADMIN)).get('session_id') == 'saved-1'
+
+    assert ui.handle_message(_msg(ADMIN, '246810', message_id=91)) is True
+    assert any(a and a[0] == 'deleteMessage' and k.get('message_id') == 91 for a, k in tg_calls)
+    assert verifies == [('saved-1', '246810')]
+    assert '登录成功' in sent[-1][0][1]
+    assert ui.state.get('amflow:' + str(ADMIN)) is None
+    log_text = '\n'.join(r.getMessage() for r in caplog.records)
+    assert '246810' not in log_text
+
+
+def test_am_auth_replace_credentials_and_clear_saved(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    starts, clears = [], []
+
+    def fake_start(email='', password='', prefer_sms=True, use_saved=False):
+        starts.append((email, password, prefer_sms, use_saved))
+        return {'state': 'awaiting_sms_code', 'session_id': 'new-1'}
+
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login', fake_start)
+    monkeypatch.setattr(mb, 'clear_apple_music_wrapper_credentials',
+                        lambda: clears.append(1) or {'ok': True})
+    monkeypatch.setattr(mb, 'cancel_apple_music_wrapper_login', lambda session_id: {'ok': True})
+    ui, ba, sent, tg_calls = _make_ui(tmp_path)
+
+    # 更换账号密码仍走原一次性输入流程，密码消息立即删除，成功后提交真实凭据
+    ui.handle_callback({'id': 'cb1', 'data': 'acct:amauth:login', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    assert '加密保存' in sent[-1][0][1] and '2FA' in sent[-1][0][1]
+    assert ui.handle_message(_msg(ADMIN, 'new@example.com\nnew-secret', message_id=101)) is True
+    assert any(a and a[0] == 'deleteMessage' and k.get('message_id') == 101 for a, k in tg_calls)
+    assert starts == [('new@example.com', 'new-secret', True, False)]
+
+    # 清除已保存账号
+    ui.handle_callback({'id': 'cb2', 'data': 'acct:amauth:clear_saved', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    assert clears == [1]
+    assert '已清除' in sent[-1][0][1]
+
+    # 后端未升级时优雅提示，不抛异常
+    def old_backend():
+        raise mb.MusicOpsError('当前 MusicOps 后端尚未升级，暂不支持清除已保存账号。')
+
+    monkeypatch.setattr(mb, 'clear_apple_music_wrapper_credentials', old_backend)
+    ui.handle_callback({'id': 'cb3', 'data': 'acct:amauth:clear_saved', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    assert '清除已保存账号失败' in sent[-1][0][1] and '尚未升级' in sent[-1][0][1]

@@ -721,6 +721,46 @@ class AccountUI:
                     return self._am_reason(val)
         return ''
 
+    def _am_saved_credentials_info(self, res):
+        """解析后端是否已加密保存账号，仅读取脱敏字段 saved_account_masked。"""
+        saved_val = self._am_find(
+            res,
+            'saved_credentials_configured', 'saved_credentials', 'has_saved_credentials',
+        )
+        if saved_val is None:
+            wrapper = self._am_section(res, 'wrapper', 'apple_music_wrapper', 'applemusic')
+            saved_val = self._am_find(
+                wrapper,
+                'saved_credentials_configured', 'saved_credentials', 'has_saved_credentials',
+            )
+        if saved_val is None:
+            saved_val = self._am_find_deep(res, (
+                'saved_credentials_configured', 'savedCredentialsConfigured',
+                'has_saved_credentials', 'saved_credentials',
+            ))
+        masked_val = self._am_find_deep(res, (
+            'saved_account_masked', 'savedAccountMasked',
+        ))
+        masked = masked_val.strip() if isinstance(masked_val, str) else ''
+        saved = self._am_as_bool(saved_val)
+        if saved is None:
+            saved = bool(masked)
+        return saved, masked[:120]
+
+    def _am_buttons(self, saved=False):
+        if saved:
+            return [
+                [{'text': '🔐 直接发送 2FA 验证码', 'callback_data': 'acct:amauth:saved'}],
+                [{'text': '🔑 更换账号密码', 'callback_data': 'acct:amauth:login'}],
+                [{'text': '🍪 刷新 Cookie', 'callback_data': 'acct:amauth:cookie'}],
+                [{'text': '🗑 清除已保存账号', 'callback_data': 'acct:amauth:clear_saved'}],
+                [
+                    {'text': '📊 重新检测', 'callback_data': 'acct:amauth:status'},
+                    {'text': '❌ 取消', 'callback_data': 'acct:amauth:cancel'},
+                ],
+            ]
+        return self._AM_BUTTONS
+
     def _am_status_text(self, res):
         cookie = self._am_section(res, 'cookie', 'cookies', 'cookie_status')
         wrapper = self._am_section(res, 'wrapper', 'apple_music_wrapper', 'applemusic')
@@ -787,7 +827,12 @@ class AccountUI:
             wrapper_line = '🎛 Wrapper / ALAC：已就绪'
         else:
             wrapper_line = '🎛 Wrapper / ALAC：未登录'
-        return '🎵 Apple Music 授权状态\n' + cookie_line + '\n' + wrapper_line
+        saved, masked = self._am_saved_credentials_info(res)
+        if saved:
+            saved_line = '🔐 已保存账号：已保存' + (f'（{self.esc(masked)}）' if masked else '')
+        else:
+            saved_line = '🔐 已保存账号：未保存'
+        return '🎵 Apple Music 授权状态\n' + cookie_line + '\n' + wrapper_line + '\n' + saved_line
 
     def render_am_auth_status(self, uid):
         try:
@@ -795,14 +840,41 @@ class AccountUI:
         except Exception as exc:
             self.send(uid, '❌ 状态检测失败：' + self._am_reason(exc), keyboard=self._AM_BUTTONS)
             return None
+        saved, _ = self._am_saved_credentials_info(res)
         text = self._am_status_text(res)
-        self.send(uid, text, keyboard=self._AM_BUTTONS)
+        self.send(uid, text, keyboard=self._am_buttons(saved=saved))
         return res
 
     def _am_begin_wrapper_login(self, uid):
         self._am_abort_flow(uid, call_cancel=True)
         self._am_put_flow(uid, 'wrapper_credentials')
-        self.send(uid, '请直接发送 Apple ID 邮箱与密码（两行或空格分隔），也可先发邮箱再发密码。\n\n/cancel 可取消。')
+        self.send(uid, '请直接发送 Apple ID 邮箱与密码（两行或空格分隔），也可先发邮箱再发密码。\n提交成功后服务端会加密保存，后续只需输入 2FA 验证码。\n\n/cancel 可取消。')
+
+    def _am_begin_saved_wrapper_login(self, uid):
+        self._am_abort_flow(uid, call_cancel=True)
+        try:
+            res = self._am_bridge().start_apple_music_wrapper_login(
+                '', '', prefer_sms=True, use_saved=True,
+            )
+        except Exception as exc:
+            self._am_abort_flow(uid, call_cancel=True)
+            self.send(uid, '❌ 登录失败：' + self._am_reason(exc))
+            return
+        self._am_handle_login_response(uid, res)
+
+    def _am_clear_saved_credentials(self, uid):
+        self._am_abort_flow(uid, call_cancel=True)
+        try:
+            res = self._am_bridge().clear_apple_music_wrapper_credentials()
+        except Exception as exc:
+            self.send(uid, '❌ 清除已保存账号失败：' + self._am_reason(exc))
+            return
+        if isinstance(res, dict) and (res.get('ok') is False or res.get('success') is False):
+            reason_val = self._am_find_deep(res, ('error', 'message', 'reason', 'detail', 'description'))
+            reason = self._am_reason(reason_val if reason_val is not None else res)
+            self.send(uid, '❌ 清除已保存账号失败：' + reason)
+            return
+        self.send(uid, '✅ 已清除服务端保存的账号凭据，后续需重新发送账号密码登录。')
 
     def _am_begin_cookie_refresh(self, uid):
         self._am_abort_flow(uid, call_cancel=True)
@@ -1089,8 +1161,14 @@ class AccountUI:
     def _handle_am_callback(self, uid, action, cq, chat):
         prefix = 'amauth:' if action.startswith('amauth:') else 'am_auth:'
         rest = action[len(prefix):]
-        if rest in ('login', 'wrapper_login', 'wrapper'):
+        if rest in ('saved', 'login_saved', 'saved_login', '2fa'):
+            self._am_begin_saved_wrapper_login(uid)
+            return True
+        if rest in ('login', 'wrapper_login', 'wrapper', 'replace', 'change_credentials'):
             self._am_begin_wrapper_login(uid)
+            return True
+        if rest in ('clear_saved', 'clear_credentials', 'delete_saved'):
+            self._am_clear_saved_credentials(uid)
             return True
         if rest in ('cookie', 'refresh_cookie', 'refresh'):
             self._am_begin_cookie_refresh(uid)

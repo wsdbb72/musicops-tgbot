@@ -225,6 +225,10 @@ def tg_api(method, token=None, timeout=30, **params):
         except (TypeError, ValueError):
             code = 0
         desc = body.get('description') or (f'HTTP {code}' if code else 'unknown error')
+        # 过期回调属于 Telegram 正常清理行为，安全忽略并降级为 debug，不当错误告警
+        if method == 'answerCallbackQuery' and code == 400 and 'query is too old' in str(desc).lower():
+            LOG.debug('Telegram API answerCallbackQuery 过期回调已安全忽略')
+            return body
         if code in retryable and attempt + 1 < max_attempts:
             delay = mb._tg_retry_delay(
                 attempt, status=code, body=body, headers=getattr(resp, 'headers', None),

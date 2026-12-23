@@ -80,6 +80,28 @@ def test_tg_api_business_and_auth_errors_not_retried(monkeypatch, status, body):
     assert sleeps == []
 
 
+def test_tg_api_expired_callback_is_ignored_quietly(monkeypatch, caplog):
+    sleeps = _fake_sleeps(monkeypatch)
+    calls = []
+    body = {
+        'ok': False, 'error_code': 400,
+        'description': 'Bad Request: query is too old and response timeout expired or query ID is invalid',
+    }
+
+    def fake_post(url, json=None, timeout=None):
+        calls.append(1)
+        return _json_resp(body, status=400)
+
+    monkeypatch.setattr(ba.requests, 'post', fake_post)
+    caplog.set_level(logging.WARNING)
+    res = ba.tg_api('answerCallbackQuery', token=TOKEN, callback_query_id='cb-expired')
+    assert res == body
+    assert len(calls) == 1
+    assert sleeps == []
+    assert 'query is too old' not in caplog.text
+    assert 'answerCallbackQuery' not in caplog.text
+
+
 def test_tg_api_429_uses_retry_after_and_caps_delay(monkeypatch):
     sleeps = _fake_sleeps(monkeypatch)
     calls = []

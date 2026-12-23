@@ -9,6 +9,7 @@ returned.
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -109,6 +110,15 @@ class ListeningStore:
         db.row_factory = sqlite3.Row
         return db
 
+    @contextlib.contextmanager
+    def _open(self, path, readonly=True):
+        db = self._connect(path, readonly=readonly)
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
     def allow(self, user_key):
         now = self.now()
         with self._rate_lock:
@@ -128,7 +138,7 @@ class ListeningStore:
         if not token.startswith('mops_') or len(token) < 40:
             return None
         digest = hashlib.sha256(token.encode('utf-8')).hexdigest()
-        with self._connect(self.account_db, readonly=False) as db:
+        with self._open(self.account_db, readonly=False) as db:
             row = db.execute('SELECT tg_id,user_id FROM api_tokens WHERE token_hash=?', (digest,)).fetchone()
             if not row:
                 return None
@@ -143,7 +153,7 @@ class ListeningStore:
         }
 
     def _events(self, user_id):
-        with self._connect(self.activity_db) as db:
+        with self._open(self.activity_db) as db:
             rows = db.execute(
                 "SELECT id,source,kind,track,artist,seconds,count,at FROM events WHERE uid=? AND kind='play' ORDER BY at DESC, id DESC",
                 (user_id,),
@@ -155,7 +165,7 @@ class ListeningStore:
             return {}
         placeholders = ','.join('?' for _ in track_ids)
         try:
-            with self._connect(self.nav_db) as db:
+            with self._open(self.nav_db) as db:
                 cols = {r[1] for r in db.execute('PRAGMA table_info(media_file)')}
                 wanted = [c for c in ('id', 'title', 'artist', 'album', 'duration') if c in cols]
                 if 'id' not in wanted:

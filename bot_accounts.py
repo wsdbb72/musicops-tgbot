@@ -542,6 +542,7 @@ class AccountUI:
                 rows.insert(1,[{'text':'🎵 每日推荐','callback_data':'acct:daily'},{'text':'📊 我的收听统计','callback_data':'acct:stats'}])
             if n.get('bound'):rows.append([{'text':'🎵 Last.fm 授权与音乐档案','callback_data':'acct:lastfm:status'}])
             if n.get('bound'):rows.append([{'text':'📡 MusicOps 歌单/歌手订阅','callback_data':'acct:sub:list'}])
+            if n.get('bound') or p.get('bound'):rows.append([{'text':'🔑 统计 API 令牌','callback_data':'acct:token'}])
             unbind_row=[]
             if n.get('bound'):unbind_row.append({'text':'🔓 解绑 Navidrome','callback_data':'acct:unbind_ask:navi'})
             if p.get('bound'):unbind_row.append({'text':'🔓 解绑 Plex','callback_data':'acct:unbind_ask:plex'})
@@ -556,6 +557,81 @@ class AccountUI:
                   keyboard=[[{'text':'私聊绑定账号','url':'https://t.me/'+self.bot_username+'?start=bind'}]])
     def error(self, chat_id, result):
         self.send(chat_id, self.esc(_friendly_error_text(result)), keyboard=[[{'text':'查看账号状态','callback_data':'acct:status'}]])
+
+    # ── 个人只读统计 API 令牌（/token，别名 /apikey） ─────────────────────
+    _TOKEN_BUTTONS = [
+        [{'text': '🔄 重新生成（旧令牌立即作废）', 'callback_data': 'acct:token:rotate'}],
+        [{'text': '🗑️ 吊销令牌', 'callback_data': 'acct:token:revoke'}],
+        [{'text': '返回账号状态', 'callback_data': 'acct:status'}],
+    ]
+
+    def _token_require_bound(self, uid):
+        status = self.client.call(uid, 'status')
+        navi = (status.get('navi') or {}).get('bound')
+        plex = (status.get('plex') or {}).get('bound')
+        return bool(navi or plex), status
+
+    def render_token(self, uid):
+        bound, _ = self._token_require_bound(uid)
+        if not bound:
+            self.send(uid, '请先绑定音乐账号，再获取个人统计 API 令牌。',
+                      keyboard=[[{'text': '查看绑定状态', 'callback_data': 'acct:status'}]])
+            return
+        info = self.client.call(uid, 'token_info')
+        if info.get('ok') is False and info.get('code') == 'binding_required':
+            self.send(uid, '请先绑定音乐账号，再获取个人统计 API 令牌。')
+            return
+        if not info.get('configured'):
+            result = self.client.call(uid, 'token_issue')
+            if not result.get('ok') or not result.get('token'):
+                self.error(uid, result)
+                return
+            token = self.esc(result['token'])
+            self.send(uid,
+                      '🔑 <b>个人统计 API 令牌已生成</b>\n'
+                      f'<code>{token}</code>\n\n'
+                      '仅本次显示明文，请妥善保存。令牌只读本人听歌统计，'
+                      '可随时重新生成或吊销；解绑账号时会自动吊销。',
+                      keyboard=self._TOKEN_BUTTONS)
+            return
+        created = info.get('created_at')
+        used = info.get('last_used_at')
+        created_txt = time.strftime('%Y-%m-%d %H:%M', time.localtime(float(created))) if created else '未知'
+        used_txt = time.strftime('%Y-%m-%d %H:%M', time.localtime(float(used))) if used else '尚未使用'
+        self.send(uid,
+                  '🔑 <b>个人统计 API 令牌</b>\n'
+                  f'前缀：<code>{self.esc(info.get("token_prefix") or "")}</code>\n'
+                  f'创建：{created_txt} · 最近使用：{used_txt}\n\n'
+                  '明文仅在首次生成时显示一次；如遗忘请重新生成（旧令牌立即作废）。',
+                  keyboard=self._TOKEN_BUTTONS)
+
+    def handle_token_callback(self, uid, action, keyboard=None):
+        if action == 'acct:token':
+            self.render_token(uid)
+            return True
+        if action == 'acct:token:rotate':
+            self._delete_sensitive_message(uid, keyboard)
+            result = self.client.call(uid, 'token_rotate')
+            if not result.get('ok') or not result.get('token'):
+                self.error(uid, result)
+                return True
+            token = self.esc(result['token'])
+            self.send(uid,
+                      '🔄 <b>已重新生成个人统计 API 令牌</b>，旧令牌立即作废。\n'
+                      f'<code>{token}</code>\n\n仅本次显示明文，请妥善保存。',
+                      keyboard=self._TOKEN_BUTTONS)
+            return True
+        if action == 'acct:token:revoke':
+            self._delete_sensitive_message(uid, keyboard)
+            result = self.client.call(uid, 'token_revoke')
+            if result.get('ok') is False:
+                self.error(uid, result)
+                return True
+            self.send(uid, '🗑️ 已吊销个人统计 API 令牌。如需继续使用，请重新获取。',
+                      keyboard=[[{'text': '🔑 重新获取令牌', 'callback_data': 'acct:token'}]])
+            return True
+        return False
+
     # ── Apple Music 管理员授权管理（/am_auth） ────────────────────────────
     _AM_FLOW_PREFIX = 'amflow:'
     _AM_FLOW_TTL = 600
@@ -1010,6 +1086,8 @@ class AccountUI:
             return None
         saved, _ = self._am_saved_credentials_info(res)
         text = self._am_status_text(res)
+        if saved:
+            text += '\n\n已共用同一套加密账号：输入 1 次 6 位验证码即可同时刷新 ALAC/wrapper 与 Cookie。'
         self.send(uid, text, keyboard=self._am_buttons(saved=saved))
         return res
 
@@ -1521,7 +1599,15 @@ class AccountUI:
         if not uid or (not raw and not doc):return False
         cmd=raw.split(None,1)[0].split('@')[0].lower() if raw.startswith('/') else ''
         args=raw.split(None,1)[1].strip().lower() if len(raw.split(None,1))>1 else ''
-        commands={'/signup','/login','/unbind','/解绑','/sub','/subscribe','/订阅','/download','/status','/bindstatus','/cancel','/services','/daily','/start','/help','/menu','/find','/sync','/health','/stats','/lastfm','/import','/歌单','/merge','/合并'}
+        commands={'/signup','/login','/unbind','/解绑','/sub','/subscribe','/订阅','/download','/status','/bindstatus','/cancel','/services','/daily','/start','/help','/menu','/find','/sync','/health','/stats','/lastfm','/import','/歌单','/merge','/合并','/token','/apikey'}
+        if cmd in ('/token','/apikey'):
+            if chat.get('type','private')!='private':
+                self.send(chat_id or uid, '令牌仅在私聊中发放，避免泄露。',
+                          keyboard=[[{'text':'私聊获取令牌','url':'https://t.me/'+self.bot_username+'?start=token'}]])
+                return True
+            self._delete_sensitive_message(uid, msg)
+            self.render_token(uid)
+            return True
         if cmd in ('/am_auth','/apple_auth'):
             if chat.get('type','private')!='private':
                 self.send(chat_id or uid,'请私聊机器人操作。');return True
@@ -1837,6 +1923,8 @@ class AccountUI:
             else:
                 self.private_link(chat.get('id'))
             return True
+        if action in ('token', 'token:rotate', 'token:revoke'):
+            return self.handle_token_callback(uid, 'acct:' + action, cq.get('message'))
         if action.startswith(('amauth:','am_auth:')):
             if not self._is_admin(uid):
                 self.send(uid, '仅管理员可用。')

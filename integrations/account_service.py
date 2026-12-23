@@ -286,6 +286,9 @@ class AccountService:
               CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT,tg_id INTEGER,kind TEXT,delivered INTEGER DEFAULT 0,
                 attempts INTEGER DEFAULT 0, next_at REAL DEFAULT 0, created_at REAL DEFAULT 0,
                 UNIQUE(tg_id,kind));
+              CREATE TABLE IF NOT EXISTS api_tokens (
+                tg_id INTEGER PRIMARY KEY, user_id TEXT UNIQUE, token_hash TEXT UNIQUE,
+                token_prefix TEXT, created_at REAL, last_used_at REAL);
             ''')
             pin_cols = {r[1] for r in db.execute('PRAGMA table_info(pins)')}
             if 'checked_at' not in pin_cols:
@@ -546,6 +549,70 @@ class AccountService:
     def pin_url(self, pin):
         return 'https://app.plex.tv/auth#?' + urllib.parse.urlencode({'clientID': pin['client'], 'code': pin['code'], 'context[device][product]': 'MusicOps Telegram', 'forwardUrl': 'https://t.me/' + self.config.get('bot_username', 'your_musicops_bot')})
 
+    # ── 个人只读统计 API Token（仅保存 SHA-256 摘要） ──────────────────
+    @staticmethod
+    def _personal_token_hash(token):
+        return hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+    def personal_token_info(self, tg_id):
+        with self.db() as db:
+            row = db.execute(
+                'SELECT token_prefix, created_at, last_used_at FROM api_tokens WHERE tg_id=?', (tg_id,)
+            ).fetchone()
+        if not row:
+            return {'configured': False, 'token_prefix': '', 'created_at': None, 'last_used_at': None}
+        return {
+            'configured': True,
+            'token_prefix': row['token_prefix'] or '',
+            'created_at': row['created_at'],
+            'last_used_at': row['last_used_at'],
+        }
+
+    def issue_personal_token(self, tg_id, rotate=False):
+        row = self.row(tg_id)
+        user_id = str(row.get('nav_id') or '').strip()
+        plex_id = str(row.get('plex_id') or '').strip()
+        if not user_id and not plex_id:
+            raise AccountError('binding_required', '请先绑定音乐账号，再获取统计 API 令牌。')
+        user_id = user_id or ('plex_' + plex_id)
+        token = 'mops_' + secrets.token_urlsafe(32)
+        digest = self._personal_token_hash(token)
+        prefix = token[:10] + '…'
+        now = time.time()
+        with self.db() as db:
+            existing = db.execute('SELECT token_hash FROM api_tokens WHERE tg_id=?', (tg_id,)).fetchone()
+            if existing and not rotate:
+                raise AccountError('token_exists', '已有统计 API 令牌，请重新生成或吊销。')
+            db.execute(
+                'INSERT OR REPLACE INTO api_tokens(tg_id,user_id,token_hash,token_prefix,created_at,last_used_at) VALUES (?,?,?,?,?,NULL)',
+                (tg_id, user_id, digest, prefix, now),
+            )
+        return {'ok': True, 'token': token, 'rotated': bool(existing), 'prefix': prefix}
+
+    def revoke_personal_token(self, tg_id):
+        with self.db() as db:
+            cur = db.execute('DELETE FROM api_tokens WHERE tg_id=?', (tg_id,))
+        return {'ok': True, 'revoked': cur.rowcount > 0}
+
+    def authenticate_personal_token(self, token):
+        token = str(token or '').strip()
+        if not token.startswith('mops_') or len(token) < 40:
+            return None
+        digest = self._personal_token_hash(token)
+        now = time.time()
+        with self.db() as db:
+            row = db.execute('SELECT tg_id, user_id FROM api_tokens WHERE token_hash=?', (digest,)).fetchone()
+            if not row:
+                return None
+            db.execute('UPDATE api_tokens SET last_used_at=? WHERE tg_id=?', (now, row['tg_id']))
+        acct = self.row(row['tg_id'])
+        return {
+            'tg_id': row['tg_id'],
+            'user_id': row['user_id'],
+            'username': acct.get('nav_username') or acct.get('plex_username') or '',
+            'display_name': acct.get('nav_username') or acct.get('plex_username') or '',
+        }
+
     def unbind(self, tg_id, target='all'):
         target = str(target or 'all').strip().lower()
         if target in ('navidrome', 'nav'):
@@ -585,6 +652,8 @@ class AccountService:
                     )
                     db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,))
                     db.execute('DELETE FROM registrations WHERE tg_id=?', (tg_id,))
+                if target == 'all':
+                    db.execute('DELETE FROM api_tokens WHERE tg_id=?', (tg_id,))
                 db.execute("DELETE FROM events WHERE tg_id=? AND kind IN ('binding_complete','plex_authorized')", (tg_id,))
 
         if old_nav_id:
@@ -822,6 +891,14 @@ class AccountService:
                 if not result['ready']:
                     raise AccountError('binding_required', '两端绑定完成后可查看服务指南，请先 /login。')
                 return {'guide': self.config.get('service_guide', '')}
+            if action == 'token_info':
+                return self.personal_token_info(tg_id)
+            if action == 'token_issue':
+                return self.issue_personal_token(tg_id, rotate=False)
+            if action == 'token_rotate':
+                return self.issue_personal_token(tg_id, rotate=True)
+            if action == 'token_revoke':
+                return self.revoke_personal_token(tg_id)
         raise AccountError('unknown_action', '无法识别该操作，请 /help 查看。')
 
     def _check_pending_pin_unlocked(self, tg_id):
@@ -997,6 +1074,11 @@ def main():
             time.sleep(20)
 
     threading.Thread(target=maintain, daemon=True).start()
+    try:
+        from listening_api import start_listening_server
+        start_listening_server(config)
+    except Exception as error:
+        LOG.warning('Listening API deferred: %s', type(error).__name__)
     server = ThreadingHTTPServer(('127.0.0.1', int(config.get('account_port', 4538))), Handler)
     server.daemon_threads = True
     server.serve_forever()

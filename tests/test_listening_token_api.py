@@ -1,0 +1,163 @@
+"""Issue #9/#31: personal read-only statistics token and /v1/open/listening/me* tests."""
+import hashlib
+import json
+import sqlite3
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+for part in ('', 'integrations'):
+    p = str(ROOT / part)
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import bot_accounts as ba
+from listening_api import ListeningHTTPServer, ListeningStore
+
+
+def _make_db(tmp_path):
+    account = tmp_path / 'account.sqlite'
+    activity = tmp_path / 'activity.sqlite'
+    nav = tmp_path / 'nav.sqlite'
+    with sqlite3.connect(account) as db:
+        db.executescript('''
+          CREATE TABLE accounts (tg_id INTEGER PRIMARY KEY, nav_id TEXT, nav_username TEXT, nav_epoch INTEGER,
+            plex_id TEXT, plex_username TEXT, plex_email TEXT, plex_auth_enc TEXT, server_token_enc TEXT,
+            plex_verified_at REAL, pair_state TEXT, pair_error TEXT);
+          CREATE TABLE api_tokens (tg_id INTEGER PRIMARY KEY, user_id TEXT UNIQUE, token_hash TEXT UNIQUE,
+            token_prefix TEXT, created_at REAL, last_used_at REAL);
+        ''')
+        db.execute('INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (5097154800, 'nav-1', 'alice', None, 'plex-1', 'alice', None, None, None, None, None, None))
+    with sqlite3.connect(activity) as db:
+        db.executescript('CREATE TABLE events(id TEXT PRIMARY KEY,uid TEXT,source TEXT,kind TEXT,track TEXT,artist TEXT,seconds REAL,count INT,at REAL);')
+        # 2026-12-22 21:00 +08:00 and 23:30 +08:00
+        db.execute('INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?)', ('play2', 'nav-1', 'plex', 'play', 'track-2', 'Y', 120, 1, 1797931800))
+        db.execute('INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?)', ('play1', 'nav-1', 'navidrome', 'play', 'track-1', 'X', 269, 1, 1797920400))
+        db.execute('INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?)', ('other', 'nav-2', 'plex', 'play', 'track-3', 'Z', 999, 1, 1797920400))
+    with sqlite3.connect(nav) as db:
+        db.executescript('CREATE TABLE media_file(id TEXT, title TEXT, artist TEXT, album TEXT, duration REAL);')
+        db.execute('INSERT INTO media_file VALUES (?,?,?,?,?)', ('track-2', '晴天', '周杰伦', '叶惠美', 269))
+    return account, activity, nav
+
+
+class _FakeClient:
+    def __init__(self, account):
+        self.account = account
+        self.rows = []
+
+    def call(self, uid, action, **data):
+        self.rows.append((uid, action))
+        from account_service import AccountService
+        svc = AccountService({'account_db': str(self.account), 'state_dir': str(self.account.parent),
+                              'nav_db': ':memory:', 'secret': 'x' * 24}, require_secret=False)
+        if action == 'status':
+            return {'navi': {'bound': True}, 'plex': {'bound': True}, 'ready': True}
+        return svc.action(uid, action, data)
+
+
+def test_account_service_token_hash_rotate_and_unbind_revoke(tmp_path):
+    account, _, _ = _make_db(tmp_path)
+    from account_service import AccountService
+    svc = AccountService({'account_db': str(account), 'state_dir': str(tmp_path),
+                          'nav_db': ':memory:', 'secret': 'x' * 24}, require_secret=False)
+    issued = svc.action(5097154800, 'token_issue', {})
+    token = issued['token']
+    assert token.startswith('mops_') and len(token) > 40
+    with sqlite3.connect(account) as db:
+        stored = db.execute('SELECT token_hash,token_prefix FROM api_tokens').fetchone()
+    assert stored[0] == hashlib.sha256(token.encode()).hexdigest()
+    assert token not in str(stored)
+    auth = svc.authenticate_personal_token(token)
+    assert auth['user_id'] == 'nav-1' and auth['tg_id'] == 5097154800
+    assert svc.action(5097154800, 'token_info', {})['configured'] is True
+    rotated = svc.action(5097154800, 'token_rotate', {})
+    assert rotated['token'] != token and svc.authenticate_personal_token(token) is None
+    assert svc.action(5097154800, 'token_revoke', {})['revoked'] is True
+    assert svc.authenticate_personal_token(rotated['token']) is None
+    # /unbind all revokes token
+    fresh = svc.action(5097154800, 'token_issue', {})['token']
+    svc.unbind(5097154800, 'all')
+    assert svc.authenticate_personal_token(fresh) is None
+
+
+def test_listening_http_contract(tmp_path):
+    account, activity, nav = _make_db(tmp_path)
+    from account_service import AccountService
+    svc = AccountService({'account_db': str(account), 'state_dir': str(tmp_path),
+                          'nav_db': ':memory:', 'secret': 'x' * 24}, require_secret=False)
+    token = svc.action(5097154800, 'token_issue', {})['token']
+    store = ListeningStore(account, activity, nav, now=lambda: 1797974400.0)  # 2026-12-23 00:00 +08:00
+    server = ListeningHTTPServer(('127.0.0.1', 0), store)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f'http://127.0.0.1:{server.server_port}'
+
+    def get(path, bearer=token):
+        req = urllib.request.Request(base + path)
+        if bearer is not None:
+            req.add_header('Authorization', 'Bearer ' + str(bearer))
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        status, body = get('/v1/open/listening/me')
+        assert status == 200 and body['profile']['user_id'] == 'nav-1'
+        assert body['profile']['timezone'] == 'Asia/Shanghai'
+        status, body = get('/v1/open/listening/me', bearer='')
+        assert status == 401 and body['code'] == 'AUTH_REQUIRED'
+        status, body = get('/v1/open/listening/me/days?from=2026-12-22&to=2026-12-23')
+        assert status == 200 and len(body['days']) == 2
+        assert body['days'][0]['duration_seconds'] == 389 and body['days'][0]['finalized'] is True
+        assert body['days'][1]['duration_seconds'] == 0 and body['days'][1]['finalized'] is False
+        status, body = get('/v1/open/listening/me/days?from=2026-12-23&to=2026-12-22')
+        assert status == 400 and body['code'] == 'INVALID_REQUEST'
+        status, body = get('/v1/open/listening/me/days?from=2026-01-01&to=2027-01-02')
+        assert status == 400 and body['code'] == 'INVALID_REQUEST'
+        status, body = get('/v1/open/listening/me/history?limit=1')
+        assert status == 200 and len(body['items']) == 1
+        assert body['items'][0]['play_id'] == 'play2'
+        assert body['items'][0]['title'] == '晴天' and body['items'][0]['artist'] == '周杰伦'
+        assert body['items'][0]['artwork_url'].startswith('/v1/media/artwork/')
+        assert 'X-Plex-Token' not in json.dumps(body)
+        assert body['pagination']['has_more'] is True
+        cursor = body['pagination']['next_cursor']
+        status, body2 = get('/v1/open/listening/me/history?limit=1&cursor=' + cursor)
+        assert status == 200 and body2['items'][0]['play_id'] == 'play1'
+        assert body2['pagination']['has_more'] is False
+        status, body = get('/v1/open/listening/me/history?limit=201')
+        assert status == 400 and body['field'] == 'limit'
+        for _ in range(60):
+            get('/v1/open/listening/me')
+        status, body = get('/v1/open/listening/me')
+        assert status == 429 and body['code'] == 'RATE_LIMITED'
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_token_private_only_and_buttons(tmp_path):
+    account, _, _ = _make_db(tmp_path)
+    sent = []
+    ui = ba.AccountUI(lambda chat, text, **kw: sent.append((chat, text, kw)),
+                      lambda *a, **kw: {}, 'test_bot', '',
+                      state=ba.State(str(tmp_path / 'state.sqlite')),
+                      client=_FakeClient(account))
+    ui.handle_message({'text': '/token', 'from': {'id': 5097154800},
+                       'chat': {'id': -100, 'type': 'group'}})
+    assert sent and '私聊' in sent[0][1] and 'mops_' not in sent[0][1]
+    sent.clear()
+    ui.handle_message({'text': '/apikey', 'from': {'id': 5097154800},
+                       'chat': {'id': 5097154800, 'type': 'private'}})
+    assert sent and 'mops_' in sent[0][1] and '仅本次显示明文' in sent[0][1]
+    buttons = ui.buttons({'navi': {'bound': True}, 'plex': {'bound': False}, 'ready': False})
+    assert any(b.get('callback_data') == 'acct:token' for row in buttons for b in row)

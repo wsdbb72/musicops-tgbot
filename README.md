@@ -6,8 +6,10 @@
 
 > **核心引擎项目**：本项目需配合 [wsdbb72/MusicOps](https://github.com/wsdbb72/MusicOps) 后端运行，所有入库任务均由 MusicOps 统一执行无损下载、最佳音质去重（`DSD > 24bit Hi-Res > 16bit CD > 有损`）与全量元数据/封面/带时间轴 LRC 歌词刮削，歌词与简介署名统一为 `Present by MusicOps`。
 
-## 最新版本（v1.0.17）
+## 最新版本（v1.0.19）
 
+- **v1.0.19**：新增私聊 `/token`（别名 `/apikey`）与「🔑 统计 API 令牌」按钮，自助签发/轮换/吊销个人只读统计令牌（服务端仅存 SHA-256 摘要，`/unbind` 解绑账号时联动吊销）；提供 `/v1/open/listening/me`、`/me/days`、`/me/history` 只读统计接口；加固 Telegram 长轮询瞬时断连重试与偏移持久化；`/am_auth` 统一为一次 6 位验证码刷新 ALAC/wrapper 与 Cookie，并明确返回各项布尔状态。
+- **v1.0.18**：过期 Telegram 回调安全忽略并降级日志，避免误报告警。
 - **v1.0.17**：为 Telegram Bot API 调用（`sendMessage`、`editMessageText`、`answerCallbackQuery`、`deleteMessage` 等）增加稳健的瞬时故障自动重试与短退避：仅重试连接错误/超时、HTTP 5xx 与 429（遵循 `retry_after` 并封顶 10s），400/401/403/404 等业务错误不重试，日志全程脱敏不泄露 Bot Token。
 - **v1.0.16**：升级 `/am_auth` 流程：检测到 MusicOps 已加密保存 Apple 凭据时，主按钮直接以 `use_saved=True` 发送 2FA 验证码（免重输账号密码），保留「更换账号密码」与「清除已保存账号」按钮；后端尚未升级时返回优雅错误提示。
 - **v1.0.15**：Apple Music Wrapper 登录与验证码请求超时调整为 130s，与 MusicOps 端 120s 超时对齐。
@@ -64,7 +66,8 @@
 | `/lastfm` | 绑定 Last.fm、同步听歌记录与查看榜单 |
 | `/unbind`、`/解绑` | 解绑 Navidrome 或 Plex 账号 |
 | `/cancel` | 取消当前输入或操作 |
-| `/am_auth`、`/apple_auth` | 管理员私聊专用：Apple Music 授权状态与刷新 |
+| `/token`、`/apikey` | 私聊自助获取/轮换/吊销个人只读统计 API 令牌（群聊仅提示私聊） |
+| `/am_auth`、`/apple_auth` | 管理员私聊专用：Apple Music 授权状态与刷新（一次 6 位验证码同时刷新 ALAC/wrapper 与 Cookie） |
 
 ### 3. Navidrome / Plex / Last.fm 全栈集成（`integrations/`）
 
@@ -73,6 +76,7 @@
 - `integrations/lastfm_bridge.py`：Last.fm 播放记录（Scrobble）自动同步桥接。
 - `integrations/daily.py`：基于 Last.fm 与曲库的每日推荐歌单自动生成。
 - `integrations/activity.py`：活动统计与告警防抖（6 小时同类告警冷却 + 单用户 `TimeoutError` 连续 3 次防抖），支持 Apple Music 失效告警按钮与恢复投递。
+- `integrations/listening_api.py`：个人只读统计 HTTP 服务（`LISTENING_API_PORT` 开启，默认仅监听 `127.0.0.1`），提供 `/v1/open/listening/me`、`/me/days`、`/me/history`；令牌仅以 SHA-256 摘要保存，支持时区、366 天区间、游标分页、安全封面路径与限流。
 
 ## 环境变量配置
 

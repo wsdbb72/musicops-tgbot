@@ -250,6 +250,69 @@ def tg_api(method, token=None, timeout=30, **params):
 # 兼容旧命名/通用封装别名。
 _tg_call = tg_api
 
+
+def tg_poll_updates(token=None, offset=0, timeout=30, http_timeout=40,
+                    allowed_updates='["message","callback_query"]'):
+    """长轮询 getUpdates，瞬时断连/429/5xx 自动重试退避，绝不输出 Token。
+
+    与 tg_api 共用退避策略；409 冲突（多实例抢轮询）不重试，直接如实返回，
+    避免多实例互相踢下线造成持续断联。
+    """
+    mb = _tg_module()
+    tok = str(token or '').strip() or _tg_env_token()
+    if not tok:
+        LOG.error('Telegram API getUpdates 缺少 Bot Token，无法轮询')
+        return {'ok': False, 'error_code': 401, 'description': 'AUTH_REQUIRED', 'result': []}
+    url = f'{TG_API_BASE}/bot{tok}/getUpdates'
+    params = {
+        'offset': offset,
+        'timeout': timeout,
+        'allowed_updates': allowed_updates,
+    }
+    max_attempts = getattr(mb, 'TG_MAX_ATTEMPTS', 3)
+    retryable = getattr(mb, 'TG_RETRYABLE_STATUS', frozenset({429, 500, 502, 503, 504}))
+    for attempt in range(max_attempts):
+        try:
+            resp = requests.get(url, params=params, timeout=http_timeout)
+        except Exception as exc:
+            if _tg_is_retryable_exc(exc) and attempt + 1 < max_attempts:
+                delay = mb._tg_retry_delay(attempt)
+                LOG.warning('Telegram API getUpdates 网络抖动，%.1fs 后自动重试（%s/%s）: %s',
+                            delay, attempt + 2, max_attempts, type(exc).__name__)
+                time.sleep(delay)
+                continue
+            LOG.warning('Telegram API getUpdates 请求失败: %s', type(exc).__name__)
+            return {'ok': False, 'error_code': None, 'description': type(exc).__name__, 'result': []}
+        status = getattr(resp, 'status_code', 0) or 0
+        try:
+            body = resp.json() if hasattr(resp, 'json') else resp
+            if not isinstance(body, dict):
+                raise ValueError('non-dict Telegram response')
+        except Exception:
+            body = {'ok': False, 'description': f'HTTP {status}' if status else 'invalid response'}
+        if body.get('ok') is True:
+            return body
+        try:
+            code = int(status or body.get('error_code') or 0)
+        except (TypeError, ValueError):
+            code = 0
+        desc = body.get('description') or (f'HTTP {code}' if code else 'unknown error')
+        if code == 409:
+            LOG.warning('Telegram API getUpdates 检测到并发轮询冲突，稍后重试')
+            return body
+        if code in retryable and attempt + 1 < max_attempts:
+            delay = mb._tg_retry_delay(attempt, status=code, body=body,
+                                       headers=getattr(resp, 'headers', None))
+            LOG.warning('Telegram API getUpdates 暂时失败 status=%s，%.1fs 后自动重试（%s/%s）: %s',
+                        code, delay, attempt + 2, max_attempts, mb._tg_safe_log(desc, tok))
+            time.sleep(delay)
+            continue
+        LOG.warning('Telegram API getUpdates 返回失败 status=%s: %s',
+                    code, mb._tg_safe_log(desc, tok))
+        return body
+    return {'ok': False, 'error_code': None, 'description': 'retry_exhausted', 'result': []}
+
+
 class State:
     CLEANUP_INTERVAL = 1800
     def __init__(self, filename=None):

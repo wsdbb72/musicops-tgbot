@@ -264,3 +264,53 @@ def test_tg_safe_log_masks_token_and_url():
     assert TOKEN not in masked
     assert 'AAHsecretTOKENvalue' not in masked
     assert 'api.telegram.org/bot<' in masked or 'bot<redacted>' in masked
+
+
+def test_tg_poll_updates_retries_connection_error_then_success(monkeypatch, caplog):
+    sleeps = _fake_sleeps(monkeypatch)
+    calls = []
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append((url, params, timeout))
+        if len(calls) < 3:
+            raise requests.exceptions.ConnectionError(
+                f'connection reset https://api.telegram.org/bot{TOKEN}/getUpdates'
+            )
+        return _json_resp({'ok': True, 'result': [{'update_id': 7}]})
+
+    monkeypatch.setattr(ba.requests, 'get', fake_get)
+    caplog.set_level(logging.WARNING)
+    res = ba.tg_poll_updates(token=TOKEN, offset=7, timeout=30, http_timeout=40)
+    assert res['ok'] is True and res['result'] == [{'update_id': 7}]
+    assert len(calls) == 3 and sleeps == [0.5, 1.5]
+    assert calls[0][1]['offset'] == 7 and calls[0][2] == 40
+    assert TOKEN not in caplog.text and 'AAHsecretTOKENvalue' not in caplog.text
+
+
+def test_tg_poll_updates_does_not_retry_409_conflict(monkeypatch):
+    sleeps = _fake_sleeps(monkeypatch)
+    calls = []
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append(1)
+        return _json_resp({
+            'ok': False, 'error_code': 409,
+            'description': 'Conflict: terminated by other getUpdates request',
+        }, status=409)
+
+    monkeypatch.setattr(ba.requests, 'get', fake_get)
+    res = ba.tg_poll_updates(token=TOKEN)
+    assert res.get('ok') is False and res.get('error_code') == 409
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_tg_poll_updates_exhausted_returns_error(monkeypatch):
+    sleeps = _fake_sleeps(monkeypatch)
+
+    def fake_get(url, params=None, timeout=None):
+        raise requests.exceptions.ConnectionError('remote disconnected')
+
+    monkeypatch.setattr(ba.requests, 'get', fake_get)
+    res = ba.tg_poll_updates(token=TOKEN)
+    assert res.get('ok') is False and res.get('description') == 'ConnectionError'
+    assert sleeps == [0.5, 1.5]

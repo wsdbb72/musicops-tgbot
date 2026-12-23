@@ -136,6 +136,18 @@ def test_listening_http_contract(tmp_path):
         assert body2['pagination']['has_more'] is False
         status, body = get('/v1/open/listening/me/history?limit=201')
         assert status == 400 and body['field'] == 'limit'
+        # from/to are independently optional on history; strict YYYY-MM-DD only
+        status, body = get('/v1/open/listening/me/history?to=2026-12-22')
+        assert status == 200 and [i['play_id'] for i in body['items']] == ['play2', 'play1']
+        status, body = get('/v1/open/listening/me/history?from=2026-12-23')
+        assert status == 200 and body['items'] == []
+        status, body = get('/v1/open/listening/me/history?to=2026-12-21')
+        assert status == 200 and body['items'] == []
+        for bad in ('2026-W51-1', '2026-13-40', '20261222'):
+            status, body = get('/v1/open/listening/me/days?from=' + bad + '&to=2026-12-23')
+            assert status == 400 and body['code'] == 'INVALID_REQUEST'
+            status, body = get('/v1/open/listening/me/history?from=' + bad)
+            assert status == 400 and body['code'] == 'INVALID_REQUEST'
         for _ in range(60):
             get('/v1/open/listening/me')
         status, body = get('/v1/open/listening/me')

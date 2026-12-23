@@ -12,6 +12,7 @@ import base64
 import datetime as dt
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -39,22 +40,34 @@ def _zone(name):
         raise ValueError('时区名称无效')
 
 
+_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+
+
 def _parse_date(raw):
-    if not raw or len(raw) != 10:
+    if not raw or not _DATE_RE.match(raw):
         raise ValueError('日期格式无效')
-    return dt.date.fromisoformat(raw)
+    try:
+        return dt.date.fromisoformat(raw)
+    except ValueError:
+        raise ValueError('日期格式无效')
 
 
 def _parse_range(from_raw, to_raw, required):
     a = (from_raw or '').strip()
     b = (to_raw or '').strip()
-    if not a and not b and not required:
+    if not a and not b:
+        if required:
+            raise ValueError('日期格式无效')
         return None, None
-    start, end = _parse_date(a), _parse_date(b)
-    if start > end:
-        raise ValueError('from 不能晚于 to')
-    if (end - start).days + 1 > MAX_DAYS:
-        raise ValueError('单次查询跨度不能超过 366 天')
+    if required and (not a or not b):
+        raise ValueError('日期格式无效')
+    start = _parse_date(a) if a else None
+    end = _parse_date(b) if b else None
+    if start and end:
+        if start > end:
+            raise ValueError('from 不能晚于 to')
+        if (end - start).days + 1 > MAX_DAYS:
+            raise ValueError('单次查询跨度不能超过 366 天')
     return start, end
 
 
@@ -240,7 +253,7 @@ class ListeningStore:
                 continue
             at = float(ev['at'])
             day = dt.datetime.fromtimestamp(at, zone).date()
-            if start and (day < start or day > end):
+            if (start and day < start) or (end and day > end):
                 continue
             iso = dt.datetime.fromtimestamp(at, zone).isoformat()
             if after and (at > after[0] or (at == after[0] and str(ev['id']) >= after[1])):

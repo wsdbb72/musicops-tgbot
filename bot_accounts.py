@@ -636,8 +636,7 @@ class AccountUI:
     _AM_FLOW_PREFIX = 'amflow:'
     _AM_FLOW_TTL = 600
     _AM_BUTTONS = [
-        [{'text': '🔄 刷新 Wrapper 登录', 'callback_data': 'acct:amauth:login'}],
-        [{'text': '🍪 刷新 Cookie', 'callback_data': 'acct:amauth:cookie'}],
+        [{'text': '🔐 登录并刷新 ALAC 与 Cookie', 'callback_data': 'acct:amauth:refresh'}],
         [
             {'text': '📊 重新检测', 'callback_data': 'acct:amauth:status'},
             {'text': '❌ 取消', 'callback_data': 'acct:amauth:cancel'},
@@ -994,9 +993,8 @@ class AccountUI:
     def _am_buttons(self, saved=False):
         if saved:
             return [
-                [{'text': '🔐 直接发送 2FA 验证码', 'callback_data': 'acct:amauth:saved'}],
+                [{'text': '🔐 刷新 ALAC 与 Cookie（2FA）', 'callback_data': 'acct:amauth:refresh'}],
                 [{'text': '🔑 更换账号密码', 'callback_data': 'acct:amauth:login'}],
-                [{'text': '🍪 刷新 Cookie', 'callback_data': 'acct:amauth:cookie'}],
                 [{'text': '🗑 清除已保存账号', 'callback_data': 'acct:amauth:clear_saved'}],
                 [
                     {'text': '📊 重新检测', 'callback_data': 'acct:amauth:status'},
@@ -1087,16 +1085,26 @@ class AccountUI:
         saved, _ = self._am_saved_credentials_info(res)
         text = self._am_status_text(res)
         if saved:
-            text += '\n\n已共用同一套加密账号：输入 1 次 6 位验证码即可同时刷新 ALAC/wrapper 与 Cookie。'
+            text += '\n\n已共用同一套加密账号：点击「🔐 刷新 ALAC 与 Cookie（2FA）」并回复 1 次 6 位验证码，即可同时刷新 ALAC/wrapper 与 Cookie，无需发送 Cookie。'
+        else:
+            text += '\n\n首次使用需输入 1 次 Apple ID 邮箱与密码（由服务端 Vault 加密保存，机器人不留存明文），随后回复 6 位 2FA 验证码即可同时刷新 ALAC/wrapper 与 Cookie，无需发送 Cookie。'
         self.send(uid, text, keyboard=self._am_buttons(saved=saved))
         return res
 
     def _am_begin_wrapper_login(self, uid):
         self._am_abort_flow(uid, call_cancel=True)
         self._am_put_flow(uid, 'wrapper_credentials')
-        self.send(uid, '请直接发送 Apple ID 邮箱与密码（两行或空格分隔），也可先发邮箱再发密码。\n提交成功后服务端会加密保存，后续只需输入 2FA 验证码。\n\n/cancel 可取消。')
+        self.send(uid, '首次需要绑定 Apple 账号：请发送 Apple ID 邮箱与密码（两行或空格分隔），也可先发邮箱再发密码。\n提交后由服务端 Vault 加密保存，后续只需回复 6 位 2FA 验证码即可统一刷新 ALAC/wrapper 与 Cookie，无需发送 Cookie。\n\n/cancel 可取消。')
 
-    def _am_begin_saved_wrapper_login(self, uid):
+    @staticmethod
+    def _am_missing_saved_credentials(text):
+        low = str(text or '').lower()
+        return any(tok in low for tok in (
+            'saved_credentials_missing', '尚未保存', '未保存', '没有保存',
+            'saved credentials', 'no saved', 'not configured',
+        ))
+
+    def _am_begin_saved_wrapper_login(self, uid, fallback_to_manual=True):
         self._am_abort_flow(uid, call_cancel=True)
         try:
             res = self._am_bridge().start_apple_music_wrapper_login(
@@ -1104,9 +1112,38 @@ class AccountUI:
             )
         except Exception as exc:
             self._am_abort_flow(uid, call_cancel=True)
-            self.send(uid, '❌ 登录失败：' + self._am_reason(exc))
+            reason = self._am_reason(exc)
+            if fallback_to_manual and self._am_missing_saved_credentials(reason):
+                self._am_begin_wrapper_login(uid)
+                return
+            self.send(uid, '❌ 登录失败：' + reason)
             return
+        if isinstance(res, dict) and (res.get('ok') is False or res.get('success') is False or str(res.get('state') or '').lower() == 'failed'):
+            reason = self._am_reason(
+                self._am_find_deep(res, ('error', 'message', 'reason')) or res
+            )
+            if fallback_to_manual and self._am_missing_saved_credentials(reason):
+                self._am_begin_wrapper_login(uid)
+                return
         self._am_handle_login_response(uid, res)
+
+    def _am_begin_unified_refresh(self, uid):
+        """统一的 Apple Music 授权刷新：复用 Vault 账号直发 2FA 验证码；未保存则先引导绑定一次。"""
+        self._am_abort_flow(uid, call_cancel=True)
+        try:
+            res = self._am_bridge().get_apple_music_wrapper_status()
+        except Exception:
+            res = None
+        if isinstance(res, dict):
+            saved, _ = self._am_saved_credentials_info(res)
+        else:
+            saved = None
+        if saved is True:
+            self._am_begin_saved_wrapper_login(uid)
+        elif saved is False:
+            self._am_begin_wrapper_login(uid)
+        else:
+            self._am_begin_saved_wrapper_login(uid, fallback_to_manual=True)
 
     def _am_clear_saved_credentials(self, uid):
         self._am_abort_flow(uid, call_cancel=True)
@@ -1123,9 +1160,29 @@ class AccountUI:
         self.send(uid, '✅ 已清除服务端保存的账号凭据，后续需重新发送账号密码登录。')
 
     def _am_begin_cookie_refresh(self, uid):
-        self._am_abort_flow(uid, call_cancel=True)
-        self._am_put_flow(uid, 'cookie')
-        self.send(uid, '请直接发送 music.apple.com_cookies.json / .txt 文件，或粘贴 Cookie 文本。\n\n/cancel 可取消。')
+        # 兼容旧按钮/旧告警的「刷新 Cookie」入口：统一改走代登录 + 2FA 流程，不再要求用户发送 Cookie。
+        self._am_begin_unified_refresh(uid)
+
+    def _am_unified_success_text(self, res):
+        res = res if isinstance(res, dict) else {}
+        wrapper_ok = self._am_as_bool(self._am_find_deep(res, ('wrapper_logged_in', 'logged_in')))
+        alac_ok = self._am_as_bool(self._am_find_deep(res, ('alac_ready',)))
+        cookie_valid = self._am_as_bool(self._am_find_deep(res, ('cookie_valid',)))
+        cookie_synced = self._am_as_bool(self._am_find_deep(res, ('cookie_synced',)))
+        if cookie_valid is True or cookie_synced is True:
+            return '✅ 登录成功：ALAC/wrapper 与 Cookie 已统一刷新，均可用。'
+        if cookie_valid is False or cookie_synced is False:
+            backend_msg = self._am_backend_message(res)
+            detail = ''
+            if backend_msg and '单独更新 Cookie' not in backend_msg and '/am_auth' not in backend_msg:
+                detail = '（' + backend_msg[:120] + '）'
+            head = '⚠️ Wrapper 登录成功'
+            if alac_ok is True:
+                head += '，ALAC 已就绪'
+            elif alac_ok is False or wrapper_ok is False:
+                head += '，但 ALAC 尚未就绪'
+            return head + '，Cookie 未同步' + detail + '。请稍后点击「🔐 刷新 ALAC 与 Cookie（2FA）」重试统一刷新。'
+        return '✅ 登录成功：ALAC/wrapper 与 Cookie 已统一刷新。'
 
     def _am_handle_login_response(self, uid, res, fallback_sid=''):
         normalized, session_id, raw_phones, src = self._am_login_info(res)
@@ -1155,7 +1212,7 @@ class AccountUI:
                 self.send(uid, 'Apple 已触发双重认证，请查看受信任设备弹窗或短信验证码，回复 6 位验证码。')
         elif normalized == 'authenticated':
             self._am_clear_flow(uid)
-            self.send(uid, '✅ 登录成功，ALAC 已就绪。')
+            self.send(uid, self._am_unified_success_text(res))
         else:
             reason_val = self._am_find_deep(res, ('error', 'message', 'reason', 'detail', 'description'))
             if reason_val is None and isinstance(src, dict) and any(k in src for k in ('error', 'message', 'reason', 'detail')):
@@ -1184,7 +1241,7 @@ class AccountUI:
         normalized, _, _, src = self._am_login_info(res)
         self._am_clear_flow(uid)
         if normalized == 'authenticated':
-            self.send(uid, '✅ 登录成功，ALAC 已就绪。')
+            self.send(uid, self._am_unified_success_text(res))
         else:
             reason_val = self._am_find_deep(res, ('error', 'message', 'reason', 'detail', 'description'))
             if reason_val is None and isinstance(src, dict) and any(k in src for k in ('error', 'message', 'reason', 'detail')):
@@ -1316,40 +1373,13 @@ class AccountUI:
     def _handle_am_flow_message(self, uid, msg, entered, raw, flow, doc=None):
         step = flow.get('step')
         if step == 'cookie':
-            if doc:
-                name = str(doc.get('file_name') or doc.get('name') or '').lower()
-                if name.endswith('.apk') and not self._am_looks_cookie_document(doc):
-                    self._am_upload_apk_document(uid, msg, doc)
-                    return True
-                self._delete_sensitive_message(uid, msg)
-                try:
-                    content = self._am_read_document_text(msg, doc)
-                except Exception as exc:
-                    self.send(uid, '❌ 读取 Cookie 文件失败：' + self._am_reason(exc))
-                    return True
-                if not str(content or '').strip():
-                    self.send(uid, '未读取到 Cookie 内容，请重新发送或 /cancel 取消。')
-                    return True
-                self._am_refresh_cookie_content(uid, content)
-                return True
-            if raw:
-                self._delete_sensitive_message(uid, msg)
-                self._am_refresh_cookie_content(uid, raw)
-                return True
+            # 旧版本遗留的 Cookie 流程状态：直接迁移为代登录 + 2FA 统一刷新。
+            self._delete_sensitive_message(uid, msg)
+            self._am_begin_unified_refresh(uid)
             return True
         if step in ('wrapper_credentials', 'wrapper_password'):
             if doc:
-                if self._am_looks_cookie_document(doc):
-                    self._delete_sensitive_message(uid, msg)
-                    try:
-                        content = self._am_read_document_text(msg, doc)
-                    except Exception:
-                        content = ''
-                    if content:
-                        self._am_refresh_cookie_content(uid, content)
-                        return True
-                else:
-                    self._delete_sensitive_message(uid, msg)
+                self._delete_sensitive_message(uid, msg)
                 self.send(uid, '请发送 Apple ID 邮箱与密码文本，或 /cancel 取消。')
                 return True
             if not raw:
@@ -1416,8 +1446,8 @@ class AccountUI:
         if rest in ('clear_saved', 'clear_credentials', 'delete_saved'):
             self._am_clear_saved_credentials(uid)
             return True
-        if rest in ('cookie', 'refresh_cookie', 'refresh'):
-            self._am_begin_cookie_refresh(uid)
+        if rest in ('cookie', 'refresh_cookie', 'refresh', 'refresh_auth', 'unified'):
+            self._am_begin_unified_refresh(uid)
             return True
         if rest in ('status', 'check', 'refresh_status'):
             self._am_abort_flow(uid, call_cancel=True)
@@ -1614,7 +1644,12 @@ class AccountUI:
             if not self._is_admin(uid):
                 self.send(uid,'仅管理员可用。');return True
             self._am_abort_flow(uid, call_cancel=True)
-            self.render_am_auth_status(uid)
+            res = self.render_am_auth_status(uid)
+            if isinstance(res, dict):
+                saved, _ = self._am_saved_credentials_info(res)
+                if not saved:
+                    # 尚未保存加密凭据：直接进入首次绑定引导（仅采集一次账号密码，随后只需 2FA）。
+                    self._am_begin_wrapper_login(uid)
             return True
         if chat.get('type','private')!='private':
             if cmd in commands: self.private_link(chat_id);return True

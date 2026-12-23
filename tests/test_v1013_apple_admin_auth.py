@@ -147,11 +147,14 @@ def test_am_auth_status_panel_and_admin_help(tmp_path, monkeypatch):
     })
     ui, ba, sent, tg_calls = _make_ui(tmp_path)
     assert ui.handle_message(_msg(ADMIN, '/am_auth')) is True
-    text = sent[-1][0][1]
+    # 未保存凭据时先发状态面板，再自动进入首次绑定引导（不再提示发送 Cookie）
+    text = sent[-2][0][1]
     assert 'Cookie：有效' in text and 'US' in text
     assert 'Wrapper / ALAC：已就绪' in text
-    labels = [b['text'] for b in _flat_buttons(sent[-1])]
-    assert labels == ['🔄 刷新 Wrapper 登录', '🍪 刷新 Cookie', '📊 重新检测', '❌ 取消']
+    assert '无需发送 Cookie' in text
+    labels = [b['text'] for b in _flat_buttons(sent[-2])]
+    assert labels == ['🔐 登录并刷新 ALAC 与 Cookie', '📊 重新检测', '❌ 取消']
+    assert 'Apple ID 邮箱与密码' in sent[-1][0][1] and '2FA 验证码' in sent[-1][0][1]
     assert called == [1]
 
     assert ui.handle_message(_msg(ADMIN, '/apple_auth')) is True
@@ -173,7 +176,7 @@ def test_am_auth_status_variants(tmp_path, monkeypatch, payload, expect):
     monkeypatch.setattr(mb, 'get_apple_music_wrapper_status', lambda: payload)
     ui, ba, sent, _ = _make_ui(tmp_path)
     ui.handle_message(_msg(ADMIN, '/am_auth'))
-    text = sent[-1][0][1]
+    text = sent[-2][0][1]
     for token in expect:
         assert token in text
 
@@ -222,7 +225,7 @@ def test_am_auth_wrapper_single_phone_sms_flow_and_message_delete(tmp_path, monk
     assert ui.handle_message(_msg(ADMIN, '123456', message_id=12)) is True
     assert any(a and a[0] == 'deleteMessage' and k.get('message_id') == 12 for a, k in tg_calls)
     assert verifies == [('s1', '123456')]
-    assert '登录成功' in sent[-1][0][1] and 'ALAC 已就绪' in sent[-1][0][1]
+    assert '登录成功' in sent[-1][0][1] and 'ALAC' in sent[-1][0][1] and 'Cookie' in sent[-1][0][1]
     assert ui.state.get('amflow:' + str(ADMIN)) is None
     # 日志不包含密码/验证码
     log_text = '\n'.join(r.getMessage() for r in caplog.records)
@@ -395,8 +398,61 @@ def test_am_auth_prefers_backend_message_for_two_factor_and_sms(tmp_path, monkey
     assert sent[-1][0][1] == custom
 
 
-# ── 4. Cookie 文本/文件刷新与 APK 上传 ────────────────────────────────────
-def test_am_auth_cookie_text_and_file_refresh(tmp_path, monkeypatch):
+# ── 4. 旧 Cookie 按钮/流程迁移到统一代登录 + 2FA；仅保留隐藏降级通道 ─────────
+def test_am_auth_cookie_callback_redirects_to_unified_login(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    starts = []
+    monkeypatch.setattr(mb, 'get_apple_music_wrapper_status', lambda: {
+        'saved_credentials_configured': False,
+        'wrapper': {'enabled': True, 'apk_uploaded': True, 'logged_in': False},
+    })
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login', lambda *a, **k: starts.append((a, k)) or {'state': 'awaiting_code', 'session_id': 'u1'})
+    ui, ba, sent, _ = _make_ui(tmp_path)
+
+    # 旧「刷新 Cookie」回调绝不再提示粘贴/发送 Cookie，而是走首次账号密码 + 2FA 统一流程
+    ui.handle_callback({'id': 'cb1', 'data': 'acct:amauth:cookie', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    prompt = sent[-1][0][1]
+    assert 'music.apple.com_cookies' not in prompt and '粘贴 Cookie' not in prompt
+    assert 'Apple ID 邮箱与密码' in prompt and '2FA' in prompt and 'Cookie' in prompt
+    assert ui.state.get('amflow:' + str(ADMIN)).get('step') == 'wrapper_credentials'
+
+    # 已保存账号时，旧回调直接复用 Vault 凭据只发 2FA
+    monkeypatch.setattr(mb, 'get_apple_music_wrapper_status', lambda: {
+        'saved_credentials_configured': True,
+        'saved_account_masked': 'a***@example.com',
+    })
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login', lambda *a, **k: starts.append((a, k)) or {
+        'state': 'awaiting_2fa_code', 'session_id': 'u2', 'message': '已使用已保存账号，请输入 6 位 2FA 验证码。',
+    })
+    ui.handle_callback({'id': 'cb2', 'data': 'acct:amauth:refresh', 'from': {'id': ADMIN},
+                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
+    assert starts[-1] == (('', ''), {'prefer_sms': True, 'use_saved': True})
+    assert '6 位 2FA 验证码' in sent[-1][0][1]
+
+
+def test_am_auth_legacy_cookie_flow_state_migrates_without_accepting_cookie(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    refreshes = []
+    monkeypatch.setattr(mb, 'refresh_apple_music_cookies',
+                        lambda content, fmt='auto': refreshes.append(content) or {'ok': True})
+    monkeypatch.setattr(mb, 'get_apple_music_wrapper_status', lambda: {'saved_credentials_configured': True})
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login', lambda *a, **k: {
+        'state': 'awaiting_2fa_code', 'session_id': 'legacy-1', 'message': '请输入 6 位 2FA 验证码。',
+    })
+    ui, ba, sent, tg_calls = _make_ui(tmp_path)
+    ui._am_put_flow(ADMIN, 'cookie')
+    cookie_text = '{"cookies":[{"domain":"music.apple.com","value":"secret-cookie-value"}]}'
+    assert ui.handle_message(_msg(ADMIN, cookie_text, message_id=60)) is True
+    assert refreshes == []
+    assert any(a and a[0] == 'deleteMessage' and k.get('message_id') == 60 for a, k in tg_calls)
+    assert 'music.apple.com_cookies' not in sent[-1][0][1]
+    assert ui.state.get('amflow:' + str(ADMIN)).get('step') == 'wrapper_sms'
+
+
+def test_am_auth_hidden_admin_cookie_fallback_still_updates(tmp_path, monkeypatch):
     import musicops_bridge as mb
 
     calls = []
@@ -408,9 +464,6 @@ def test_am_auth_cookie_text_and_file_refresh(tmp_path, monkeypatch):
                         lambda content, fmt='auto': calls.append((content, fmt)) or next(responses))
     ui, ba, sent, tg_calls = _make_ui(tmp_path)
 
-    ui.handle_callback({'id': 'cb1', 'data': 'acct:amauth:cookie', 'from': {'id': ADMIN},
-                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
-    assert 'Cookie' in sent[-1][0][1] and 'music.apple.com_cookies.json' in sent[-1][0][1]
     cookie_text = '{"cookies":[{"domain":"music.apple.com","value":"secret-cookie-value"}]}'
     ui.handle_message(_msg(ADMIN, cookie_text, message_id=61))
     assert any(a and a[0] == 'deleteMessage' and k.get('message_id') == 61 for a, k in tg_calls)
@@ -418,9 +471,6 @@ def test_am_auth_cookie_text_and_file_refresh(tmp_path, monkeypatch):
     assert 'Cookie 已更新' in sent[-1][0][1] and '区服：JP' in sent[-1][0][1] and '订阅：已订阅' in sent[-1][0][1]
     assert ui.state.get('amflow:' + str(ADMIN)) is None
 
-    # Cookie 文件
-    ui.handle_callback({'id': 'cb2', 'data': 'acct:amauth:cookie', 'from': {'id': ADMIN},
-                        'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
     file_content = b'[{"domain":"music.apple.com","value":"file-cookie"}]'
     doc_msg = _msg(ADMIN, '', message_id=62, document={
         'file_name': 'music.apple.com_cookies.json', 'file_bytes': file_content,
@@ -459,8 +509,38 @@ def test_am_auth_apk_upload_document(tmp_path, monkeypatch):
     assert 'APK 已上传' in sent[-1][0][1]
 
 
+
+def test_am_auth_unified_success_reports_alac_and_cookie(tmp_path, monkeypatch):
+    import musicops_bridge as mb
+
+    monkeypatch.setattr(mb, 'start_apple_music_wrapper_login',
+                        lambda *a, **k: {'state': 'awaiting_2fa_code', 'session_id': 'uni-1'})
+    ui, ba, sent, _ = _make_ui(tmp_path)
+    ui._am_begin_wrapper_login(ADMIN)
+    ui.handle_message(_msg(ADMIN, 'u@example.com pw', message_id=201))
+    monkeypatch.setattr(mb, 'verify_apple_music_wrapper_login', lambda sid, code: {
+        'ok': True, 'state': 'authenticated', 'wrapper_logged_in': True,
+        'alac_ready': True, 'cookie_valid': True, 'cookie_synced': True,
+    })
+    ui.handle_message(_msg(ADMIN, '135790', message_id=202))
+    text = sent[-1][0][1]
+    assert '登录成功' in text and 'ALAC/wrapper' in text and 'Cookie' in text and '统一刷新' in text
+
+    # 后端明确返回 Cookie 未同步时如实提示并引导重试统一刷新，不提示发送 Cookie
+    ui._am_begin_wrapper_login(ADMIN)
+    ui.handle_message(_msg(ADMIN, 'v@example.com pw', message_id=203))
+    monkeypatch.setattr(mb, 'verify_apple_music_wrapper_login', lambda sid, code: {
+        'ok': True, 'state': 'authenticated', 'wrapper_logged_in': True,
+        'alac_ready': True, 'cookie_valid': False, 'cookie_synced': False,
+        'message': 'wrapper 未提供 Cookie 导出，请通过 /am_auth 单独更新 Cookie',
+    })
+    ui.handle_message(_msg(ADMIN, '246802', message_id=204))
+    text = sent[-1][0][1]
+    assert 'Wrapper 登录成功' in text and 'Cookie 未同步' in text and '重试统一刷新' in text
+    assert '单独更新 Cookie' not in text and '请直接发送' not in text
+
 # ── 5. 失效提醒联动按钮 ────────────────────────────────────────────────────
-def test_alert_delivery_attaches_apple_refresh_buttons(tmp_path):
+def test_alert_delivery_attaches_apple_refresh_buttons(tmp_path, monkeypatch):
     from integrations.activity import Activity
 
     cfg = {'state_dir': str(tmp_path), 'admin_tg_id': ADMIN}
@@ -476,15 +556,18 @@ def test_alert_delivery_attaches_apple_refresh_buttons(tmp_path):
     assert row is not None
     keyboard = json.loads(row['keyboard'])
     flat = [b for r in keyboard for b in r]
-    assert [b['text'] for b in flat] == ['🔄 刷新 Wrapper 登录', '🍪 刷新 Cookie']
-    assert [b['callback_data'] for b in flat] == ['acct:amauth:login', 'acct:amauth:cookie']
+    assert [b['text'] for b in flat] == ['🔐 刷新 Apple Music 授权（2FA）']
+    assert [b['callback_data'] for b in flat] == ['acct:amauth:refresh']
 
-    # 按钮回调可直接进入管理员刷新流程
+    # 按钮回调可直接进入管理员统一刷新流程（未保存凭据时引导首次绑定账号）
+    import musicops_bridge as mb
+    monkeypatch.setattr(mb, 'get_apple_music_wrapper_status', lambda: {'saved_credentials_configured': False})
     ui, ba, sent, _ = _make_ui(tmp_path / 'ui')
-    login_cb = flat[0]['callback_data']
-    assert ui.handle_callback({'id': 'cb-alert', 'data': login_cb, 'from': {'id': ADMIN},
+    refresh_cb = flat[0]['callback_data']
+    assert ui.handle_callback({'id': 'cb-alert', 'data': refresh_cb, 'from': {'id': ADMIN},
                                'message': {'chat': {'id': ADMIN, 'type': 'private'}}}) is True
     assert 'Apple ID 邮箱与密码' in sent[-1][0][1]
+    assert '发送 Cookie' in sent[-1][0][1] and '无需发送 Cookie' in sent[-1][0][1]
 
     # 普通告警不附带按钮
     act.alert('job:disk-full', '磁盘空间不足')
@@ -545,25 +628,30 @@ def test_am_auth_saved_credentials_panel_and_buttons(tmp_path, monkeypatch):
     text = sent[-1][0][1]
     assert masked in text and '已保存账号' in text
     labels = [b['text'] for b in _flat_buttons(sent[-1])]
-    assert '🔐 直接发送 2FA 验证码' in labels
+    assert '🔐 刷新 ALAC 与 Cookie（2FA）' in labels
     assert '🔑 更换账号密码' in labels
     assert '🗑 清除已保存账号' in labels
-    assert labels[0] == '🔐 直接发送 2FA 验证码'
+    assert labels[0] == '🔐 刷新 ALAC 与 Cookie（2FA）'
+    assert all('Cookie' not in b['text'] or 'ALAC 与 Cookie' in b['text'] for b in _flat_buttons(sent[-1]))
 
-    # saved_credentials_configured=False：保留原引导并明确提示加密保存
+    # saved_credentials_configured=False：发 /am_auth 自动进入首次账号密码 + 2FA 引导，不要求发 Cookie
     monkeypatch.setattr(mb, 'get_apple_music_wrapper_status', lambda: {
         'cookie': {'valid': False, 'region': 'JP'},
         'wrapper': {'enabled': True, 'apk_uploaded': True, 'logged_in': False},
         'saved_credentials_configured': False,
     })
     ui.handle_message(_msg(ADMIN, '/am_auth'))
-    text = sent[-1][0][1]
-    assert '未保存' in text and masked not in text
-    labels = [b['text'] for b in _flat_buttons(sent[-1])]
-    assert labels == ['🔄 刷新 Wrapper 登录', '🍪 刷新 Cookie', '📊 重新检测', '❌ 取消']
-    buttons = _flat_buttons(sent[-1])
-    login_cb = next(b['callback_data'] for b in buttons if b['text'] == '🔄 刷新 Wrapper 登录')
-    ui.handle_callback({'id': 'cb1', 'data': login_cb, 'from': {'id': ADMIN},
+    text = sent[-2][0][1]
+    assert '未保存' in text and masked not in text and '无需发送 Cookie' in text
+    labels = [b['text'] for b in _flat_buttons(sent[-2])]
+    assert labels == ['🔐 登录并刷新 ALAC 与 Cookie', '📊 重新检测', '❌ 取消']
+    prompt = sent[-1][0][1]
+    assert 'Apple ID 邮箱与密码' in prompt and '加密保存' in prompt and '2FA 验证码' in prompt
+    assert '无需发送 Cookie' in prompt
+    assert ui.state.get('amflow:' + str(ADMIN)).get('step') == 'wrapper_credentials'
+
+    # 未保存时点击主按钮也进入同一首次引导
+    ui.handle_callback({'id': 'cb1', 'data': 'acct:amauth:refresh', 'from': {'id': ADMIN},
                         'message': {'chat': {'id': ADMIN, 'type': 'private'}}})
     prompt = sent[-1][0][1]
     assert 'Apple ID 邮箱与密码' in prompt and '加密保存' in prompt and '2FA 验证码' in prompt
@@ -589,7 +677,8 @@ def test_am_auth_saved_login_direct_2fa_and_message_delete(tmp_path, monkeypatch
     ui, ba, sent, tg_calls = _make_ui(tmp_path)
     ui.handle_message(_msg(ADMIN, '/am_auth'))
     buttons = _flat_buttons(sent[-1])
-    saved_cb = next(b['callback_data'] for b in buttons if b['text'] == '🔐 直接发送 2FA 验证码')
+    saved_cb = next(b['callback_data'] for b in buttons if b['text'] == '🔐 刷新 ALAC 与 Cookie（2FA）')
+    assert saved_cb == 'acct:amauth:refresh'
     assert ui.handle_callback({'id': 'cb1', 'data': saved_cb, 'from': {'id': ADMIN},
                                'message': {'chat': {'id': ADMIN, 'type': 'private'}}}) is True
     assert starts == [('', '', True, True)]

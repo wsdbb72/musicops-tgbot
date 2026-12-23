@@ -286,8 +286,7 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
         if not failure:
             return None
         return [[
-            {'text': '🔄 刷新 Wrapper 登录', 'callback_data': 'acct:amauth:login'},
-            {'text': '🍪 刷新 Cookie', 'callback_data': 'acct:amauth:cookie'},
+            {'text': '🔐 刷新 Apple Music 授权（2FA）', 'callback_data': 'acct:amauth:refresh'},
         ]]
 
     def queue(self, key, chat, text, keyboard=None):

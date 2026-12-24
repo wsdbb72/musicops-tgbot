@@ -253,7 +253,7 @@ class ListeningStore:
         url = base + '/rest/getCoverArt.view?' + urlencode(query)
         req = urllib.request.Request(url, method='GET')
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=60) as resp:
                 ctype = (resp.headers.get('Content-Type') or '').split(';')[0].strip().lower()
                 data = resp.read(MAX_ARTWORK_BYTES + 1)
         except urllib.error.HTTPError:
@@ -411,23 +411,29 @@ class ListeningHandler(BaseHTTPRequestHandler):
 
     def _json(self, status, body, retry_after=None):
         raw = json.dumps(body, ensure_ascii=False).encode('utf-8')
-        self.send_response(status)
-        self.send_header('Content-Type', 'application/json; charset=utf-8')
-        self.send_header('Cache-Control', 'no-store')
-        self.send_header('Content-Length', str(len(raw)))
-        if retry_after is not None:
-            self.send_header('Retry-After', str(retry_after))
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(raw)))
+            if retry_after is not None:
+                self.send_header('Retry-After', str(retry_after))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def _image(self, data, content_type):
-        self.send_response(200)
-        self.send_header('Content-Type', content_type or 'image/jpeg')
-        self.send_header('Cache-Control', 'private, no-store')
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Length', str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', content_type or 'image/jpeg')
+            self.send_header('Cache-Control', 'private, no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def _error(self, status, code, field=None, message=None, retry_after=None):
         body = {'ok': False, 'code': code}

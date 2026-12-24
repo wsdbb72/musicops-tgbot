@@ -565,6 +565,14 @@ class AccountUI:
         [{'text': '返回账号状态', 'callback_data': 'acct:status'}],
     ]
 
+    def _token_buttons(self, token=None):
+        """签发/重新生成的消息额外提供一键复制按钮；状态查看与群聊不出现明文按钮。"""
+        rows = []
+        if token:
+            rows.append([{'text': '📋 复制令牌', 'copy_text': {'text': str(token)}}])
+        rows.extend(self._TOKEN_BUTTONS)
+        return rows
+
     def _token_require_bound(self, uid):
         status = self.client.call(uid, 'status')
         navi = (status.get('navi') or {}).get('bound')
@@ -586,13 +594,13 @@ class AccountUI:
             if not result.get('ok') or not result.get('token'):
                 self.error(uid, result)
                 return
-            token = self.esc(result['token'])
+            token = str(result['token']).strip()
             self.send(uid,
                       '🔑 <b>个人统计 API 令牌已生成</b>\n'
-                      f'<code>{token}</code>\n\n'
+                      f'<code>{self.esc(token)}</code>\n\n'
                       '仅本次显示明文，请妥善保存。令牌只读本人听歌统计，'
                       '可随时重新生成或吊销；解绑账号时会自动吊销。',
-                      keyboard=self._TOKEN_BUTTONS)
+                      keyboard=self._token_buttons(token))
             return
         created = info.get('created_at')
         used = info.get('last_used_at')
@@ -603,7 +611,7 @@ class AccountUI:
                   f'前缀：<code>{self.esc(info.get("token_prefix") or "")}</code>\n'
                   f'创建：{created_txt} · 最近使用：{used_txt}\n\n'
                   '明文仅在首次生成时显示一次；如遗忘请重新生成（旧令牌立即作废）。',
-                  keyboard=self._TOKEN_BUTTONS)
+                  keyboard=self._token_buttons())
 
     def handle_token_callback(self, uid, action, keyboard=None):
         if action == 'acct:token':
@@ -615,11 +623,11 @@ class AccountUI:
             if not result.get('ok') or not result.get('token'):
                 self.error(uid, result)
                 return True
-            token = self.esc(result['token'])
+            token = str(result['token']).strip()
             self.send(uid,
                       '🔄 <b>已重新生成个人统计 API 令牌</b>，旧令牌立即作废。\n'
-                      f'<code>{token}</code>\n\n仅本次显示明文，请妥善保存。',
-                      keyboard=self._TOKEN_BUTTONS)
+                      f'<code>{self.esc(token)}</code>\n\n仅本次显示明文，请妥善保存。',
+                      keyboard=self._token_buttons(token))
             return True
         if action == 'acct:token:revoke':
             self._delete_sensitive_message(uid, keyboard)
@@ -1061,12 +1069,25 @@ class AccountUI:
         if logged is None:
             logged = self._am_as_bool(self._am_find(alac, 'ready', 'logged_in', 'authenticated', 'available', 'enabled'))
 
+        # A healthy wrapper with a valid Cookie and saved credentials but
+        # logged_in=false is a transient native worker recycle (503 worker_busy),
+        # not an expired Apple ID session. Do not ask the user to re-login.
+        wrapper_healthy = self._am_as_bool(self._am_find(res, 'healthy', 'wrapper_healthy'))
+        saved_credentials = self._am_as_bool(
+            self._am_find(res, 'saved_credentials_configured', 'credentials_configured')
+        )
+        transient_recovery = (
+            logged is False and wrapper_healthy is True
+            and cookie_ok is True and saved_credentials is True
+        )
         if enabled is False or state_txt in ('disabled', 'not_enabled', 'off', 'unavailable'):
             wrapper_line = '🎛 Wrapper / ALAC：未启用'
         elif apk_missing or apk_ok is False or state_txt in ('missing_apk', 'apk_missing', 'no_apk', 'apk_not_found'):
             wrapper_line = '🎛 Wrapper / ALAC：缺少 APK（请上传 Apple Music 3.6.0-beta build 1109 x86_64 APK/APKM）'
         elif logged is True or state_txt in ('ready', 'authenticated', 'logged_in', 'ok', 'active'):
             wrapper_line = '🎛 Wrapper / ALAC：已就绪'
+        elif transient_recovery:
+            wrapper_line = '🎛 Wrapper / ALAC：会话恢复中（临时繁忙），请稍后重新检测，暂无需重新登录'
         else:
             wrapper_line = '🎛 Wrapper / ALAC：未登录'
         saved, masked = self._am_saved_credentials_info(res)
@@ -1077,10 +1098,26 @@ class AccountUI:
         return '🎵 Apple Music 授权状态\n' + cookie_line + '\n' + wrapper_line + '\n' + saved_line
 
     def render_am_auth_status(self, uid):
-        try:
-            res = self._am_bridge().get_apple_music_wrapper_status()
-        except Exception as exc:
-            self.send(uid, '❌ 状态检测失败：' + self._am_reason(exc), keyboard=self._AM_BUTTONS)
+        res = None
+        last_exc = None
+        for attempt, delay in enumerate((0, 2, 4)):
+            if delay:
+                time.sleep(delay)
+            try:
+                res = self._am_bridge().get_apple_music_wrapper_status()
+            except Exception as exc:
+                last_exc = exc
+                continue
+            if not isinstance(res, dict):
+                continue
+            reason = ' '.join(str(res.get(k) or '') for k in ('error', 'message', 'reason')).lower()
+            if ('worker_busy' in reason or '503' in reason or 'timeout' in reason
+                    or '暂不可用' in reason or '稍后重试' in reason) and attempt < 2:
+                last_exc = None
+                continue
+            break
+        if res is None and last_exc is not None:
+            self.send(uid, '❌ 状态检测失败：' + self._am_reason(last_exc), keyboard=self._AM_BUTTONS)
             return None
         saved, _ = self._am_saved_credentials_info(res)
         text = self._am_status_text(res)

@@ -14,12 +14,15 @@ import datetime as dt
 import hashlib
 import json
 import re
+import secrets
 import sqlite3
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 DEFAULT_TZ = 'Asia/Shanghai'
 MAX_DAYS = 366
@@ -42,6 +45,8 @@ def _zone(name):
 
 
 _DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+_ARTWORK_RE = re.compile(r'^/v1/media/artwork/([0-9a-f]{64})\.jpg$')
+MAX_ARTWORK_BYTES = 8 * 1024 * 1024
 
 
 def _parse_date(raw):
@@ -94,13 +99,15 @@ def _decode_cursor(raw):
 
 
 class ListeningStore:
-    def __init__(self, account_db, activity_db, nav_db=None, now=None):
+    def __init__(self, account_db, activity_db, nav_db=None, now=None, config=None):
         self.account_db = Path(account_db)
         self.activity_db = Path(activity_db)
         self.nav_db = Path(nav_db) if nav_db else None
         self.now = now or time.time
+        self.config = dict(config or {})
         self._rates = {}
         self._rate_lock = threading.Lock()
+        self._nav_cred_cache = (0.0, None)
 
     def _connect(self, path, readonly=True):
         if not path.exists():
@@ -174,6 +181,90 @@ class ListeningStore:
             return {str(r['id']): dict(r) for r in rows}
         except sqlite3.Error:
             return {}
+
+    def artwork_track(self, user_id, key):
+        """Return the user's track id whose sha256 matches the artwork key, else None."""
+        with self._open(self.activity_db) as db:
+            rows = db.execute(
+                "SELECT id,track FROM events WHERE uid=? AND kind='play'",
+                (user_id,),
+            ).fetchall()
+        for row in rows:
+            track = str(row['track'] or '') or str(row['id'])
+            if hashlib.sha256(track.encode('utf-8')).hexdigest() == key:
+                return track
+        return None
+
+    def _nav_credentials(self):
+        now = self.now()
+        cached_at, cached = self._nav_cred_cache
+        if cached and now - cached_at < 300:
+            return cached
+        config = self.config
+        nav_db = self.nav_db or (Path(config['nav_db']) if config.get('nav_db') else None)
+        if not nav_db or not Path(nav_db).exists():
+            raise RuntimeError('UPSTREAM_UNAVAILABLE')
+        try:
+            from daily import _decrypt_nav_password
+        except Exception:
+            raise RuntimeError('UPSTREAM_UNAVAILABLE')
+        key = hashlib.sha256(str(config.get('nav_password_key') or 'just for obfuscation').encode()).digest()
+        with self._open(Path(nav_db)) as db:
+            row = db.execute(
+                'SELECT user_name,password FROM user WHERE is_admin=1 ORDER BY id LIMIT 1'
+            ).fetchone()
+            if row is None:
+                row = db.execute('SELECT user_name,password FROM user ORDER BY id LIMIT 1').fetchone()
+        if row is None:
+            raise RuntimeError('UPSTREAM_UNAVAILABLE')
+        try:
+            password = _decrypt_nav_password(key, row['password'])
+        except Exception:
+            raise RuntimeError('UPSTREAM_UNAVAILABLE')
+        creds = (str(row['user_name']), password)
+        self._nav_cred_cache = (now, creds)
+        return creds
+
+    def artwork(self, track_id):
+        """Fetch cover art bytes for a Navidrome track; returns (bytes, content_type) or None."""
+        nav_db = self.nav_db or (Path(self.config['nav_db']) if self.config.get('nav_db') else None)
+        if not nav_db or not Path(nav_db).exists():
+            raise RuntimeError('UPSTREAM_UNAVAILABLE')
+        with self._open(Path(nav_db)) as db:
+            row = db.execute(
+                'SELECT album_id FROM media_file WHERE id=? AND missing=0 AND has_cover_art=1',
+                (track_id,),
+            ).fetchone()
+        if row is None or not row['album_id']:
+            return None
+        username, password = self._nav_credentials()
+        base = str(self.config.get('nav_url') or 'http://127.0.0.1:4533').rstrip('/')
+        salt = secrets.token_hex(12)
+        query = {
+            'u': username,
+            't': hashlib.md5((password + salt).encode('utf-8')).hexdigest(),
+            's': salt,
+            'v': '1.16.1',
+            'c': 'MusicOps-ListeningAPI',
+            'f': 'json',
+            'id': 'al-' + str(row['album_id']),
+            'size': '600',
+        }
+        url = base + '/rest/getCoverArt.view?' + urlencode(query)
+        req = urllib.request.Request(url, method='GET')
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                ctype = (resp.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+                data = resp.read(MAX_ARTWORK_BYTES + 1)
+        except urllib.error.HTTPError:
+            return None
+        if len(data) > MAX_ARTWORK_BYTES:
+            raise RuntimeError('UPSTREAM_UNAVAILABLE')
+        if not data or (ctype and not ctype.startswith('image/')):
+            return None
+        if not ctype:
+            ctype = 'image/jpeg'
+        return data, ctype
 
     def profile(self, auth):
         events = self._events(auth['user_id'])
@@ -329,6 +420,15 @@ class ListeningHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _image(self, data, content_type):
+        self.send_response(200)
+        self.send_header('Content-Type', content_type or 'image/jpeg')
+        self.send_header('Cache-Control', 'private, no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def _error(self, status, code, field=None, message=None, retry_after=None):
         body = {'ok': False, 'code': code}
         if field:
@@ -340,7 +440,8 @@ class ListeningHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
-        if path not in ('/v1/open/listening/me', '/v1/open/listening/me/days', '/v1/open/listening/me/history'):
+        artwork_match = _ARTWORK_RE.match(path)
+        if not artwork_match and path not in ('/v1/open/listening/me', '/v1/open/listening/me/days', '/v1/open/listening/me/history'):
             self._error(404, 'NOT_FOUND')
             return
         auth_header = self.headers.get('Authorization', '').strip()
@@ -360,6 +461,25 @@ class ListeningHandler(BaseHTTPRequestHandler):
         allowed, retry = store.allow(auth['user_id'])
         if not allowed:
             self._error(429, 'RATE_LIMITED', retry_after=retry)
+            return
+        if artwork_match:
+            try:
+                track_id = store.artwork_track(auth['user_id'], artwork_match.group(1))
+            except sqlite3.Error:
+                self._error(503, 'UPSTREAM_UNAVAILABLE')
+                return
+            if not track_id:
+                self._error(404, 'NOT_FOUND')
+                return
+            try:
+                image = store.artwork(track_id)
+            except (sqlite3.Error, RuntimeError, OSError):
+                self._error(503, 'UPSTREAM_UNAVAILABLE')
+                return
+            if not image:
+                self._error(404, 'NOT_FOUND')
+                return
+            self._image(*image)
             return
         q = parse_qs(parsed.query)
         get = lambda key: (q.get(key) or [''])[0]
@@ -392,6 +512,7 @@ def start_listening_server(config):
         config['account_db'],
         Path(config['state_dir']) / 'activity.sqlite',
         config.get('nav_db'),
+        config=config,
     )
     server = ListeningHTTPServer((host, port), store)
     thread = threading.Thread(target=server.serve_forever, name='listening-api', daemon=True)

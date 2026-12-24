@@ -253,7 +253,7 @@ class ListeningStore:
         url = base + '/rest/getCoverArt.view?' + urlencode(query)
         req = urllib.request.Request(url, method='GET')
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=45) as resp:
                 ctype = (resp.headers.get('Content-Type') or '').split(';')[0].strip().lower()
                 data = resp.read(MAX_ARTWORK_BYTES + 1)
         except urllib.error.HTTPError:

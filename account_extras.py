@@ -242,6 +242,15 @@ def dispatch(service, tg, action, data):
                 )
             if op == 'check_all':
                 return _call_bridge(musicops_bridge.check_all_subscriptions_for_user, tg, config=cfg, is_admin=is_admin)
+            if op == 'pause':
+                pid = str(data.get('playlist_id', '')).strip()
+                if not pid:
+                    raise AccountError('invalid', '缺少订阅 ID。')
+                if not (is_admin or _call_bridge(musicops_bridge.can_manage_sub, tg, pid, config=cfg, is_admin=is_admin)):
+                    raise AccountError('forbidden', '只能操作你自己的订阅。')
+                paused = bool(data.get('paused', True))
+                res = _call_bridge(musicops_bridge.pause_subscription, pid, paused=paused, tg_id=tg, is_admin=is_admin, config=cfg)
+                return {'paused': bool(res.get('paused', paused)), 'playlist_id': pid}
             if op == 'delete':
                 pid = str(data.get('playlist_id', '')).strip()
                 if not pid:

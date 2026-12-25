@@ -2416,6 +2416,8 @@ def process_apple_chart(region: str, top: int = 25, subscribe: bool = True, tg_i
             return rows
 
         _update_json_file(CHART_SUBS_FILE, list, _add_chart_sub)
+        if tg_id:
+            record_sub_owner(sub_id, tg_id)
     return {
         'playlist_id': sub_id or pid,
         'name': name,
@@ -2925,9 +2927,51 @@ def delete_subscription(playlist_id: str, tg_id: int = 0, is_admin: bool = False
         )
         _remove_sub_owner(pid)
         return {'ok': True}
+    if pid.startswith('applechart-'):
+        _update_json_file(
+            CHART_SUBS_FILE,
+            list,
+            lambda rows: [r for r in rows if r.get('id') != pid],
+        )
+        _remove_sub_owner(pid)
+        return {'ok': True}
     res = _v1('/v1/subscriptions/delete', {'playlist_id': pid}, timeout=30)
     _remove_sub_owner(pid)
     return res
+
+
+def pause_subscription(playlist_id: str, paused: bool = True, tg_id: int = 0, is_admin: bool = False):
+    """暂停或恢复订阅（统一支持 MusicOps 远端订阅与本地歌手/专辑/排行榜订阅）。"""
+    pid = str(playlist_id).strip()
+    uid = int(tg_id or 0)
+    if uid > 0 and not is_admin and not can_manage_sub(uid, pid, is_admin=False):
+        raise MusicOpsError('只能操作你自己的订阅')
+    paused_flag = bool(paused)
+    status_note = '已暂停' if paused_flag else '已恢复'
+    local_map = (
+        ('mbartist-', ARTIST_MB_SUBS_FILE),
+        ('album-', ALBUM_SUBS_FILE),
+        ('applechart-', CHART_SUBS_FILE),
+    )
+    for prefix, target_file in local_map:
+        if pid.startswith(prefix):
+            found = {'ok': False}
+
+            def _toggle(rows):
+                for r in rows:
+                    if r.get('id') == pid:
+                        r['paused'] = paused_flag
+                        r['last_result'] = status_note
+                        found['ok'] = True
+                        break
+                return rows
+
+            _update_json_file(target_file, list, _toggle)
+            if not found['ok']:
+                raise MusicOpsError('未找到该订阅')
+            return {'ok': True, 'playlist_id': pid, 'paused': paused_flag}
+    res = _v1('/v1/subscriptions/pause', {'playlist_id': pid, 'paused': paused_flag}, timeout=30)
+    return {'ok': True, 'playlist_id': pid, 'paused': paused_flag, 'subscription': res.get('subscription')}
 
 
 def resolve_playlist(url, platform='auto', poll_seconds=240):
@@ -3315,7 +3359,7 @@ def check_all_subscriptions_for_user(tg_id: int, config=None, is_admin=None) -> 
 
     try:
         items = list_subscriptions_for_user(tg_id, config=config, is_admin=admin_flag)
-        pids = [str(it.get('playlist_id') or '') for it in items if it.get('playlist_id')]
+        pids = [str(it.get('playlist_id') or '') for it in items if it.get('playlist_id') and not it.get('paused')]
     except Exception:
         with _CHECK_ALL_LOCK:
             _CHECK_ALL_RUNNING.discard(scope_key)

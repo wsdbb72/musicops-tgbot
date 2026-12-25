@@ -2387,16 +2387,27 @@ class AccountUI:
                 message_id = (cq.get('message') or {}).get('message_id')
                 if message_id and chat.get('id'):
                     self.tg('editMessageReplyMarkup', chat_id=chat['id'], message_id=message_id, reply_markup={'inline_keyboard': []})
-                self.do_sub_add(
-                    uid,
-                    'playlist',
-                    saved['target'],
-                    subscribe=saved.get('subscribe', True),
-                    complete_album=(saved.get('scope') == 'album'),
-                    auto_import_playlist=(sync_choice == 'yes'),
-                )
-        elif action=='sub:manage':
-            self.render_sub_manage(uid)
+                try:
+                    ok = self.do_sub_add(
+                        uid,
+                        'playlist',
+                        saved['target'],
+                        subscribe=saved.get('subscribe', True),
+                        complete_album=(saved.get('scope') == 'album'),
+                        auto_import_playlist=(sync_choice == 'yes'),
+                    )
+                    if ok is False:
+                        self.state.remove('pl-sync-used:' + pkey)
+                except Exception:
+                    self.state.remove('pl-sync-used:' + pkey)
+                    raise
+        elif action=='sub:manage' or action.startswith('sub:manage:'):
+            page = 0
+            if action.startswith('sub:manage:'):
+                raw_p = action.split(':', 2)[2]
+                if raw_p.isdigit():
+                    page = int(raw_p)
+            self.render_sub_manage(uid, page=page)
         elif action in ('sub:add_playlist','sub:once_playlist'):
             sub = (action == 'sub:add_playlist')
             self.flow(uid, 'sub_playlist' if sub else 'once_playlist')
@@ -2422,10 +2433,33 @@ class AccountUI:
             res=self.client.call(uid,'musicops_sub',op='check',playlist_id=pid)
             if res.get('ok'):
                 checked=res.get('checked') or {}
-                self.send(uid,'✅ 检查完成，新增入库：'+str(checked.get('queued',0))+' 项')
+                detail = str(checked.get('message') or '').strip()
+                msg_txt = '✅ 检查完成，新增入库：'+str(checked.get('queued',0))+' 项'
+                if detail:
+                    msg_txt += '\n详情：' + self.esc(detail[:160])
+                self.send(uid, msg_txt)
                 self._async_sync_user_sub_playlists(uid, playlist_id=pid)
             else:
                 self.error(uid,res)
+        elif action.startswith('sub:pause:') or action.startswith('sub:resume:'):
+            paused = action.startswith('sub:pause:')
+            pid = action.split(':', 2)[2]
+            res = self.client.call(uid, 'musicops_sub', op='pause', playlist_id=pid, paused=paused)
+            if res.get('ok'):
+                self.send(uid, ('⏸ 已暂停订阅：' if paused else '▶️ 已恢复订阅：') + '<code>' + self.esc(pid) + '</code>')
+                self.render_sub_manage(uid)
+            else:
+                self.error(uid, res)
+        elif action.startswith('sub:del_ask:'):
+            pid = action.split(':', 2)[2]
+            self.send(
+                uid,
+                f'⚠️ <b>确认取消订阅？</b>\nID：<code>{self.esc(pid)}</code>\n取消后将停止自动追新并解除个人歌单同步，已入库歌曲不会被删除。',
+                keyboard=[
+                    [{'text': '✅ 确认取消订阅', 'callback_data': f'acct:sub:del:{pid[:48]}'}],
+                    [{'text': '⬅️ 返回管理列表', 'callback_data': 'acct:sub:manage:0'}],
+                ],
+            )
         elif action.startswith('sub:del:'):
             pid=action.split(':',2)[2]
             res=self.client.call(uid,'musicops_sub',op='delete',playlist_id=pid)
@@ -2436,7 +2470,7 @@ class AccountUI:
                     self.send(uid,'⚠️ 已取消 MusicOps 订阅：<code>'+self.esc(pid)+'</code>\n但解除个人歌单自动同步失败（'+err_msg+'），请稍后重试或联系管理员。')
                 else:
                     self.send(uid,'🗑 已取消订阅：<code>'+self.esc(pid)+'</code>')
-                self.render_subscriptions(uid)
+                self.render_sub_manage(uid)
             else:
                 self.error(uid,res)
         elif action=='cancel':self.clear(uid);self.client.call(uid,'cancel');self.send(uid,'已取消当前操作。')
@@ -3146,11 +3180,23 @@ class AccountUI:
                     self.send(uid, '🗑 已取消订阅：<code>' + self.esc(rest) + '</code>')
                 return self.render_subscriptions(uid)
             return self.error(uid, res)
+        if head in ('pause', 'resume', '暂停', '恢复') and rest:
+            paused = head in ('pause', '暂停')
+            res = self.client.call(uid, 'musicops_sub', op='pause', playlist_id=rest, paused=paused)
+            if res.get('ok'):
+                self.send(uid, ('⏸ 已暂停订阅：' if paused else '▶️ 已恢复订阅：') + '<code>' + self.esc(rest) + '</code>')
+                return self.render_sub_manage(uid)
+            return self.error(uid, res)
         if head in ('check', 'run', '检查') and rest:
             self.send(uid, '⏳ 正在检查订阅…')
             res = self.client.call(uid, 'musicops_sub', op='check', playlist_id=rest)
             if res.get('ok'):
-                self.send(uid, '✅ 已触发检查：<code>' + self.esc(rest) + '</code>')
+                checked = res.get('checked') or {}
+                detail = str(checked.get('message') or '').strip()
+                msg_txt = '✅ 检查完成：<code>' + self.esc(rest) + '</code>（新增入库 ' + str(checked.get('queued', 0)) + ' 项）'
+                if detail:
+                    msg_txt += '\n详情：' + self.esc(detail[:160])
+                self.send(uid, msg_txt)
                 self._async_sync_user_sub_playlists(uid, playlist_id=rest)
                 return
             return self.error(uid, res)
@@ -3400,7 +3446,8 @@ class AccountUI:
         op = 'add_playlist' if kind == 'playlist' else 'add_artist'
         res = self.client.call(uid, 'musicops_sub', op=op, target=target, subscribe=subscribe, display_name=display_name, complete_album=bool(complete_album))
         if not res.get('ok'):
-            return self.error(uid, res)
+            self.error(uid, res)
+            return False
         added = res.get('added') or {}
         name = display_name or added.get('name') or target
         pid = added.get('playlist_id') or ''
@@ -3500,20 +3547,26 @@ class AccountUI:
         ]
         self.send(uid, '\n'.join(lines), keyboard=kb)
 
-    def render_sub_manage(self, uid):
+    def render_sub_manage(self, uid, page=0):
         res = self.client.call(uid, 'musicops_sub', op='list')
         if not res.get('ok'):
             return self.error(uid, res)
         items = res.get('subscriptions') or []
         is_admin = self._is_admin(uid, res)
         title = '全部订阅列表（管理员视图）' if is_admin else '我的订阅列表'
-        lines = [f'<b>📋 {title}</b>（共 {len(items)} 项）']
+        page_size = 6
+        total_pages = max(1, (len(items) + page_size - 1) // page_size)
+        page = max(0, min(int(page or 0), total_pages - 1))
+        page_items = items[page * page_size:(page + 1) * page_size]
+        page_hint = f' · 第 {page + 1}/{total_pages} 页' if total_pages > 1 else ''
+        lines = [f'<b>📋 {title}</b>（共 {len(items)} 项{page_hint}）']
         kb = []
         if not items:
             lines.append('\n当前还没有任何订阅。')
         else:
             lines.append('')
-            for idx, it in enumerate(items[:20], 1):
+            for offset, it in enumerate(page_items):
+                idx = page * page_size + offset + 1
                 if it.get('platform') == 'album':
                     kind = '📀 专辑'
                 elif it.get('platform') == 'apple_chart':
@@ -3522,7 +3575,8 @@ class AccountUI:
                     kind = '🎤 歌手'
                 else:
                     kind = '🎧 歌单'
-                st = '⏸ 暂停' if it.get('paused') else '✅ 运行中'
+                is_paused = bool(it.get('paused'))
+                st = '⏸ 暂停' if is_paused else '✅ 运行中'
                 static_txt = ' · 静态订阅（不追新）' if it.get('static_subscription') else ''
                 lines.append(f'{idx}. {kind} <b>{self.esc(it.get("name"))}</b> · {st}{static_txt}')
                 if it.get('static_subscription_reason'):
@@ -3531,15 +3585,29 @@ class AccountUI:
                 if it.get('last_result'):
                     lines.append(f'   最近：{self.esc(str(it.get("last_result"))[:70])}')
                 pid = str(it.get('playlist_id') or '')
-                if pid and len(pid) <= 48 and idx <= 10:
-                    short = str(it.get('name') or pid)[:14]
+                if pid and len(pid) <= 46:
+                    short = str(it.get('name') or pid)[:10]
+                    toggle_btn = (
+                        {'text': f'▶️ 恢复', 'callback_data': f'acct:sub:resume:{pid}'}
+                        if is_paused else
+                        {'text': f'⏸ 暂停', 'callback_data': f'acct:sub:pause:{pid}'}
+                    )
                     kb.append([
                         {'text': f'🔄 检查 {short}', 'callback_data': f'acct:sub:check:{pid}'},
-                        {'text': f'🗑 取消 {short}', 'callback_data': f'acct:sub:del:{pid}'},
+                        toggle_btn,
+                        {'text': '🗑 取消', 'callback_data': f'acct:sub:del_ask:{pid}'},
                     ])
+        if total_pages > 1:
+            nav = []
+            if page > 0:
+                nav.append({'text': '⬅️ 上一页', 'callback_data': f'acct:sub:manage:{page - 1}'})
+            if page + 1 < total_pages:
+                nav.append({'text': '下一页 ➡️', 'callback_data': f'acct:sub:manage:{page + 1}'})
+            if nav:
+                kb.append(nav)
         kb.append([{'text': '⚡ 一键刷新全部订阅', 'callback_data': 'acct:sub:checkall'}])
         kb.append([
-            {'text': '🔄 刷新列表', 'callback_data': 'acct:sub:manage'},
+            {'text': '🔄 刷新列表', 'callback_data': f'acct:sub:manage:{page}'},
             {'text': '⬅️ 返回主菜单', 'callback_data': 'acct:sub:list'},
         ])
         self.send(uid, '\n'.join(lines), keyboard=kb)

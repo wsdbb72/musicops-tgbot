@@ -303,4 +303,4 @@ def test_bot_client_extends_signup_and_login_timeout_without_auto_retry(monkeypa
     assert client.call(1, 'signup', username='newuser', password='password-123')['ok'] is True
     client.call(1, 'login', username='newuser', password='password-123')
     client.call(1, 'status')
-    assert seen == [90, 90, 45]
+    assert seen == [150, 150, 45]

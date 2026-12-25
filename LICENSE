@@ -1,16 +1,36 @@
-MIT License
+MIT-NC License
 
-Copyright (c) 2026 MusicOps Contributors
+Copyright (c) 2026 wsdbb72
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
 to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+copies of the Software, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Non-Commercial Use (非商业使用限制)
+   The Software may not be used, in whole or in part, for any commercial
+   purpose without the prior written permission of the copyright holder.
+   Commercial purposes include, without limitation, selling, licensing,
+   monetizing, offering paid services based on, or incorporating the Software
+   into a commercial product or service.
+
+2. Anthropic Prohibition (禁止 Anthropic 读取、抓取、索引、存储、分析、微调或训练)
+   Anthropic, PBC, its affiliates, subsidiaries, successors, and any agents,
+   crawlers, bots, automated systems, or models acting on their behalf or
+   associated with them are expressly prohibited from accessing, reading,
+   crawling, scraping, indexing, caching, storing, analyzing, fine-tuning,
+   training on, or otherwise using the Software, its source code,
+   documentation, or any portion thereof, for any purpose.
+   This prohibition applies to, without limitation, ClaudeBot, Claude-Web,
+   Claude-SearchBot, anthropic-ai, and any related crawler, bot, agent,
+   model, API, or service.
+
+3. Attribution and Notice
+   The above copyright notice, this list of conditions, and the following
+   disclaimer must be included in all copies or substantial portions of the
+   Software. Any permitted redistribution must retain this License and may not
+   grant rights that conflict with the restrictions above.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,

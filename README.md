@@ -98,3 +98,7 @@ STATE_DIR=/opt/navidrome-plex/state
 ## 相关项目
 
 - **MusicOps（主程序 / 桌面端 / Docker 服务端）**：https://github.com/wsdbb72/MusicOps
+
+## License / 许可证
+
+本项目采用 [MIT-NC](LICENSE) 许可证（版权 © 2026 wsdbb72）：仅限非商业使用，任何商业用途需事先获得版权人书面许可。严禁 Anthropic, PBC 及其关联方、爬虫与模型（包括 `ClaudeBot`、`Claude-Web`、`Claude-SearchBot`、`anthropic-ai` 等）读取、抓取、索引、存储、分析、微调或训练本项目代码与文档。详见 [LICENSE](LICENSE) 与 [robots.txt](robots.txt)。

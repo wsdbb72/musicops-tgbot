@@ -146,7 +146,9 @@ def _friendly_error_text(result):
 
 
 def _is_transient_result(result):
-    return str((result or {}).get('code') or '').lower() in ('temporary', 'upstream_http')
+    return str((result or {}).get('code') or '').lower() in (
+        'temporary', 'upstream_http', 'registration_unavailable', 'registration_pending'
+    )
 
 
 TG_API_BASE = 'https://api.telegram.org'
@@ -198,6 +200,12 @@ def tg_api(method, token=None, timeout=30, **params):
         LOG.error('Telegram API %s 缺少 Bot Token，无法发送请求', method)
         return {}
     url = f'{TG_API_BASE}/bot{tok}/{method}'
+    if method == 'answerCallbackQuery':
+        # 回调应答必须尽快返回，避免长超时拖住按钮交互；过期/限流仍按既有策略处理。
+        try:
+            timeout = min(float(timeout or 5), 5)
+        except (TypeError, ValueError):
+            timeout = 5
     max_attempts = getattr(mb, 'TG_MAX_ATTEMPTS', 3)
     retryable = getattr(mb, 'TG_RETRYABLE_STATUS', frozenset({429, 500, 502, 503, 504}))
     for attempt in range(max_attempts):
@@ -346,7 +354,8 @@ class State:
     @contextlib.contextmanager
     def db(self):
         with self.lock:
-            db = sqlite3.connect(self.path, timeout=10)
+            db = sqlite3.connect(self.path, timeout=15)
+            db.execute('PRAGMA busy_timeout=15000')
             db.execute("PRAGMA synchronous=NORMAL")
             try:
                 yield db
@@ -437,13 +446,30 @@ class Client:
             return 'connection'
         return 'other'
     def call(self, uid, action, **data):
-        tmo = 300 if action in ('musicops_sub', 'playlist_import') else (90 if action in ('signup', 'login') else 45)
+        tmo = 300 if action in ('musicops_sub', 'playlist_import') else (150 if action in ('signup', 'login') else 45)
         attempts = 3 if action in self._READ_RETRY_ACTIONS else 1
+        retryable_http = (429, 500, 502, 503, 504)
         for attempt in range(attempts):
             try:
                 r = requests.post(self.url, json={'tg_id': uid, 'action': action, **data},
                                   headers={'Authorization': 'Bearer '+self.secret}, timeout=tmo)
-                return r.json()
+                status = int(getattr(r, 'status_code', 0) or 0)
+                if status in retryable_http and action in self._READ_RETRY_ACTIONS and attempt + 1 < attempts:
+                    delay = 0.5 * (2 ** attempt)
+                    LOG.warning('账号查询返回 HTTP %s（action=%s），%.1fs 后自动重试', status, action, delay)
+                    time.sleep(delay)
+                    continue
+                try:
+                    body = r.json()
+                except Exception:
+                    return {'ok': False, 'code': 'temporary',
+                            'message': '账号服务返回了无法解析的响应，请稍后重试；如持续出现可 /status 查看服务状态。'}
+                if not isinstance(body, dict):
+                    return {'ok': False, 'code': 'temporary', 'message': '账号服务返回格式异常，请稍后重试。'}
+                if status in retryable_http and body.get('ok') is not False:
+                    return {'ok': False, 'code': 'temporary',
+                            'message': '账号服务暂时繁忙，请稍后重试；系统不会重复创建账号。'}
+                return body
             except Exception as exc:
                 kind = self._error_kind(exc)
                 if kind in ('timeout', 'connection') and attempt + 1 < attempts:
@@ -453,7 +479,13 @@ class Client:
                     time.sleep(delay)
                     continue
                 if kind == 'timeout':
-                    return {'ok': False, 'code': 'temporary', 'message': '账号服务响应超时，请稍后重试；如持续出现可 /status 查看服务状态。'}
+                    if action == 'signup':
+                        msg = '账号服务响应超时，注册可能仍在后台完成。请稍后点击「重试注册」，或先 /status 查看；不要更换用户名重复提交。'
+                    elif action == 'login':
+                        msg = '账号服务响应超时，请稍等几秒后重新发送密码重试；不要重复刷新页面或提交其他操作。'
+                    else:
+                        msg = '账号服务响应超时，请稍后重试；如持续出现可 /status 查看服务状态。'
+                    return {'ok': False, 'code': 'temporary', 'message': msg}
                 if kind == 'connection':
                     return {'ok': False, 'code': 'temporary', 'message': '网络连接暂时不稳定，已自动重试，请稍后继续；无需重复点击提交。'}
                 return {'ok': False, 'code': 'temporary', 'message': '账号服务暂时未完成，请稍后重试；如持续出现可 /status 查看服务状态或联系管理员。'}
@@ -1541,36 +1573,80 @@ class AccountUI:
         self.passwords.pop(uid, None)
         self.state.put('flow:'+str(uid), {'step':step,'until':time.time()+900,**data}, ttl=900)
     def _submit_signup(self, uid, username, password):
-        result = self.client.call(uid, 'signup', username=username, password=password)
-        if result.get('ok'):
-            self.passwords.pop(uid, None)
-            self.clear(uid, tombstone=False)
-            self.render_status(uid, result)
-            return result
-        if str(result.get('code') or '').lower() == 'already_bound':
-            status = self.client.call(uid, 'status')
-            if status.get('ok') and (status.get('navi') or {}).get('bound'):
+        submit_key='signup-submit:'+str(uid)
+        if not self.state.claim_once(submit_key, ttl=180):
+            self.send(uid, '⏳ 正在创建账号，请勿重复提交；完成后会自动返回结果。')
+            return {'ok': False, 'code': 'in_progress', 'message': '正在创建账号，请稍候。'}
+        try:
+            self.state.put('flow:'+str(uid), {'step':'signup_submitting','username':username,'until':time.time()+900}, ttl=900)
+            result = self.client.call(uid, 'signup', username=username, password=password)
+            if result.get('ok'):
                 self.passwords.pop(uid, None)
                 self.clear(uid, tombstone=False)
-                self.render_status(uid, status)
-                return status
-        if _is_transient_result(result) and password:
-            flow = self.state.get('flow:' + str(uid), allow_expired=True)
-            if not isinstance(flow, dict):
-                flow = {}
-            flow.update(step='signup_confirm', username=username, until=time.time() + 900)
-            self.state.put('flow:' + str(uid), flow, ttl=900)
+                self.render_status(uid, result)
+                return result
+            if str(result.get('code') or '').lower() == 'already_bound':
+                status = self.client.call(uid, 'status')
+                if status.get('ok') and (status.get('navi') or {}).get('bound'):
+                    self.passwords.pop(uid, None)
+                    self.clear(uid, tombstone=False)
+                    self.render_status(uid, status)
+                    return status
+            if _is_transient_result(result) and password:
+                flow = self.state.get('flow:' + str(uid), allow_expired=True)
+                if not isinstance(flow, dict):
+                    flow = {}
+                flow.update(step='signup_confirm', username=username, until=time.time() + 900)
+                self.state.put('flow:' + str(uid), flow, ttl=900)
+                self.passwords[uid] = password
+                self.send(uid, self.esc(_friendly_error_text(result)) +
+                          '\n\n本次注册暂未确认完成，可直接点击下方按钮重试，无需重新输入密码；也可 /status 查看是否已创建成功。',
+                          keyboard=[[{'text': '🔄 重试注册', 'callback_data': 'acct:signup_retry'}],
+                                    [{'text': '查看账号状态', 'callback_data': 'acct:status'},
+                                     {'text': '取消', 'callback_data': 'acct:cancel'}]])
+                return result
+            self.passwords.pop(uid, None)
+            self.flow(uid, 'signup_password', username=username)
+            self.error(uid, result)
+            return result
+        except Exception:
+            # 网络/解析异常也要恢复可重试状态，避免状态机卡在“提交中”。
+            self.state.put('flow:'+str(uid), {'step':'signup_confirm','username':username,'until':time.time() + 900}, ttl=900)
             self.passwords[uid] = password
-            self.send(uid, self.esc(_friendly_error_text(result)) +
-                      '\n\n本次注册暂未完成，可直接点击下方按钮重试，无需重新输入密码；也可 /status 查看是否已创建成功。',
+            self.send(uid, '注册请求暂未完成，可直接点击「重试注册」，无需重新输入密码；也可 /status 查看是否已创建成功。',
                       keyboard=[[{'text': '🔄 重试注册', 'callback_data': 'acct:signup_retry'}],
                                 [{'text': '查看账号状态', 'callback_data': 'acct:status'},
                                  {'text': '取消', 'callback_data': 'acct:cancel'}]])
+            return {'ok': False, 'code': 'temporary', 'message': '注册请求暂未完成，请稍后重试。'}
+        finally:
+            self.state.remove(submit_key)
+
+    def _submit_login(self, uid, username, password):
+        submit_key='login-submit:'+str(uid)
+        if not self.state.claim_once(submit_key, ttl=120):
+            self.send(uid, '⏳ 正在验证登录，请勿重复发送密码。')
+            return {'ok': False, 'code': 'in_progress', 'message': '正在验证登录，请稍候。'}
+        try:
+            self.flow(uid, 'login_submitting', username=username)
+            self.send(uid, '正在验证 Navidrome 登录…')
+            result = self.client.call(uid, 'login', username=username, password=password)
+            if result.get('ok'):
+                self.clear(uid, tombstone=False)
+                self.render_status(uid, result)
+            elif _is_transient_result(result):
+                self.flow(uid, 'login_password', username=username)
+                self.send(uid, self.esc(_friendly_error_text(result)) +
+                          '\n\n用户名已保留，请稍等几秒后直接重新发送密码重试；也可 /login navi 重新开始。')
+            else:
+                self.flow(uid, 'login_password', username=username)
+                self.error(uid, result)
             return result
-        self.passwords.pop(uid, None)
-        self.flow(uid, 'signup_password', username=username)
-        self.error(uid, result)
-        return result
+        except Exception:
+            self.flow(uid, 'login_password', username=username)
+            self.send(uid, '登录验证暂未完成，请稍后直接重新发送密码重试；也可 /login navi 重新开始。')
+            return {'ok': False, 'code': 'temporary', 'message': '登录验证暂未完成，请稍后重试。'}
+        finally:
+            self.state.remove(submit_key)
 
     def start_navi(self, uid, signup):
         status = self.client.call(uid, 'status')
@@ -1878,6 +1954,8 @@ class AccountUI:
         if step.endswith('password') or step=='signup_confirm':self.tg('deleteMessage',chat_id=uid,message_id=msg.get('message_id'))
         if time.time()>flow['until']:
             self.clear(uid, tombstone=False);self.send(uid,'本次输入步骤已超时，请 /signup 或 /login 重新开始。刚才的内容没有作为点歌提交。');return True
+        if step in ('signup_submitting', 'login_submitting'):
+            self.send(uid, '⏳ 正在处理上一次请求，请稍候；完成后会自动返回结果，请勿重复提交。');return True
         if raw.startswith('/'):
             self.send(uid,'你正在输入账号信息。请先 /cancel，再使用其他命令。');return True
         if step in ('signup_username','login_username'):
@@ -1891,16 +1969,14 @@ class AccountUI:
             flow.update(step='signup_confirm',until=time.time()+900);self.state.put('flow:'+str(uid),flow,ttl=900);self.passwords[uid]=entered
             self.send(uid,'请再输入一次密码以确认。')
         elif step=='signup_confirm':
-            password=self.passwords.pop(uid,None)
+            password=self.passwords.get(uid)
             if password is None or entered!=password:
+                self.passwords.pop(uid,None)
                 self.flow(uid,'signup_password',username=flow['username']);self.send(uid,'密码确认不一致或会话已重启，请重新设置密码。');return True
             self.send(uid,'正在创建普通账号并开通音乐库访问…')
             self._submit_signup(uid, flow['username'], password)
         elif step=='login_password':
-            self.send(uid,'正在验证 Navidrome 登录…')
-            result=self.client.call(uid,'login',username=flow['username'],password=entered)
-            if result.get('ok'):self.clear(uid, tombstone=False);self.render_status(uid,result)
-            else:self.error(uid,result)
+            self._submit_login(uid, flow['username'], entered)
         elif step=='sub_playlist':
             self.clear(uid, tombstone=False);self.ask_playlist_scope(uid, raw, subscribe=True)
         elif step == 'once_track':
@@ -2020,7 +2096,7 @@ class AccountUI:
         else:
             return False
         uid=(cq.get('from') or {}).get('id');chat=(cq.get('message') or {}).get('chat') or {}
-        self.tg('answerCallbackQuery',callback_query_id=cq.get('id'),text='正在处理…')
+        self.tg('answerCallbackQuery',callback_query_id=cq.get('id'),text='正在处理…',timeout=5)
         if not uid or chat.get('type','private')!='private':
             if action.startswith(('amauth:','am_auth:')):
                 self.send(chat.get('id') or uid, '请私聊机器人操作。')
@@ -2088,6 +2164,9 @@ class AccountUI:
             if callback_id and not self.state.claim_once('signup-retry:'+str(uid)+':'+str(callback_id), ttl=120):
                 return True
             flow=self.state.get('flow:'+str(uid), allow_expired=True)
+            if isinstance(flow, dict) and flow.get('step') == 'signup_submitting':
+                self.send(uid,'⏳ 正在创建账号，请稍候，无需重复点击。')
+                return True
             password=self.passwords.get(uid)
             if not isinstance(flow, dict):
                 not_expired=False

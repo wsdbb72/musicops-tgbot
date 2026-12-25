@@ -32,8 +32,11 @@ MAX_REQUEST_BODY_BYTES = 65536
 MAX_EVENT_ATTEMPTS = 10
 EVENT_RETENTION_SECONDS = 7 * 86400
 ADMIN_TOKEN_TTL_SECONDS = 3600
+REQUEST_TIMEOUT_SECONDS = 35
+NAV_READ_TIMEOUT_SECONDS = 10
 DB_BUSY_TIMEOUT_MS = 15000
-DB_BUSY_RETRY_DELAYS = (0.2, 0.5, 1.0)
+DB_BUSY_RETRY_DELAYS = (0.2, 0.5, 1.0, 2.0)
+REQUEST_RETRY_DELAYS = (0.5, 1.5)
 
 
 class AccountError(Exception):
@@ -51,7 +54,7 @@ def _is_db_locked_error(error):
 def _is_transient_error(error):
     """区分短暂上游/存储抖动与业务失败，避免把超时当密码错误计入限流。"""
     if isinstance(error, AccountError):
-        return error.code in ('registration_unavailable', 'temporary', 'upstream_http')
+        return error.code in ('registration_unavailable', 'registration_pending', 'temporary', 'upstream_http')
     if isinstance(error, (TimeoutError, ConnectionError)):
         return True
     if isinstance(error, urllib.error.HTTPError):
@@ -76,22 +79,24 @@ def request_json(url, method='GET', data=None, headers=None, form=False):
         body = (urllib.parse.urlencode(data).encode() if form else json.dumps(data).encode())
         h['Content-Type'] = 'application/x-www-form-urlencoded' if form else 'application/json'
     req = urllib.request.Request(url, data=body, method=method, headers=h)
-    with urllib.request.urlopen(req, timeout=25) as response:
+    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         raw = response.read(4 * 1024 * 1024)
     return json.loads(raw) if raw.strip() else {}
 
 
-def request_json_retry(url, method='GET', data=None, headers=None, form=False, attempts=2, delay=0.5):
-    """仅用于登录等幂等只读/上游请求：对瞬时超时和连接错误有限重试。"""
+def request_json_retry(url, method='GET', data=None, headers=None, form=False, attempts=3, delay=None):
+    """仅用于登录等幂等只读/上游请求：对瞬时超时和连接错误有限重试（指数退避）。"""
     for attempt in range(attempts):
         try:
             return request_json(url, method, data, headers, form)
         except Exception as error:
             if not _is_transient_error(error) or attempt + 1 >= attempts:
                 raise
+            wait = (delay if delay is not None else
+                    REQUEST_RETRY_DELAYS[min(attempt, len(REQUEST_RETRY_DELAYS) - 1)])
             LOG.warning('Navidrome 上游请求暂时失败，%.1fs 后重试（%s/%s）: %s',
-                        delay, attempt + 2, attempts, type(error).__name__)
-            time.sleep(delay)
+                        wait, attempt + 2, attempts, type(error).__name__)
+            time.sleep(wait)
 
 
 def join_link(document):
@@ -127,15 +132,26 @@ class Gateway:
         self._admin_at = 0
         self._machine = None
         self._lock = threading.RLock()
+        self._admin_login_lock = threading.Lock()
+
+    def _nav_read(self):
+        db = sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True,
+                             timeout=NAV_READ_TIMEOUT_SECONDS)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute(f'PRAGMA busy_timeout={NAV_READ_TIMEOUT_SECONDS * 1000}')
+        except Exception:
+            db.close()
+            raise
+        return db
 
     def native_user(self, username=None, user_id=None):
-        with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True)) as db:
-            db.row_factory = sqlite3.Row
+        with contextlib.closing(self._nav_read()) as db:
             row = db.execute('SELECT id,user_name,is_admin,token_epoch FROM user WHERE ' +
                              ('id=?' if user_id else 'user_name=? COLLATE NOCASE'), (user_id or username,)).fetchone()
         if row:
             user = dict(row)
-            with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True)) as db:
+            with contextlib.closing(self._nav_read()) as db:
                 user['library_access'] = bool(user['is_admin'] or db.execute('SELECT 1 FROM user_library WHERE user_id=? LIMIT 1', (user['id'],)).fetchone())
             return user
         return None
@@ -157,30 +173,53 @@ class Gateway:
         with self._lock:
             if self._admin and time.time() - self._admin_at < ADMIN_TOKEN_TTL_SECONDS:
                 return self._admin
-        with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True)) as db:
-            admins = {row[0] for row in db.execute('SELECT id FROM user WHERE is_admin=1')}
-        admin_name = str(self.config.get('admin_username') or '').strip()
-        credentials = None
-        if admin_name:
-            credentials = next(
-                (r for r in nav_credentials(self.config) if r[0] in admins and str(r[1]) == admin_name), None
-            )
-        if credentials is None:
-            credentials = next((r for r in nav_credentials(self.config) if r[0] in admins), None)
-        if credentials is None:
-            raise AccountError('registration_unavailable', '注册服务暂时不可用，请联系管理员。')
-        # 网络登录放在锁外，避免 Navidrome 繁忙时阻塞其他账号操作。
-        result = request_json_retry(self.config.get('nav_url', 'http://127.0.0.1:4533') + '/auth/login', 'POST',
-                                    {'username': credentials[1], 'password': credentials[2]})
-        token = result['token']
-        with self._lock:
-            self._admin, self._admin_at = token, time.time()
-        return token
+        # 单飞管理员登录：并发注册只触发一次 Navidrome /auth/login，避免繁忙时重复登录堆积。
+        with self._admin_login_lock:
+            with self._lock:
+                if self._admin and time.time() - self._admin_at < ADMIN_TOKEN_TTL_SECONDS:
+                    return self._admin
+            with contextlib.closing(self._nav_read()) as db:
+                admins = {row[0] for row in db.execute('SELECT id FROM user WHERE is_admin=1')}
+            admin_name = str(self.config.get('admin_username') or '').strip()
+            credentials = None
+            try:
+                creds = nav_credentials(self.config)
+            except sqlite3.OperationalError as error:
+                if _is_db_locked_error(error):
+                    raise AccountError('registration_unavailable', 'Navidrome 账号库暂时繁忙，请稍等几秒后重试；本次未创建账号。') from None
+                raise
+            if admin_name:
+                credentials = next(
+                    (r for r in creds if r[0] in admins and str(r[1]) == admin_name), None
+                )
+            if credentials is None:
+                credentials = next((r for r in creds if r[0] in admins), None)
+            if credentials is None:
+                raise AccountError('registration_unavailable', '注册服务暂时不可用，请联系管理员检查管理员账号配置。')
+            try:
+                result = request_json_retry(self.config.get('nav_url', 'http://127.0.0.1:4533') + '/auth/login', 'POST',
+                                            {'username': credentials[1], 'password': credentials[2]})
+            except urllib.error.HTTPError as error:
+                if error.code in (400, 401, 403):
+                    raise AccountError('registration_unavailable', '注册服务管理员登录校验失败，请联系管理员核对账号配置；本次未创建账号。') from None
+                raise
+            token = (result or {}).get('token')
+            if not token:
+                raise AccountError('registration_unavailable', '注册服务暂时不可用，请稍后重试；本次未创建账号。')
+            with self._lock:
+                self._admin, self._admin_at = token, time.time()
+            return token
 
     def native_admin(self, path, method='GET', data=None):
         url = self.config.get('nav_url', 'http://127.0.0.1:4533') + '/api/' + path
+        def _send(token):
+            headers = {'X-ND-Authorization': 'Bearer ' + token}
+            # GET/PUT/DELETE 幂等，可安全对瞬时超时重试；POST 建号由 signup 二次核对兜底，避免重复创建。
+            if method.upper() in ('GET', 'PUT', 'DELETE'):
+                return request_json_retry(url, method, data, headers)
+            return request_json(url, method, data, headers)
         try:
-            return request_json(url, method, data, {'X-ND-Authorization': 'Bearer ' + self.admin_token()})
+            return _send(self.admin_token())
         except urllib.error.HTTPError as error:
             if error.code != 401:
                 raise
@@ -188,7 +227,7 @@ class Gateway:
             with self._lock:
                 self._admin = None
                 self._admin_at = 0
-            return request_json(url, method, data, {'X-ND-Authorization': 'Bearer ' + self.admin_token()})
+            return _send(self.admin_token())
 
     def native_create(self, username, password):
         result = self.native_admin('user', 'POST', {'userName': username, 'name': username,
@@ -309,7 +348,8 @@ class AccountService:
         self.gateway = gateway or Gateway(config)
         self.locks = [threading.RLock() for _ in range(64)]
         self._integration_fallback_lock = _integration_fallback_lock(config)
-        with self.db() as db:
+        def setup(db):
+            db.execute('PRAGMA journal_mode=WAL')
             db.executescript('''
               CREATE TABLE IF NOT EXISTS accounts (
                 tg_id INTEGER PRIMARY KEY, nav_id TEXT UNIQUE, nav_username TEXT, nav_epoch INTEGER,
@@ -343,19 +383,26 @@ class AccountService:
                 db.execute('ALTER TABLE events ADD COLUMN next_at REAL DEFAULT 0')
             if 'created_at' not in event_cols:
                 db.execute('ALTER TABLE events ADD COLUMN created_at REAL DEFAULT 0')
+        self._write(setup)
         try:
             self.db_path.chmod(0o600)
         except OSError:
             pass
 
-    def db(self):
+    def _connect(self):
         db = sqlite3.connect(self.db_path, timeout=DB_BUSY_TIMEOUT_MS / 1000)
-        db.row_factory = sqlite3.Row
-        # 先设置 busy_timeout，再切换 WAL，避免并发开连接时 PRAGMA 自身即报锁竞争。
-        db.execute(f'PRAGMA busy_timeout={DB_BUSY_TIMEOUT_MS}')
-        db.execute('PRAGMA journal_mode=WAL')
-        db.execute('PRAGMA synchronous=NORMAL')
-        return DatabaseContext(db)
+        try:
+            db.row_factory = sqlite3.Row
+            # 先设置 busy_timeout，避免并发开连接时 PRAGMA 自身即报锁竞争；WAL 仅在初始化时切换一次。
+            db.execute(f'PRAGMA busy_timeout={DB_BUSY_TIMEOUT_MS}')
+            db.execute('PRAGMA synchronous=NORMAL')
+        except Exception:
+            db.close()
+            raise
+        return db
+
+    def db(self):
+        return DatabaseContext(self._connect())
 
     def _write(self, operation):
         """写事务遇 SQLite 短暂锁竞争时回滚后重试；每次操作本身可安全重放。"""
@@ -410,6 +457,25 @@ class AccountService:
         if record:
             self.record_failure(tg_id)
 
+    def _release_registration(self, tg_id, username):
+        self._write(lambda db: db.execute(
+            "DELETE FROM registrations WHERE tg_id=? AND username=? COLLATE NOCASE AND COALESCE(completed,0)=0",
+            (tg_id, username),
+        ))
+
+    def _lookup_created_user(self, username):
+        """建号响应不确定时复核远端账号是否存在；返回 (user, lookup_error)。"""
+        last_error = None
+        for attempt in range(3):
+            try:
+                return self.gateway.native_user(username=username), None
+            except Exception as error:
+                last_error = error
+                if not _is_transient_error(error) or attempt >= 2:
+                    break
+                time.sleep(DB_BUSY_RETRY_DELAYS[attempt])
+        return None, last_error
+
     def signup(self, tg_id, username, password):
         if not USERNAME.fullmatch(username) or not 8 <= len(password) <= 128:
             raise AccountError('signup_input', '用户名需为 3–32 位字母、数字、_、-、.；密码需为 8–128 位。')
@@ -420,41 +486,87 @@ class AccountService:
         try:
             with self.db() as db:
                 journal = db.execute('SELECT username FROM registrations WHERE tg_id=?', (tg_id,)).fetchone()
-                if journal and journal[0].casefold() != username.casefold():
-                    raise AccountError('signup_pending', '上次注册尚未确认，请用 /login 登录之前填写的用户名，或联系管理员。')
-                existed = self.gateway.native_user(username=username)
-                if existed and not journal:
-                    raise AccountError('name_taken', '该用户名已存在。已有账号请 /login，或换一个用户名注册。')
+            journal_username = journal[0] if journal else None
+            if journal_username and journal_username.casefold() != username.casefold():
+                raise AccountError(
+                    'signup_pending',
+                    f'上次注册尚未完成，用户名是 {journal_username}。请使用该用户名重试，或 /login navi 用该用户名和密码登录恢复，避免重复占用新用户名。',
+                )
+            existed = self.gateway.native_user(username=username)
+            if existed and not journal_username:
+                raise AccountError('name_taken', '该用户名已存在。已有账号请 /login navi，或换一个用户名注册。')
+
+            def reserve(db):
+                owned = db.execute('SELECT username FROM registrations WHERE tg_id=?', (tg_id,)).fetchone()
+                if owned and owned[0].casefold() != username.casefold():
+                    raise AccountError(
+                        'signup_pending',
+                        f'上次注册尚未完成，用户名是 {owned[0]}。请使用该用户名重试或 /login navi 登录恢复。',
+                    )
                 try:
-                    db.execute('INSERT OR IGNORE INTO registrations(tg_id,username,created_at) VALUES (?,?,?)', (tg_id, username, time.time()))
-                    owned = db.execute('SELECT username FROM registrations WHERE tg_id=?', (tg_id,)).fetchone()
-                    if owned is None or owned[0].casefold() != username.casefold():
-                        raise AccountError('name_taken', '该用户名正在注册，请换一个用户名。')
+                    db.execute('INSERT OR IGNORE INTO registrations(tg_id,username,created_at) VALUES (?,?,?)',
+                               (tg_id, username, time.time()))
                 except sqlite3.IntegrityError:
                     raise AccountError('name_taken', '该用户名正在注册，请换一个用户名。') from None
+                owned = db.execute('SELECT username FROM registrations WHERE tg_id=?', (tg_id,)).fetchone()
+                if owned is None or owned[0].casefold() != username.casefold():
+                    raise AccountError('name_taken', '该用户名正在注册，请换一个用户名。')
+            self._write(reserve)
+
             if not existed:
                 try:
                     self.gateway.native_create(username, password)
-                except Exception:
-                    # 建号失败时二次确认远端未落库，则回滚 registrations 占位记录，避免锁死重试
-                    created = None
-                    try:
-                        created = self.gateway.native_user(username=username)
-                    except Exception:
-                        created = None
-                    if not created:
-                        with self.db() as db:
-                            db.execute('DELETE FROM registrations WHERE tg_id=? AND completed=0', (tg_id,))
-                    raise
+                    existed = True
+                except urllib.error.HTTPError as error:
+                    if error.code == 409:
+                        created, lookup_error = self._lookup_created_user(username)
+                        if created:
+                            existed = True
+                        elif lookup_error is not None:
+                            raise AccountError(
+                                'registration_pending',
+                                f'创建账号时上游暂时无法确认结果。请稍后点击「重试注册」，或用 /login navi 以用户名 {username} 和刚才的密码登录恢复；不要更换用户名。',
+                            ) from error
+                        else:
+                            self._release_registration(tg_id, username)
+                            raise AccountError('name_taken', '该用户名已存在或被占用。已有账号请 /login navi，或换一个用户名注册。') from None
+                    else:
+                        created, lookup_error = self._lookup_created_user(username)
+                        if created:
+                            LOG.warning('Navidrome create response uncertain but account exists; continuing signup')
+                            existed = True
+                        elif lookup_error is not None:
+                            raise AccountError(
+                                'registration_pending',
+                                f'创建账号时上游响应超时，暂时无法确认是否已创建。请稍后点击「重试注册」，或用 /login navi 以用户名 {username} 和刚才的密码登录恢复；不要更换用户名。',
+                            ) from error
+                        else:
+                            self._release_registration(tg_id, username)
+                            raise
+                except Exception as error:
+                    # 建号响应超时/中断时二次确认远端是否已落库：已创建则继续完成绑定；确认未创建才释放占位。
+                    created, lookup_error = self._lookup_created_user(username)
+                    if created:
+                        LOG.warning('Navidrome create response uncertain but account exists; continuing signup')
+                        existed = True
+                    elif lookup_error is not None:
+                        raise AccountError(
+                            'registration_pending',
+                            f'创建账号时上游响应超时，暂时无法确认是否已创建。请稍后点击「重试注册」，或用 /login navi 以用户名 {username} 和刚才的密码登录恢复；不要更换用户名。',
+                        ) from error
+                    else:
+                        self._release_registration(tg_id, username)
+                        if isinstance(error, AccountError):
+                            raise
+                        raise
             user = self.gateway.native_login(username, password)
             if user.get('is_admin'):
                 raise AccountError('signup_role', '注册权限校验未通过，请联系管理员。')
             self.gateway.native_libraries(user['id'])
             user = self.gateway.native_user(user_id=user['id'])
             if not user.get('library_access', True):
-                raise AccountError('library_permission', '账号已创建，但音乐库授权未完成，请稍后 /login navi 恢复。')
-            with self.db() as db:
-                db.execute('UPDATE registrations SET completed=1 WHERE tg_id=?', (tg_id,))
+                raise AccountError('library_permission', '账号已创建，但音乐库授权未完成，请稍后 /login navi 登录恢复，无需重复注册。')
+            self._write(lambda db: db.execute('UPDATE registrations SET completed=1 WHERE tg_id=?', (tg_id,)))
             self.patch(tg_id, nav_id=user['id'], nav_username=user['user_name'], nav_epoch=user.get('token_epoch', 0), pair_state='pending', pair_error=None)
             self.clear_throttle(tg_id)
             self.trigger_daily()
@@ -476,8 +588,7 @@ class AccountService:
             if registered and not registered['completed'] and registered[0].casefold() == username.casefold() and not user.get('is_admin'):
                 self.gateway.native_libraries(user['id'])
                 user = self.gateway.native_user(user_id=user['id'])
-                with self.db() as db:
-                    db.execute('UPDATE registrations SET completed=1 WHERE tg_id=?', (tg_id,))
+                self._write(lambda db: db.execute('UPDATE registrations SET completed=1 WHERE tg_id=?', (tg_id,)))
             if not user.get('library_access', True):
                 raise AccountError('library_permission', '该 Navidrome 账号没有音乐库权限，请联系管理员恢复；重新登录不会擅自开通权限。')
             self.patch(tg_id, nav_id=user['id'], nav_username=user['user_name'], nav_epoch=user.get('token_epoch', 0), pair_state='pending', pair_error=None)
@@ -1088,6 +1199,11 @@ class Handler(BaseHTTPRequestHandler):
             result = self.service.action(tg_id, data.get('action'), data)
             self.reply(200, {'ok': True, **result})
         except AccountError as error:
+            if _is_transient_error(error):
+                act = data.get('action') if 'data' in locals() and isinstance(data, dict) else '?'
+                LOG.warning('Account operation temporarily deferred: %s action=%s code=%s', type(error).__name__, act, error.code)
+                self.reply(503, {'ok': False, 'code': error.code, 'message': error.message})
+                return
             self.reply(400, {'ok': False, 'code': error.code, 'message': error.message})
         except (ValueError, TypeError, KeyError):
             self.reply(400, {'ok': False, 'message': '请求格式不正确，请重新操作。'})
@@ -1098,8 +1214,13 @@ class Handler(BaseHTTPRequestHandler):
             act = data.get('action') if 'data' in locals() and isinstance(data, dict) else '?'
             if _is_transient_error(error):
                 LOG.warning('Account operation temporarily deferred: %s action=%s', type(error).__name__, act)
-                self.reply(503, {'ok': False, 'code': 'temporary',
-                                 'message': '音乐服务暂时繁忙（可能正在索引或同步音乐库），本次操作未完成；请稍等几秒后重试，系统不会重复创建账号或重复发送邀请。'})
+                if act == 'signup':
+                    msg = '音乐服务暂时繁忙（可能正在索引或同步音乐库），注册暂未确认完成。请稍后点击「重试注册」，或先 /status 查看；不要更换用户名，系统不会重复创建账号。'
+                elif act == 'login':
+                    msg = '音乐服务暂时繁忙（可能正在索引或同步音乐库），登录验证暂未完成。请稍等几秒后重新发送密码重试，不要重复提交其他操作。'
+                else:
+                    msg = '音乐服务暂时繁忙（可能正在索引或同步音乐库），本次操作未完成；请稍等几秒后重试，系统不会重复创建账号或重复发送邀请。'
+                self.reply(503, {'ok': False, 'code': 'temporary', 'message': msg})
                 return
             LOG.exception('Account operation deferred: %s action=%s', type(error).__name__, act)
             if type(error).__name__ == 'HTTPError' and hasattr(error, 'code'):

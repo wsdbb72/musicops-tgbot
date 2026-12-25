@@ -1951,7 +1951,7 @@ class AccountUI:
                 self.start_import(uid,url);return True
             return False
         step=flow['step']
-        if step.endswith('password') or step=='signup_confirm':self.tg('deleteMessage',chat_id=uid,message_id=msg.get('message_id'))
+        if step.endswith('password') or step in ('signup_confirm', 'signup_submitting', 'login_submitting'):self.tg('deleteMessage',chat_id=uid,message_id=msg.get('message_id'))
         if time.time()>flow['until']:
             self.clear(uid, tombstone=False);self.send(uid,'本次输入步骤已超时，请 /signup 或 /login 重新开始。刚才的内容没有作为点歌提交。');return True
         if step in ('signup_submitting', 'login_submitting'):

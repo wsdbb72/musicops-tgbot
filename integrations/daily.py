@@ -109,9 +109,17 @@ def choose(candidates, history, limit=30):
 
 
 class Client:
+    # 只读请求可安全重试；写操作绝不自动重试，避免高负载抖动造成重复建单/重复写入
+    READ_METHODS = frozenset({
+        'ping', 'getPlaylists', 'getPlaylist', 'getSong', 'getAlbum', 'getArtist',
+        'getArtists', 'getGenres', 'getMusicFolders', 'getStarred', 'getStarred2',
+        'search', 'search2', 'search3', 'getAlbumList', 'getAlbumList2',
+        'getTopSongs', 'getSimilarSongs', 'getSimilarSongs2', 'getUser',
+    })
+
     def __init__(self, base, username, password):
         self.base, self.username, self.password = base.rstrip('/'), username, password
-        self.timeout = 120
+        self.timeout = 45
 
     def call(self, method, **params):
         salt = secrets.token_hex(12)
@@ -120,8 +128,19 @@ class Client:
         data = urllib.parse.urlencode(query, doseq=True).encode()
         # Keep authentication and song selections out of HTTP access-log query strings.
         req = urllib.request.Request(self.base + '/rest/' + method + '.view', data=data)
-        with urllib.request.urlopen(req, timeout=self.timeout) as response:
-            result = json.load(response)['subsonic-response']
+        attempts = 3 if method in self.READ_METHODS else 1
+        for attempt in range(attempts):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                    result = json.load(response)['subsonic-response']
+                break
+            except (TimeoutError, urllib.error.URLError, ConnectionError, OSError) as err:
+                if attempt + 1 >= attempts:
+                    raise
+                delay = 1.5 * (attempt + 1)
+                LOG.warning('Subsonic %s 读取瞬态失败，%.1fs 后重试（%d/%d）: %s',
+                            method, delay, attempt + 2, attempts, type(err).__name__)
+                time.sleep(delay)
         if result.get('status') != 'ok':
             err = result.get('error') if isinstance(result.get('error'), dict) else {}
             code = err.get('code')

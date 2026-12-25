@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -508,29 +509,70 @@ CREATE TABLE IF NOT EXISTS api_rate(key TEXT PRIMARY KEY, ts REAL NOT NULL);
             with self.db() as db:
                 db.execute('INSERT OR REPLACE INTO kv VALUES(?,?)', (key, json.dumps({'song': fingerprint, 'time': time.time()})))
 
+    def _favorites_catalog(self, nav):
+        """Incrementally cache media_file id -> [hash, artist, title, library_id].
+
+        A full scan of the large navidrome.db media_file table performs ~94k random
+        page reads, saturating disk IO every 15 minutes. Bootstrap once, then read
+        only rows whose updated_at advanced via the media_file_updated_at index.
+        """
+        cache_path = Path(self.config['state_dir']) / 'lastfm-catalog-cache.json'
+        max_age = float(self.config.get('lastfm_catalog_cache_max_age_sec', 6 * 3600))
+        cache = None
+        try:
+            if cache_path.exists() and time.time() - cache_path.stat().st_mtime <= max_age:
+                cache = json.loads(cache_path.read_text(encoding='utf-8'))
+        except Exception:
+            cache = None
+        since = cache.get('since') if isinstance(cache, dict) else None
+        entries = cache.get('entries') if isinstance(cache, dict) and isinstance(cache.get('entries'), dict) else {}
+
+        def pack(ident, artist, title, library_id):
+            if not artist or not title:
+                return None
+            key = hashlib.sha256(json.dumps([norm(artist), norm(title)]).encode()).hexdigest()
+            return [key, artist, title, library_id]
+
+        if since and entries:
+            next_since = since
+            for ident, artist, title, library_id, missing, updated_at in nav.execute(
+                    'SELECT id,artist,title,library_id,missing,updated_at FROM media_file '
+                    'WHERE updated_at > ? ORDER BY updated_at', (since,)):
+                packed = None if missing else pack(ident, artist, title, library_id)
+                if packed is None:
+                    entries.pop(str(ident), None)
+                else:
+                    entries[str(ident)] = packed
+                if updated_at and updated_at > next_since:
+                    next_since = updated_at
+        else:
+            next_since = ''
+            entries = {}
+            for ident, artist, title, library_id, updated_at in nav.execute(
+                    'SELECT id,artist,title,library_id,updated_at FROM media_file '
+                    'WHERE missing=0 ORDER BY updated_at'):
+                packed = pack(ident, artist, title, library_id)
+                if packed is not None:
+                    entries[str(ident)] = packed
+                if updated_at and updated_at > next_since:
+                    next_since = updated_at
+        try:
+            temporary = cache_path.with_name(cache_path.name + f'.{os.getpid()}.tmp')
+            temporary.write_text(json.dumps({'since': next_since, 'entries': entries},
+                                            ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+            temporary.chmod(0o600)
+            os.replace(temporary, cache_path)
+        except Exception:
+            pass
+        return entries
+
     def favorites(self, uid):
         user = self.user(uid)
         if not user:
             return
-        current = {}
-        with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as nav:
-            starred = {r[0] for r in nav.execute("SELECT item_id FROM annotation WHERE user_id=? AND item_type='media_file' AND starred=1", (uid,))}
-            row = nav.execute('SELECT is_admin FROM user WHERE id=?', (uid,)).fetchone()
-            if not row:
-                return
-            admin = bool(row[0])
-            rights = '' if admin else ' AND library_id IN (SELECT library_id FROM user_library WHERE user_id=?)'
-            cur = nav.execute('SELECT id,artist,title FROM media_file WHERE missing=0' + rights, () if admin else (uid,))
-            while True:
-                batch = cur.fetchmany(2000)
-                if not batch:
-                    break
-                for ident, artist, title in batch:
-                    if artist and title:
-                        key = hashlib.sha256(json.dumps([norm(artist), norm(title)]).encode()).hexdigest()
-                        entry = current.setdefault(key, {'artist': artist, 'track': title, 'starred': False, 'ids': []})
-                        entry['starred'] |= ident in starred
-                        entry['ids'].append(ident)
+        prefix = 'favorites:' + uid + ':'
+        with self.db() as db:
+            baseline = {r[0]: json.loads(r[1]) for r in db.execute('SELECT key,value FROM kv WHERE key LIKE ?', (prefix + '%',))}
         # Fetch the complete loved list within a bounded time budget; never unlove based on a truncated page.
         remote = {}
         page = 1
@@ -553,10 +595,51 @@ CREATE TABLE IF NOT EXISTS api_rate(key TEXT PRIMARY KEY, ts REAL NOT NULL);
         c = account_for(self.config, uid)
         if not c:
             return
+        current = {}
+        with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as nav:
+            starred = {str(r[0]) for r in nav.execute("SELECT item_id FROM annotation WHERE user_id=? AND item_type='media_file' AND starred=1", (uid,))}
+            row = nav.execute('SELECT is_admin FROM user WHERE id=?', (uid,)).fetchone()
+            if not row:
+                return
+            admin = bool(row[0])
+            allowed_libraries = None if admin else {r[0] for r in nav.execute('SELECT library_id FROM user_library WHERE user_id=?', (uid,))}
+            entries = getattr(self, '_favorites_entries', None)
+            if entries is None:
+                try:
+                    entries = self._favorites_catalog(nav)
+                    self._favorites_entries = entries
+                except Exception:
+                    entries = None
+            if entries is not None:
+                relevant = set(remote)
+                relevant.update(k[len(prefix):] for k in baseline if k.startswith(prefix))
+                for ident in starred:
+                    packed = entries.get(ident)
+                    if packed is not None:
+                        relevant.add(packed[0])
+                for ident, packed in entries.items():
+                    if allowed_libraries is not None and packed[3] not in allowed_libraries:
+                        continue
+                    key = packed[0]
+                    if key not in relevant:
+                        continue
+                    entry = current.setdefault(key, {'artist': packed[1], 'track': packed[2], 'starred': False, 'ids': []})
+                    entry['starred'] |= ident in starred
+                    entry['ids'].append(ident)
+            else:
+                rights = '' if admin else ' AND library_id IN (SELECT library_id FROM user_library WHERE user_id=?)'
+                cur = nav.execute('SELECT id,artist,title FROM media_file WHERE missing=0' + rights, () if admin else (uid,))
+                while True:
+                    batch = cur.fetchmany(2000)
+                    if not batch:
+                        break
+                    for ident, artist, title in batch:
+                        if artist and title:
+                            key = hashlib.sha256(json.dumps([norm(artist), norm(title)]).encode()).hexdigest()
+                            entry = current.setdefault(key, {'artist': artist, 'track': title, 'starred': False, 'ids': []})
+                            entry['starred'] |= str(ident) in starred
+                            entry['ids'].append(ident)
         client = Client(self.config.get('nav_url', 'http://127.0.0.1:4533'), c[1], c[2])
-        prefix = 'favorites:' + uid + ':'
-        with self.db() as db:
-            baseline = {r[0]: json.loads(r[1]) for r in db.execute('SELECT key,value FROM kv WHERE key LIKE ?', (prefix + '%',))}
         # The mutation budget starts after catalog preparation. A slow disk must
         # not repeatedly consume the entire budget before the first favorite.
         began = time.monotonic()

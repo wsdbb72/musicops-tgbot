@@ -18,7 +18,8 @@ LOG = logging.getLogger('activity')
 
 class Activity:
     RADIO_WRITING_TIMEOUT = 600  # 10 分钟内未确认写入则转 uncertain，防止队头阻塞
-    ALERT_COOLDOWN = 21600       # 同一告警 6 小时内最多发一次（原 30 分钟过于频繁）
+    ALERT_COOLDOWN = 21600       # 持续故障首次重复的最小间隔（6 小时）
+    ALERT_BACKOFF_MAX = 604800   # 持续故障重复通知上限（7 天）：首次 + 指数退避 + 恢复
     ALERT_MIN_DURATION = 600     # 告警持续不足 10 分钟：静默恢复，不发「已恢复」
 
     # 告警/恢复没有用户上下文，需投递到管理员私聊/群组；未配置时明确跳过并记录日志，
@@ -316,17 +317,21 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
                     if not row:
                         db.execute('INSERT INTO alerts VALUES(?,?,?,?)', (key, now, last, text))
                     return
-            # 所有告警统一受 ALERT_COOLDOWN（6 小时）冷却限制，恢复后短时间复发不再刷屏
-            if last and now - last < self.ALERT_COOLDOWN:
+            # 持续故障采用指数退避（6h -> 12h -> 24h -> 48h -> 96h -> 7d），
+            # 同一故障只发首次与逐次退避提醒，恢复时发一次恢复通知，不再每 6 小时刷屏。
+            cnt_row = db.execute('SELECT value FROM journal WHERE id=?', ('alert-repeat:' + key,)).fetchone()
+            repeat = int(cnt_row[0]) if cnt_row else 0
+            gap = min(self.ALERT_COOLDOWN * (2 ** min(repeat, 6)), self.ALERT_BACKOFF_MAX)
+            if last and now - last < gap:
                 if not row:
                     # 冷却期内仍保留状态，避免后续判断丢失上下文
                     db.execute('INSERT INTO alerts VALUES(?,?,?,?)', (key, now, last, text))
                 return
             db.execute('INSERT OR REPLACE INTO alerts VALUES(?,?,?,?)', (key, row['opened'] if row else now, now, text))
             db.execute('INSERT OR REPLACE INTO journal VALUES(?,?)', ('alert-last:' + key, str(now)))
-            slot = int(now // self.ALERT_COOLDOWN)
+            db.execute('INSERT OR REPLACE INTO journal VALUES(?,?)', ('alert-repeat:' + key, str(repeat + 1)))
             incident = row['opened'] if row else now
-            delivery = 'alert:' + key + ':' + str(int(incident * 1000)) + ':' + str(slot)
+            delivery = 'alert:' + key + ':' + str(int(incident * 1000)) + ':' + str(int(now))
             chat_id = self.admin_chat()
             if chat_id:
                 keyboard = self.apple_music_alert_buttons(key, text)
@@ -352,6 +357,7 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
                 notify = False
             db.execute('DELETE FROM alerts WHERE key=?', (key,))
             db.execute('DELETE FROM journal WHERE id=?', ('alert-timeout-cnt:' + key,))
+            db.execute('DELETE FROM journal WHERE id=?', ('alert-repeat:' + key,))
         # 抖动恢复（<10 分钟）不通知，避免「告警→恢复」成对刷屏
         if notify and duration >= self.ALERT_MIN_DURATION and row['last_sent'] >= row['opened']:
             chat_id = self.admin_chat()

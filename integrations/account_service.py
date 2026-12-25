@@ -513,6 +513,7 @@ class AccountService:
                     raise AccountError('name_taken', '该用户名正在注册，请换一个用户名。')
             self._write(reserve)
 
+            conflict_existing = False
             if not existed:
                 try:
                     self.gateway.native_create(username, password)
@@ -522,6 +523,7 @@ class AccountService:
                         created, lookup_error = self._lookup_created_user(username)
                         if created:
                             existed = True
+                            conflict_existing = not bool(journal_username)
                         elif lookup_error is not None:
                             raise AccountError(
                                 'registration_pending',
@@ -559,7 +561,14 @@ class AccountService:
                         if isinstance(error, AccountError):
                             raise
                         raise
-            user = self.gateway.native_login(username, password)
+            try:
+                user = self.gateway.native_login(username, password)
+            except AccountError as error:
+                if conflict_existing and error.code == 'nav_credentials':
+                    # 并发抢注导致 409 且密码不匹配：说明该用户名归他人所有，立即释放占位避免锁死当前用户重试。
+                    self._release_registration(tg_id, username)
+                    raise AccountError('name_taken', '该用户名已被占用。已有账号请 /login navi，或换一个用户名注册。') from None
+                raise
             if user.get('is_admin'):
                 raise AccountError('signup_role', '注册权限校验未通过，请联系管理员。')
             self.gateway.native_libraries(user['id'])

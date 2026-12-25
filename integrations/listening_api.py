@@ -1,14 +1,15 @@
 """Read-only personal listening statistics API for bound MusicOps users.
 
 Tokens are personal, read-only and stored in account_db as SHA-256 digests only.
-The surface is /v1/open/listening/me, /me/days and /me/history. It reads the
-de-duplicated activity.sqlite events and (optionally) Navidrome's media_file
-table for metadata; no downstream tokens, passwords or internal URLs are
-returned.
+The surface is /v1/open/listening/me, /me/days, /me/history and /me/sync plus
+/v1/media/artwork/<sha256>.jpg. It reads the de-duplicated activity.sqlite
+events and (optionally) Navidrome's media_file table / Plex artwork endpoint
+for metadata; no downstream tokens, passwords or internal URLs are returned.
 """
 from __future__ import annotations
 
 import base64
+import collections
 import contextlib
 import datetime as dt
 import hashlib
@@ -29,8 +30,14 @@ MAX_DAYS = 366
 MAX_DAY_SECONDS = 86400
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
+SYNC_DEFAULT_LIMIT = 500
+SYNC_MAX_LIMIT = 500
 RATE_MAX = 60
 RATE_WINDOW = 60.0
+LAST_USED_THROTTLE_SECONDS = 300.0
+ARTWORK_TIMEOUT_SECONDS = 8.0
+MAX_ARTWORK_CACHE_ENTRIES = 16384
+TOMBSTONE_RETENTION_SECONDS = 30 * 86400
 
 
 def _zone(name):
@@ -47,6 +54,10 @@ def _zone(name):
 _DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 _ARTWORK_RE = re.compile(r'^/v1/media/artwork/([0-9a-f]{64})\.jpg$')
 MAX_ARTWORK_BYTES = 8 * 1024 * 1024
+
+
+class CursorExpiredError(Exception):
+    """Raised when a sync cursor is no longer valid (e.g. epoch changed or pruned)."""
 
 
 def _parse_date(raw):
@@ -77,9 +88,24 @@ def _parse_range(from_raw, to_raw, required):
     return start, end
 
 
+def _date_bounds_ts(start, end, zone):
+    """Convert optional inclusive [start, end] dates in `zone` to [start_ts, end_ts) epoch bounds."""
+    start_ts = None
+    end_ts = None
+    if start is not None:
+        start_ts = dt.datetime(start.year, start.month, start.day, tzinfo=zone).timestamp()
+    if end is not None:
+        nxt = end + dt.timedelta(days=1)
+        end_ts = dt.datetime(nxt.year, nxt.month, nxt.day, tzinfo=zone).timestamp()
+    return start_ts, end_ts
+
+
+def _artwork_digest(track_id):
+    return hashlib.sha256(str(track_id or '').encode('utf-8')).hexdigest()
+
+
 def _artwork_key(track_id):
-    digest = hashlib.sha256(str(track_id or '').encode('utf-8')).hexdigest()
-    return '/v1/media/artwork/' + digest + '.jpg'
+    return '/v1/media/artwork/' + _artwork_digest(track_id) + '.jpg'
 
 
 def _encode_cursor(at, play_id):
@@ -98,6 +124,106 @@ def _decode_cursor(raw):
         raise ValueError('游标无效')
 
 
+def _encode_sync_cursor(epoch, seq):
+    raw = json.dumps({'e': str(epoch), 's': int(seq)}, separators=(',', ':')).encode('utf-8')
+    return base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+
+
+def _decode_sync_cursor(raw):
+    try:
+        pad = '=' * (-len(raw) % 4)
+        doc = json.loads(base64.urlsafe_b64decode((raw + pad).encode('ascii')))
+        if not isinstance(doc, dict) or 'e' not in doc or 's' not in doc:
+            raise ValueError('bad sync cursor')
+        seq = int(doc['s'])
+        if seq < 0 or not str(doc['e']).strip():
+            raise ValueError('bad sync cursor')
+        return str(doc['e']), seq
+    except Exception:
+        raise ValueError('游标无效')
+
+
+def _ensure_activity_schema(activity_db):
+    """Idempotently ensure indexes, event_changes table, triggers and initial backfill."""
+    if not activity_db.exists():
+        return
+    db = sqlite3.connect(str(activity_db), timeout=10)
+    try:
+        db.execute('PRAGMA busy_timeout=10000')
+        # 兼容极简测试库：确认 events 表存在再建索引和触发器
+        has_events = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'"
+        ).fetchone()
+        if not has_events:
+            return
+        with db:
+            db.executescript('''
+CREATE INDEX IF NOT EXISTS idx_events_uid_kind_at ON events(uid, kind, at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS event_changes(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid TEXT NOT NULL,
+    play_id TEXT NOT NULL,
+    op TEXT NOT NULL,
+    source TEXT,
+    track TEXT,
+    artist TEXT,
+    seconds REAL,
+    count INT,
+    played_at REAL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_event_changes_uid_seq ON event_changes(uid, seq);
+CREATE TRIGGER IF NOT EXISTS trg_events_play_ins
+AFTER INSERT ON events WHEN NEW.kind='play'
+BEGIN
+    INSERT INTO event_changes(uid, play_id, op, source, track, artist, seconds, count, played_at, updated_at)
+    VALUES(NEW.uid, NEW.id, 'upsert', NEW.source, NEW.track, NEW.artist, NEW.seconds, NEW.count, NEW.at,
+           CAST(strftime('%s', 'now') AS REAL));
+END;
+CREATE TRIGGER IF NOT EXISTS trg_events_play_upd
+AFTER UPDATE ON events WHEN NEW.kind='play'
+BEGIN
+    INSERT INTO event_changes(uid, play_id, op, source, track, artist, seconds, count, played_at, updated_at)
+    VALUES(NEW.uid, NEW.id, 'upsert', NEW.source, NEW.track, NEW.artist, NEW.seconds, NEW.count, NEW.at,
+           CAST(strftime('%s', 'now') AS REAL));
+END;
+CREATE TRIGGER IF NOT EXISTS trg_events_play_del
+AFTER DELETE ON events WHEN OLD.kind='play'
+BEGIN
+    INSERT INTO event_changes(uid, play_id, op, source, track, artist, seconds, count, played_at, updated_at)
+    VALUES(OLD.uid, OLD.id, 'delete', OLD.source, OLD.track, OLD.artist, OLD.seconds, OLD.count, OLD.at,
+           CAST(strftime('%s', 'now') AS REAL));
+END;
+''')
+            epoch_row = db.execute("SELECT value FROM journal WHERE id='sync_epoch'").fetchone()
+            if not epoch_row or not str(epoch_row[0] or '').strip():
+                db.execute(
+                    "INSERT OR REPLACE INTO journal(id, value) VALUES('sync_epoch', ?)",
+                    (secrets.token_hex(8),),
+                )
+            backfilled = db.execute("SELECT value FROM journal WHERE id='event_changes_backfilled_v1'").fetchone()
+            if not backfilled:
+                now_ts = time.time()
+                db.execute(
+                    """
+                    INSERT INTO event_changes(uid, play_id, op, source, track, artist, seconds, count, played_at, updated_at)
+                    SELECT e.uid, e.id, 'upsert', e.source, e.track, e.artist, e.seconds, e.count, e.at,
+                           COALESCE(e.at, ?)
+                    FROM events e
+                    WHERE e.kind='play'
+                      AND NOT EXISTS (SELECT 1 FROM event_changes c WHERE c.uid=e.uid AND c.play_id=e.id)
+                    ORDER BY e.at ASC, e.id ASC
+                    """,
+                    (now_ts,),
+                )
+                db.execute("INSERT OR REPLACE INTO journal(id, value) VALUES('event_changes_backfilled_v1', '1')")
+    except sqlite3.Error:
+        return
+    finally:
+        db.close()
+
+
 class ListeningStore:
     def __init__(self, account_db, activity_db, nav_db=None, now=None, config=None):
         self.account_db = Path(account_db)
@@ -108,6 +234,24 @@ class ListeningStore:
         self._rates = {}
         self._rate_lock = threading.Lock()
         self._nav_cred_cache = (0.0, None)
+        self._artwork_lock = threading.Lock()
+        self._artwork_map = collections.OrderedDict()
+        self._catalog_lock = threading.Lock()
+        self._catalog_cache = (0.0, None)
+        self._schema_lock = threading.Lock()
+        self._schema_ready = False
+        self._last_used_lock = threading.Lock()
+        self._last_used_written = {}
+        self._ensure_schema_once()
+
+    def _ensure_schema_once(self):
+        if self._schema_ready:
+            return
+        with self._schema_lock:
+            if self._schema_ready:
+                return
+            _ensure_activity_schema(self.activity_db)
+            self._schema_ready = True
 
     def _connect(self, path, readonly=True):
         if not path.exists():
@@ -115,6 +259,7 @@ class ListeningStore:
         uri = f'file:{path}?mode=ro' if readonly else str(path)
         db = sqlite3.connect(uri, uri=readonly, timeout=5)
         db.row_factory = sqlite3.Row
+        db.execute('PRAGMA busy_timeout=5000')
         return db
 
     @contextlib.contextmanager
@@ -145,55 +290,153 @@ class ListeningStore:
         if not token.startswith('mops_') or len(token) < 40:
             return None
         digest = hashlib.sha256(token.encode('utf-8')).hexdigest()
-        with self._open(self.account_db, readonly=False) as db:
-            row = db.execute('SELECT tg_id,user_id FROM api_tokens WHERE token_hash=?', (digest,)).fetchone()
+        # 鉴权主路径走只读连接，绝不与 Bot 写事务争抢 SQLite 写锁
+        with self._open(self.account_db, readonly=True) as db:
+            row = db.execute(
+                'SELECT tg_id,user_id,last_used_at FROM api_tokens WHERE token_hash=?',
+                (digest,),
+            ).fetchone()
             if not row:
                 return None
-            acct = db.execute('SELECT nav_username,plex_username FROM accounts WHERE tg_id=?', (row['tg_id'],)).fetchone()
-            db.execute('UPDATE api_tokens SET last_used_at=? WHERE tg_id=?', (self.now(), row['tg_id']))
+            acct = db.execute(
+                'SELECT nav_username,plex_username FROM accounts WHERE tg_id=?',
+                (row['tg_id'],),
+            ).fetchone()
+        tg_id = row['tg_id']
+        now = self.now()
+        last_written = max(
+            float(row['last_used_at'] or 0.0),
+            float(self._last_used_written.get(tg_id, 0.0)),
+        )
+        # 节流更新 last_used_at（每 5 分钟至多写一次）；写锁繁忙时静默跳过，不影响只读请求
+        if now - last_written >= LAST_USED_THROTTLE_SECONDS:
+            with self._last_used_lock:
+                prev = self._last_used_written.get(tg_id, 0.0)
+                if now - prev >= LAST_USED_THROTTLE_SECONDS:
+                    try:
+                        with self._open(self.account_db, readonly=False) as wdb:
+                            wdb.execute('UPDATE api_tokens SET last_used_at=? WHERE tg_id=?', (now, tg_id))
+                        self._last_used_written[tg_id] = now
+                    except sqlite3.Error:
+                        pass
         name = (dict(acct or {}).get('nav_username') or dict(acct or {}).get('plex_username') or '')
         return {
-            'tg_id': row['tg_id'],
+            'tg_id': tg_id,
             'user_id': row['user_id'],
             'username': name,
             'display_name': name,
         }
 
-    def _events(self, user_id):
-        with self._open(self.activity_db) as db:
-            rows = db.execute(
-                "SELECT id,source,kind,track,artist,seconds,count,at FROM events WHERE uid=? AND kind='play' ORDER BY at DESC, id DESC",
-                (user_id,),
-            ).fetchall()
-        return [dict(r) for r in rows]
+    def _remember_artwork(self, user_id, track_id):
+        if not track_id:
+            return
+        cache_key = (str(user_id), _artwork_digest(track_id))
+        with self._artwork_lock:
+            self._artwork_map[cache_key] = str(track_id)
+            self._artwork_map.move_to_end(cache_key)
+            while len(self._artwork_map) > MAX_ARTWORK_CACHE_ENTRIES:
+                self._artwork_map.popitem(last=False)
 
     def _metadata(self, track_ids):
         if not self.nav_db or not self.nav_db.exists() or not track_ids:
             return {}
-        placeholders = ','.join('?' for _ in track_ids)
+        unique_ids = list(dict.fromkeys(str(t) for t in track_ids if t))
+        if not unique_ids:
+            return {}
+        placeholders = ','.join('?' for _ in unique_ids)
         try:
             with self._open(self.nav_db) as db:
                 cols = {r[1] for r in db.execute('PRAGMA table_info(media_file)')}
-                wanted = [c for c in ('id', 'title', 'artist', 'album', 'duration') if c in cols]
+                wanted = [c for c in ('id', 'title', 'artist', 'album', 'duration', 'album_id', 'has_cover_art', 'missing') if c in cols]
                 if 'id' not in wanted:
                     return {}
-                rows = db.execute(f"SELECT {','.join(wanted)} FROM media_file WHERE id IN ({placeholders})", list(track_ids)).fetchall()
+                rows = db.execute(f"SELECT {','.join(wanted)} FROM media_file WHERE id IN ({placeholders})", unique_ids).fetchall()
             return {str(r['id']): dict(r) for r in rows}
         except sqlite3.Error:
             return {}
 
+    def _load_catalog_map(self):
+        state_dir = str(self.config.get('state_dir') or '').strip()
+        if not state_dir:
+            return None
+        path = Path(state_dir) / 'catalog-map.json'
+        if not path.exists():
+            return None
+        now = self.now()
+        with self._catalog_lock:
+            cached_at, cached = self._catalog_cache
+            if cached is not None and now - cached_at < 300:
+                return cached
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+            if not isinstance(data, dict):
+                return None
+        except (OSError, ValueError):
+            return None
+        with self._catalog_lock:
+            self._catalog_cache = (now, data)
+        return data
+
+    def _plex_thumb_for_track(self, track_id):
+        """Resolve a Plex thumb path for a track id via catalog-map.json or numeric ratingKey."""
+        tid = str(track_id or '').strip()
+        if not tid:
+            return None
+        cmap = self._load_catalog_map()
+        if isinstance(cmap, dict):
+            nav_tracks = cmap.get('nav_tracks') or {}
+            items = cmap.get('items') or {}
+            plex_key = nav_tracks.get(tid) or (tid if tid in items else None)
+            if plex_key:
+                item = items.get(str(plex_key)) or {}
+                thumb = str(item.get('thumb') or item.get('parentThumb') or '').strip()
+                if thumb.startswith('/'):
+                    return thumb
+                if str(plex_key).isdigit():
+                    return f'/library/metadata/{plex_key}/thumb'
+        if tid.isdigit():
+            return f'/library/metadata/{tid}/thumb'
+        return None
+
+    def _has_plex_artwork_source(self):
+        plex_url = str(self.config.get('plex_url') or '').strip()
+        plex_token = str(self.config.get('plex_token') or '').strip()
+        return bool(plex_url and plex_token)
+
+    def _artwork_url_for_item(self, user_id, track_ref, meta_info):
+        """Return /v1/media/artwork/<sha256>.jpg when cover art may exist, or None when known absent."""
+        if not track_ref:
+            return None
+        # 若 nav_db 中明确查到该曲目但 has_cover_art == 0（或 missing == 1）且无 Plex 封面兜底，直接返回 None
+        if meta_info:
+            has_nav_cover = bool(meta_info.get('has_cover_art', 1)) and not bool(meta_info.get('missing', 0))
+            if not has_nav_cover and not (self._has_plex_artwork_source() and self._plex_thumb_for_track(track_ref)):
+                return None
+        self._remember_artwork(user_id, track_ref)
+        return _artwork_key(track_ref)
+
     def artwork_track(self, user_id, key):
         """Return the user's track id whose sha256 matches the artwork key, else None."""
+        cache_key = (str(user_id), str(key))
+        with self._artwork_lock:
+            cached = self._artwork_map.get(cache_key)
+            if cached is not None:
+                self._artwork_map.move_to_end(cache_key)
+                return cached
         with self._open(self.activity_db) as db:
             rows = db.execute(
-                "SELECT id,track FROM events WHERE uid=? AND kind='play'",
+                "SELECT DISTINCT COALESCE(NULLIF(track, ''), id) AS t FROM events WHERE uid=? AND kind='play'",
                 (user_id,),
             ).fetchall()
+        found = None
         for row in rows:
-            track = str(row['track'] or '') or str(row['id'])
-            if hashlib.sha256(track.encode('utf-8')).hexdigest() == key:
-                return track
-        return None
+            track = str(row['t'] or '')
+            if not track:
+                continue
+            self._remember_artwork(user_id, track)
+            if _artwork_digest(track) == key:
+                found = track
+        return found
 
     def _nav_credentials(self):
         now = self.now()
@@ -225,85 +468,133 @@ class ListeningStore:
         self._nav_cred_cache = (now, creds)
         return creds
 
-    def artwork(self, track_id):
-        """Fetch cover art bytes for a Navidrome track; returns (bytes, content_type) or None."""
-        nav_db = self.nav_db or (Path(self.config['nav_db']) if self.config.get('nav_db') else None)
-        if not nav_db or not Path(nav_db).exists():
-            raise RuntimeError('UPSTREAM_UNAVAILABLE')
-        with self._open(Path(nav_db)) as db:
-            row = db.execute(
-                'SELECT album_id FROM media_file WHERE id=? AND missing=0 AND has_cover_art=1',
-                (track_id,),
-            ).fetchone()
-        if row is None or not row['album_id']:
-            return None
-        username, password = self._nav_credentials()
-        base = str(self.config.get('nav_url') or 'http://127.0.0.1:4533').rstrip('/')
-        salt = secrets.token_hex(12)
-        query = {
-            'u': username,
-            't': hashlib.md5((password + salt).encode('utf-8')).hexdigest(),
-            's': salt,
-            'v': '1.16.1',
-            'c': 'MusicOps-ListeningAPI',
-            'f': 'json',
-            'id': 'al-' + str(row['album_id']),
-            'size': '600',
-        }
-        url = base + '/rest/getCoverArt.view?' + urlencode(query)
-        req = urllib.request.Request(url, method='GET')
+    def _fetch_image_bytes(self, url, headers=None, timeout=ARTWORK_TIMEOUT_SECONDS):
+        req = urllib.request.Request(url, headers=headers or {}, method='GET')
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 ctype = (resp.headers.get('Content-Type') or '').split(';')[0].strip().lower()
                 data = resp.read(MAX_ARTWORK_BYTES + 1)
-        except urllib.error.HTTPError:
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
             return None
         if len(data) > MAX_ARTWORK_BYTES:
-            raise RuntimeError('UPSTREAM_UNAVAILABLE')
+            return None
         if not data or (ctype and not ctype.startswith('image/')):
             return None
         if not ctype:
             ctype = 'image/jpeg'
         return data, ctype
 
+    def _fetch_plex_artwork(self, track_id):
+        if not self._has_plex_artwork_source():
+            return None
+        thumb = self._plex_thumb_for_track(track_id)
+        if not thumb:
+            return None
+        plex_url = str(self.config.get('plex_url') or '').rstrip('/')
+        plex_token = str(self.config.get('plex_token') or '').strip()
+        query = urlencode({
+            'width': '600',
+            'height': '600',
+            'minSize': '1',
+            'upscale': '1',
+            'url': thumb,
+        })
+        url = f'{plex_url}/photo/:/transcode?{query}'
+        return self._fetch_image_bytes(url, headers={'X-Plex-Token': plex_token}, timeout=ARTWORK_TIMEOUT_SECONDS)
+
+    def artwork(self, track_id):
+        """Fetch cover art bytes for a track (Navidrome first, Plex fallback); fast 8s timeout."""
+        nav_db = self.nav_db or (Path(self.config['nav_db']) if self.config.get('nav_db') else None)
+        album_id = None
+        if nav_db and Path(nav_db).exists():
+            try:
+                with self._open(Path(nav_db)) as db:
+                    row = db.execute(
+                        'SELECT album_id FROM media_file WHERE id=? AND missing=0 AND has_cover_art=1',
+                        (track_id,),
+                    ).fetchone()
+                if row is not None and row['album_id']:
+                    album_id = str(row['album_id'])
+            except sqlite3.Error:
+                album_id = None
+        if album_id:
+            try:
+                username, password = self._nav_credentials()
+                base = str(self.config.get('nav_url') or 'http://127.0.0.1:4533').rstrip('/')
+                salt = secrets.token_hex(12)
+                query = {
+                    'u': username,
+                    't': hashlib.md5((password + salt).encode('utf-8')).hexdigest(),
+                    's': salt,
+                    'v': '1.16.1',
+                    'c': 'MusicOps-ListeningAPI',
+                    'f': 'json',
+                    'id': 'al-' + album_id,
+                    'size': '600',
+                }
+                url = base + '/rest/getCoverArt.view?' + urlencode(query)
+                img = self._fetch_image_bytes(url, timeout=ARTWORK_TIMEOUT_SECONDS)
+                if img:
+                    return img
+            except RuntimeError:
+                pass
+        # Navidrome 无图或超时时快速回退 Plex 封面；均无则返回 None（由上层 10 秒内返回 404）
+        return self._fetch_plex_artwork(track_id)
+
     def profile(self, auth):
-        events = self._events(auth['user_id'])
-        sources = sorted({str(e.get('source') or '') for e in events if e.get('source')})
+        self._ensure_schema_once()
         zone = _zone(DEFAULT_TZ)
-        dates = [dt.datetime.fromtimestamp(float(e['at']), zone).date().isoformat() for e in events if e.get('at')]
+        with self._open(self.activity_db) as db:
+            agg = db.execute(
+                "SELECT MIN(at) AS first_at, MAX(at) AS last_at FROM events WHERE uid=? AND kind='play' AND at IS NOT NULL",
+                (auth['user_id'],),
+            ).fetchone()
+            src_rows = db.execute(
+                "SELECT DISTINCT source FROM events WHERE uid=? AND kind='play' AND source IS NOT NULL AND source != '' ORDER BY source",
+                (auth['user_id'],),
+            ).fetchall()
+        first_at = agg['first_at'] if agg else None
+        last_at = agg['last_at'] if agg else None
         return {
             'user_id': auth['user_id'],
             'username': auth['username'],
             'display_name': auth['display_name'],
             'timezone': DEFAULT_TZ,
-            'sources': sources,
-            'first_date': min(dates) if dates else None,
-            'last_played_at': dt.datetime.fromtimestamp(float(events[0]['at']), zone).isoformat() if events and events[0].get('at') else None,
+            'sources': [str(r['source']) for r in src_rows],
+            'first_date': dt.datetime.fromtimestamp(float(first_at), zone).date().isoformat() if first_at is not None else None,
+            'last_played_at': dt.datetime.fromtimestamp(float(last_at), zone).isoformat() if last_at is not None else None,
         }
 
     def days(self, auth, from_raw, to_raw, tz):
+        self._ensure_schema_once()
         zone = _zone(tz)
         start, end = _parse_range(from_raw, to_raw, True)
-        events = self._events(auth['user_id'])
+        start_ts, end_ts = _date_bounds_ts(start, end, zone)
+        with self._open(self.activity_db) as db:
+            events = db.execute(
+                "SELECT source,seconds,count,at FROM events WHERE uid=? AND kind='play' AND at >= ? AND at < ?",
+                (auth['user_id'], start_ts, end_ts),
+            ).fetchall()
         hourly = {}
         radio = {}
         counts = {}
         updated = {}
         for ev in events:
-            at = ev.get('at')
+            at = ev['at']
             if at is None:
                 continue
-            day = dt.datetime.fromtimestamp(float(at), zone).date()
+            at_f = float(at)
+            day = dt.datetime.fromtimestamp(at_f, zone).date()
             if day < start or day > end:
                 continue
-            seconds = max(0.0, float(ev.get('seconds') or 0))
-            if ev.get('source') == 'radio':
+            seconds = max(0.0, float(ev['seconds'] or 0))
+            if ev['source'] == 'radio':
                 radio[day] = radio.get(day, 0.0) + seconds
             else:
-                hour = (day, int(float(at) // 3600))
+                hour = (day, int(at_f // 3600))
                 hourly[hour] = hourly.get(hour, 0.0) + seconds
-            counts[day] = counts.get(day, 0) + max(1, int(ev.get('count') or 1))
-            iso = dt.datetime.fromtimestamp(float(at), zone).isoformat()
+            counts[day] = counts.get(day, 0) + max(1, int(ev['count'] or 1))
+            iso = dt.datetime.fromtimestamp(at_f, zone).isoformat()
             if iso > updated.get(day, ''):
                 updated[day] = iso
         by_day = {}
@@ -336,6 +627,7 @@ class ListeningStore:
         }
 
     def history(self, auth, from_raw, to_raw, tz, limit_raw, cursor):
+        self._ensure_schema_once()
         zone = _zone(tz)
         start, end = _parse_range(from_raw, to_raw, False)
         limit = DEFAULT_LIMIT
@@ -347,26 +639,39 @@ class ListeningStore:
         if limit < 1 or limit > MAX_LIMIT:
             raise ValueError('limit 必须在 1..200 之间')
         after = _decode_cursor(cursor) if cursor else None
-        events = self._events(auth['user_id'])
+        start_ts, end_ts = _date_bounds_ts(start, end, zone)
+
+        clauses = ["uid=?", "kind='play'", "at IS NOT NULL"]
+        params = [auth['user_id']]
+        if start_ts is not None:
+            clauses.append('at >= ?')
+            params.append(start_ts)
+        if end_ts is not None:
+            clauses.append('at < ?')
+            params.append(end_ts)
+        if after is not None:
+            clauses.append('(at < ? OR (at = ? AND id < ?))')
+            params.extend([after[0], after[0], after[1]])
+        params.append(limit + 1)
+
+        sql = (
+            "SELECT id,source,kind,track,artist,seconds,count,at FROM events "
+            f"WHERE {' AND '.join(clauses)} ORDER BY at DESC, id DESC LIMIT ?"
+        )
+        with self._open(self.activity_db) as db:
+            rows = db.execute(sql, params).fetchall()
+
+        has_more = len(rows) > limit
+        rows = rows[:limit]
         selected = []
-        for ev in events:
-            if ev.get('at') is None:
-                continue
+        for ev in rows:
             at = float(ev['at'])
-            day = dt.datetime.fromtimestamp(at, zone).date()
-            if (start and day < start) or (end and day > end):
-                continue
-            iso = dt.datetime.fromtimestamp(at, zone).isoformat()
-            if after and (at > after[0] or (at == after[0] and str(ev['id']) >= after[1])):
-                continue
-            selected.append((ev, at, iso, day))
-            if len(selected) > limit:
-                break
-        has_more = len(selected) > limit
-        selected = selected[:limit]
+            dt_obj = dt.datetime.fromtimestamp(at, zone)
+            selected.append((dict(ev), at, dt_obj.isoformat(), dt_obj.date()))
         meta = self._metadata([str(e.get('track') or '') for e, _, _, _ in selected if e.get('track')])
         items = []
         for ev, at, iso, day in selected:
+            track_ref = str(ev.get('track') or '') or str(ev['id'])
             info = meta.get(str(ev.get('track') or ''), {})
             sec = max(0, int(round(float(ev.get('seconds') or 0))))
             total = max(0, int(round(float(info.get('duration') or sec))))
@@ -379,7 +684,7 @@ class ListeningStore:
                 'album': str(info.get('album') or ''),
                 'played_seconds': min(MAX_DAY_SECONDS, sec),
                 'track_duration_seconds': min(MAX_DAY_SECONDS, total),
-                'artwork_url': _artwork_key(ev.get('track') or ev['id']),
+                'artwork_url': self._artwork_url_for_item(auth['user_id'], track_ref, info),
                 'source': str(ev.get('source') or ''),
             })
         next_cursor = None
@@ -393,6 +698,90 @@ class ListeningStore:
             'pagination': {'limit': limit, 'next_cursor': next_cursor, 'has_more': has_more},
         }
 
+    def sync(self, auth, tz, limit_raw, cursor):
+        """Incremental change-log sync endpoint (/v1/open/listening/me/sync)."""
+        self._ensure_schema_once()
+        zone = _zone(tz)
+        limit = SYNC_DEFAULT_LIMIT
+        if limit_raw:
+            try:
+                limit = int(limit_raw)
+            except ValueError:
+                raise ValueError('limit 必须为整数')
+        if limit < 1 or limit > SYNC_MAX_LIMIT:
+            raise ValueError(f'limit 必须在 1..{SYNC_MAX_LIMIT} 之间')
+
+        after_seq = 0
+        req_epoch = None
+        if cursor:
+            req_epoch, after_seq = _decode_sync_cursor(cursor)
+
+        with self._open(self.activity_db) as db:
+            epoch_row = db.execute("SELECT value FROM journal WHERE id='sync_epoch'").fetchone()
+            epoch = str(epoch_row['value']) if epoch_row and epoch_row['value'] else 'v1'
+            min_row = db.execute("SELECT value FROM journal WHERE id='sync_min_seq'").fetchone()
+            min_seq = int(min_row['value']) if min_row and str(min_row['value']).isdigit() else 0
+            if req_epoch is not None:
+                if req_epoch != epoch or after_seq < min_seq:
+                    raise CursorExpiredError('同步游标已失效，请不带 cursor 重新全量同步')
+            rows = db.execute(
+                """
+                SELECT seq, uid, play_id, op, source, track, artist, seconds, count, played_at, updated_at
+                FROM event_changes
+                WHERE uid=? AND seq > ?
+                ORDER BY seq ASC
+                LIMIT ?
+                """,
+                (auth['user_id'], after_seq, limit + 1),
+            ).fetchall()
+
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        meta = self._metadata([str(r['track'] or '') for r in rows if r['track']])
+        items = []
+        affected_dates = set()
+        last_seq = after_seq
+        for r in rows:
+            last_seq = int(r['seq'])
+            played_at_val = r['played_at']
+            if played_at_val is not None:
+                p_dt = dt.datetime.fromtimestamp(float(played_at_val), zone)
+                played_iso = p_dt.isoformat()
+                day_str = p_dt.date().isoformat()
+                affected_dates.add(day_str)
+            else:
+                played_iso = None
+                day_str = None
+            upd_iso = dt.datetime.fromtimestamp(float(r['updated_at'] or self.now()), zone).isoformat()
+            track_ref = str(r['track'] or '') or str(r['play_id'])
+            info = meta.get(str(r['track'] or ''), {})
+            sec = max(0, int(round(float(r['seconds'] or 0))))
+            total = max(0, int(round(float(info.get('duration') or sec))))
+            op = str(r['op'] or 'upsert')
+            items.append({
+                'play_id': str(r['play_id']),
+                'op': op,
+                'played_at': played_iso,
+                'date': day_str,
+                'title': str(info.get('title') or r['track'] or '未知曲目'),
+                'artist': str(info.get('artist') or r['artist'] or ''),
+                'album': str(info.get('album') or ''),
+                'played_seconds': min(MAX_DAY_SECONDS, sec),
+                'track_duration_seconds': min(MAX_DAY_SECONDS, total),
+                'source': str(r['source'] or ''),
+                'artwork_url': None if op == 'delete' else self._artwork_url_for_item(auth['user_id'], track_ref, info),
+                'updated_at': upd_iso,
+            })
+
+        return {
+            'ok': True,
+            'timezone': zone.key,
+            'items': items,
+            'next_cursor': _encode_sync_cursor(epoch, last_seq),
+            'has_more': has_more,
+            'affected_dates': sorted(affected_dates),
+        }
+
 
 class ListeningHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -404,7 +793,7 @@ class ListeningHTTPServer(ThreadingHTTPServer):
 
 
 class ListeningHandler(BaseHTTPRequestHandler):
-    server_version = 'MusicOpsListening/1.0'
+    server_version = 'MusicOpsListening/1.1'
 
     def log_message(self, fmt, *args):
         return
@@ -447,7 +836,12 @@ class ListeningHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         artwork_match = _ARTWORK_RE.match(path)
-        if not artwork_match and path not in ('/v1/open/listening/me', '/v1/open/listening/me/days', '/v1/open/listening/me/history'):
+        if not artwork_match and path not in (
+            '/v1/open/listening/me',
+            '/v1/open/listening/me/days',
+            '/v1/open/listening/me/history',
+            '/v1/open/listening/me/sync',
+        ):
             self._error(404, 'NOT_FOUND')
             return
         auth_header = self.headers.get('Authorization', '').strip()
@@ -475,7 +869,7 @@ class ListeningHandler(BaseHTTPRequestHandler):
                 self._error(503, 'UPSTREAM_UNAVAILABLE')
                 return
             if not track_id:
-                self._error(404, 'NOT_FOUND')
+                self._error(404, 'ARTWORK_NOT_FOUND')
                 return
             try:
                 image = store.artwork(track_id)
@@ -483,7 +877,7 @@ class ListeningHandler(BaseHTTPRequestHandler):
                 self._error(503, 'UPSTREAM_UNAVAILABLE')
                 return
             if not image:
-                self._error(404, 'NOT_FOUND')
+                self._error(404, 'ARTWORK_NOT_FOUND')
                 return
             self._image(*image)
             return
@@ -494,8 +888,13 @@ class ListeningHandler(BaseHTTPRequestHandler):
                 body = {'ok': True, 'profile': store.profile(auth)}
             elif path == '/v1/open/listening/me/days':
                 body = store.days(auth, get('from'), get('to'), get('tz'))
+            elif path == '/v1/open/listening/me/sync':
+                body = store.sync(auth, get('tz'), get('limit'), get('cursor'))
             else:
                 body = store.history(auth, get('from'), get('to'), get('tz'), get('limit'), get('cursor'))
+        except CursorExpiredError as exc:
+            self._error(410, 'CURSOR_EXPIRED', 'cursor', str(exc))
+            return
         except ValueError as exc:
             field = 'cursor' if '游标' in str(exc) else ('limit' if 'limit' in str(exc) else ('tz' if '时区' in str(exc) else 'from/to'))
             self._error(400, 'INVALID_REQUEST', field, str(exc))

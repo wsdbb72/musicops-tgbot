@@ -101,6 +101,12 @@ class Activity:
                         db.executescript('''PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,uid TEXT NOT NULL,source TEXT,kind TEXT,track TEXT,artist TEXT,seconds REAL,count INT,at REAL);
 CREATE INDEX IF NOT EXISTS event_time ON events(at,uid);
+CREATE INDEX IF NOT EXISTS idx_events_uid_kind_at ON events(uid,kind,at DESC,id DESC);
+CREATE TABLE IF NOT EXISTS event_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT,uid TEXT NOT NULL,play_id TEXT NOT NULL,op TEXT NOT NULL,source TEXT,track TEXT,artist TEXT,seconds REAL,count INT,played_at REAL,updated_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_event_changes_uid_seq ON event_changes(uid,seq);
+CREATE TRIGGER IF NOT EXISTS trg_events_play_ins AFTER INSERT ON events WHEN NEW.kind='play' BEGIN INSERT INTO event_changes(uid,play_id,op,source,track,artist,seconds,count,played_at,updated_at) VALUES(NEW.uid,NEW.id,'upsert',NEW.source,NEW.track,NEW.artist,NEW.seconds,NEW.count,NEW.at,CAST(strftime('%s','now') AS REAL)); END;
+CREATE TRIGGER IF NOT EXISTS trg_events_play_upd AFTER UPDATE ON events WHEN NEW.kind='play' BEGIN INSERT INTO event_changes(uid,play_id,op,source,track,artist,seconds,count,played_at,updated_at) VALUES(NEW.uid,NEW.id,'upsert',NEW.source,NEW.track,NEW.artist,NEW.seconds,NEW.count,NEW.at,CAST(strftime('%s','now') AS REAL)); END;
+CREATE TRIGGER IF NOT EXISTS trg_events_play_del AFTER DELETE ON events WHEN OLD.kind='play' BEGIN INSERT INTO event_changes(uid,play_id,op,source,track,artist,seconds,count,played_at,updated_at) VALUES(OLD.uid,OLD.id,'delete',OLD.source,OLD.track,OLD.artist,OLD.seconds,OLD.count,OLD.at,CAST(strftime('%s','now') AS REAL)); END;
 CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,chat INTEGER,text TEXT,state TEXT,created REAL,updated REAL,keyboard TEXT);
 CREATE TABLE IF NOT EXISTS alerts(key TEXT PRIMARY KEY,opened REAL,last_sent REAL,message TEXT);
 CREATE TABLE IF NOT EXISTS radio_links(hash TEXT PRIMARY KEY,tg INTEGER,uid TEXT,expires REAL);

@@ -20,7 +20,8 @@ class Activity:
     RADIO_WRITING_TIMEOUT = 600  # 10 分钟内未确认写入则转 uncertain，防止队头阻塞
     ALERT_COOLDOWN = 21600       # 持续故障首次重复的最小间隔（6 小时）
     ALERT_BACKOFF_MAX = 604800   # 持续故障重复通知上限（7 天）：首次 + 指数退避 + 恢复
-    ALERT_MIN_DURATION = 600     # 告警持续不足 10 分钟：静默恢复，不发「已恢复」
+    ALERT_MIN_DURATION = 1800    # 告警持续不足 30 分钟：静默恢复，杜绝短时抖动成对刷屏
+    TRANSIENT_DEBOUNCE_COUNT = 3 # 可自愈瞬时故障（超时/定时任务偶发失败）连续 3 次才推 TG
 
     # 告警/恢复没有用户上下文，需投递到管理员私聊/群组；未配置时明确跳过并记录日志，
     # 不再内置任何个人默认 chat_id。
@@ -308,12 +309,18 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
             # last_sent 持久化在 journal，recovered() 删掉 alerts 行后冷却期仍然有效
             prior = db.execute('SELECT value FROM journal WHERE id=?', ('alert-last:' + key,)).fetchone()
             last = max(float(prior[0]) if prior else 0, row['last_sent'] if row else 0)
-            # 瞬时单用户同步超时（TimeoutError）防抖：连续超时 3 次以上才推 TG，避免高负载抖动刷屏
-            if key.startswith('library:') and 'TimeoutError' in text:
+            # 可自愈瞬时故障防抖：单/批量同步瞬态超时或周期性 oneshot 任务偶发失败，
+            # 连续触发 >= 3 次才真正推送 TG，避免高负载抖动与自动重试自愈造成的假警报刷屏。
+            is_transient_library = (
+                key.startswith(('library:', 'library-batch:'))
+                and any(tok in str(text or '') for tok in ('TimeoutError', 'URLError', 'ConnectionError', 'RemoteDisconnected'))
+            )
+            is_retryable_unit = key.startswith(('failed-unit:', 'job:')) and key.endswith('.service')
+            if is_transient_library or is_retryable_unit:
                 cnt_row = db.execute('SELECT value FROM journal WHERE id=?', ('alert-timeout-cnt:' + key,)).fetchone()
                 cnt = (int(cnt_row[0]) if cnt_row else 0) + 1
                 db.execute('INSERT OR REPLACE INTO journal VALUES(?,?)', ('alert-timeout-cnt:' + key, str(cnt)))
-                if cnt < 3:
+                if cnt < self.TRANSIENT_DEBOUNCE_COUNT:
                     if not row:
                         db.execute('INSERT INTO alerts VALUES(?,?,?,?)', (key, now, last, text))
                     return

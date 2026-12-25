@@ -59,7 +59,7 @@ MAX_INGEST = 1000          # 手动单次提交 MusicOps 的缺失曲目上限
 AUTO_FILL_LIMIT = 500      # 创建/覆盖歌单后后台自动补齐提交上限（最多 500 首）
 QQ_PAGE_SIZE = 100         # QQ 音乐每页拉取曲目数
 QQ_FETCH_DEADLINE_SEC = 35 # QQ 音乐单歌单分页总超时保护（秒）
-MATCH_WORKERS = 8
+MATCH_WORKERS = 2
 SESSION_TTL = 7200         # 未完成的导入会话保留 2 小时
 
 _CGNAT_NET = ipaddress.ip_network('100.64.0.0/10')
@@ -1141,8 +1141,9 @@ def _search_in_index(index, track):
     )
 
 
-def _match_tracks_with_index(client, local_index, tracks):
-    """先用内存索引批量匹配；索引可能不完整时，仅对未命中项回退 Subsonic search3。"""
+def _match_tracks_with_index(client, local_index, tracks, service=None, uid=None):
+    """先用内存索引批量匹配；不完整索引出现大批量未命中（>20）时优先升级为只读 nav_db 完整索引，
+    避免数千首缺歌并发打爆 Subsonic search3。"""
     if local_index is None:
         with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
             return list(pool.map(lambda t: search_one(client, t), tracks))
@@ -1150,6 +1151,14 @@ def _match_tracks_with_index(client, local_index, tracks):
     if not getattr(local_index, 'complete', True):
         miss_idx = [i for i, hit in enumerate(hits) if not (hit and hit.get('id'))]
         if miss_idx:
+            if len(miss_idx) > 20 and service is not None and uid is not None:
+                full_index = _load_nav_db_index(service, uid, prefer_catalog_map=False)
+                if full_index is not None and getattr(full_index, 'complete', False):
+                    for i in miss_idx:
+                        hit = _search_in_index(full_index, tracks[i])
+                        if hit and hit.get('id'):
+                            hits[i] = hit
+                    return hits
             with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
                 fallback = list(pool.map(lambda i: search_one(client, tracks[i]), miss_idx))
             for i, hit in zip(miss_idx, fallback):
@@ -2074,7 +2083,7 @@ def _sync_single_subscription(service, record):
             missing_tracks.append(t)
 
     if missing_tracks:
-        hits = _match_tracks_with_index(client, _local_library_index(), missing_tracks)
+        hits = _match_tracks_with_index(client, _local_library_index(), missing_tracks, service=service, uid=nav_uid)
         for idx, hit in zip(missing_indices, hits):
             if hit and hit.get('id'):
                 ordered_slots[idx] = str(hit['id'])
@@ -2419,12 +2428,22 @@ def match_stage(service, uid, key, batch=BATCH_SIZE):
         if not getattr(local_index, 'complete', True):
             miss_idx = [i for i, hit in enumerate(results) if not (hit and hit.get('id'))]
             if miss_idx:
-                client = client_for(service, uid)
-                with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
-                    fallback = list(pool.map(lambda i: search_one(client, chunk[i]), miss_idx))
-                for i, hit in zip(miss_idx, fallback):
-                    if hit and hit.get('id'):
-                        results[i] = hit
+                upgraded = False
+                if len(miss_idx) > 20:
+                    full_index = _load_nav_db_index(service, uid, prefer_catalog_map=False)
+                    if full_index is not None and getattr(full_index, 'complete', False):
+                        for i in miss_idx:
+                            hit = _search_in_index(full_index, chunk[i])
+                            if hit and hit.get('id'):
+                                results[i] = hit
+                        upgraded = True
+                if not upgraded:
+                    client = client_for(service, uid)
+                    with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
+                        fallback = list(pool.map(lambda i: search_one(client, chunk[i]), miss_idx))
+                    for i, hit in zip(miss_idx, fallback):
+                        if hit and hit.get('id'):
+                            results[i] = hit
     else:
         client = client_for(service, uid)
         with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
@@ -3042,11 +3061,8 @@ def merge_playlists_stage(service, uid, target_name, sources, target_playlist_id
             tracks = list(remote.get('tracks') or [])[:MAX_TRACKS]
             info['count'] = len(tracks)
             try:
-                if len(tracks) > 1:
-                    with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
-                        hits = list(pool.map(lambda t: search_one(client, t), tracks))
-                else:
-                    hits = [search_one(client, tracks[0])] if tracks else []
+                local_index = _load_nav_db_index(service, uid, prefer_catalog_map=False)
+                hits = _match_tracks_with_index(client, local_index, tracks, service=service, uid=uid) if tracks else []
             except Exception as e:
                 info['error'] = f'曲库匹配失败：{e}'
                 source_results.append(info)

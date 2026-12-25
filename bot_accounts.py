@@ -145,6 +145,9 @@ def _friendly_error_text(result):
     return '操作未完成，请稍后重试；如持续失败可 /sync 或 /status 查看进度。'
 
 
+def _is_transient_result(result):
+    return str((result or {}).get('code') or '').lower() in ('temporary', 'upstream_http')
+
 
 TG_API_BASE = 'https://api.telegram.org'
 
@@ -434,7 +437,7 @@ class Client:
             return 'connection'
         return 'other'
     def call(self, uid, action, **data):
-        tmo = 300 if action in ('musicops_sub', 'playlist_import') else 45
+        tmo = 300 if action in ('musicops_sub', 'playlist_import') else (90 if action in ('signup', 'login') else 45)
         attempts = 3 if action in self._READ_RETRY_ACTIONS else 1
         for attempt in range(attempts):
             try:
@@ -1537,6 +1540,38 @@ class AccountUI:
     def flow(self, uid, step, **data):
         self.passwords.pop(uid, None)
         self.state.put('flow:'+str(uid), {'step':step,'until':time.time()+900,**data}, ttl=900)
+    def _submit_signup(self, uid, username, password):
+        result = self.client.call(uid, 'signup', username=username, password=password)
+        if result.get('ok'):
+            self.passwords.pop(uid, None)
+            self.clear(uid, tombstone=False)
+            self.render_status(uid, result)
+            return result
+        if str(result.get('code') or '').lower() == 'already_bound':
+            status = self.client.call(uid, 'status')
+            if status.get('ok') and (status.get('navi') or {}).get('bound'):
+                self.passwords.pop(uid, None)
+                self.clear(uid, tombstone=False)
+                self.render_status(uid, status)
+                return status
+        if _is_transient_result(result) and password:
+            flow = self.state.get('flow:' + str(uid), allow_expired=True)
+            if not isinstance(flow, dict):
+                flow = {}
+            flow.update(step='signup_confirm', username=username, until=time.time() + 900)
+            self.state.put('flow:' + str(uid), flow, ttl=900)
+            self.passwords[uid] = password
+            self.send(uid, self.esc(_friendly_error_text(result)) +
+                      '\n\n本次注册暂未完成，可直接点击下方按钮重试，无需重新输入密码；也可 /status 查看是否已创建成功。',
+                      keyboard=[[{'text': '🔄 重试注册', 'callback_data': 'acct:signup_retry'}],
+                                [{'text': '查看账号状态', 'callback_data': 'acct:status'},
+                                 {'text': '取消', 'callback_data': 'acct:cancel'}]])
+            return result
+        self.passwords.pop(uid, None)
+        self.flow(uid, 'signup_password', username=username)
+        self.error(uid, result)
+        return result
+
     def start_navi(self, uid, signup):
         status = self.client.call(uid, 'status')
         if not status.get('ok'):return self.error(uid,status)
@@ -1860,10 +1895,7 @@ class AccountUI:
             if password is None or entered!=password:
                 self.flow(uid,'signup_password',username=flow['username']);self.send(uid,'密码确认不一致或会话已重启，请重新设置密码。');return True
             self.send(uid,'正在创建普通账号并开通音乐库访问…')
-            result=self.client.call(uid,'signup',username=flow['username'],password=password)
-            if result.get('ok'):self.clear(uid, tombstone=False);self.render_status(uid,result)
-            else:
-                self.flow(uid,'signup_password',username=flow['username']);self.error(uid,result)
+            self._submit_signup(uid, flow['username'], password)
         elif step=='login_password':
             self.send(uid,'正在验证 Navidrome 登录…')
             result=self.client.call(uid,'login',username=flow['username'],password=entered)
@@ -2051,6 +2083,30 @@ class AccountUI:
                 if result.get('ok'):self.send(uid,'选择已保存，下一轮同步会执行。原有版本有恢复记录，可 /sync 查看进度。')
                 else:self.error(uid,result)
             except (ValueError,KeyError):self.send(uid,'此按钮已无效，请重新 /sync。')
+        elif action=='signup_retry':
+            callback_id=cq.get('id')
+            if callback_id and not self.state.claim_once('signup-retry:'+str(uid)+':'+str(callback_id), ttl=120):
+                return True
+            flow=self.state.get('flow:'+str(uid), allow_expired=True)
+            password=self.passwords.get(uid)
+            if not isinstance(flow, dict):
+                not_expired=False
+            else:
+                try:
+                    not_expired=bool(time.time() <= float(flow.get('until') or 0))
+                except (TypeError, ValueError):
+                    not_expired=False
+            if not isinstance(flow, dict) or flow.get('step')!='signup_confirm' or not password or not not_expired:
+                self.clear(uid, tombstone=False)
+                self.send(uid,'本次注册会话已过期，请 /signup 重新开始。')
+                return True
+            username=str(flow.get('username') or '').strip()
+            if not username:
+                self.clear(uid, tombstone=False)
+                self.send(uid,'本次注册会话已过期，请 /signup 重新开始。')
+                return True
+            self.send(uid,'正在重试创建普通账号并开通音乐库访问…')
+            self._submit_signup(uid, username, password)
         elif action=='signup':self.start_navi(uid,True)
         elif action=='navi':self.start_navi(uid,False)
         elif action=='plex':self.start_plex(uid)

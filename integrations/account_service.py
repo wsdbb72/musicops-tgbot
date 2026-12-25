@@ -31,12 +31,34 @@ MIN_SECRET_LENGTH = 8
 MAX_REQUEST_BODY_BYTES = 65536
 MAX_EVENT_ATTEMPTS = 10
 EVENT_RETENTION_SECONDS = 7 * 86400
+ADMIN_TOKEN_TTL_SECONDS = 3600
+DB_BUSY_TIMEOUT_MS = 15000
+DB_BUSY_RETRY_DELAYS = (0.2, 0.5, 1.0)
 
 
 class AccountError(Exception):
     def __init__(self, code, message):
         self.code, self.message = code, message
         super().__init__(code)
+
+
+def _is_db_locked_error(error):
+    return isinstance(error, sqlite3.OperationalError) and any(
+        token in str(error).lower() for token in ('locked', 'busy')
+    )
+
+
+def _is_transient_error(error):
+    """区分短暂上游/存储抖动与业务失败，避免把超时当密码错误计入限流。"""
+    if isinstance(error, AccountError):
+        return error.code in ('registration_unavailable', 'temporary', 'upstream_http')
+    if isinstance(error, (TimeoutError, ConnectionError)):
+        return True
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in (502, 503, 504)
+    if isinstance(error, urllib.error.URLError):
+        return True
+    return _is_db_locked_error(error)
 
 
 def validate_secret(config):
@@ -57,6 +79,19 @@ def request_json(url, method='GET', data=None, headers=None, form=False):
     with urllib.request.urlopen(req, timeout=25) as response:
         raw = response.read(4 * 1024 * 1024)
     return json.loads(raw) if raw.strip() else {}
+
+
+def request_json_retry(url, method='GET', data=None, headers=None, form=False, attempts=2, delay=0.5):
+    """仅用于登录等幂等只读/上游请求：对瞬时超时和连接错误有限重试。"""
+    for attempt in range(attempts):
+        try:
+            return request_json(url, method, data, headers, form)
+        except Exception as error:
+            if not _is_transient_error(error) or attempt + 1 >= attempts:
+                raise
+            LOG.warning('Navidrome 上游请求暂时失败，%.1fs 后重试（%s/%s）: %s',
+                        delay, attempt + 2, attempts, type(error).__name__)
+            time.sleep(delay)
 
 
 def join_link(document):
@@ -107,8 +142,8 @@ class Gateway:
 
     def native_login(self, username, password):
         try:
-            result = request_json(self.config.get('nav_url', 'http://127.0.0.1:4533') + '/auth/login',
-                                  'POST', {'username': username, 'password': password})
+            result = request_json_retry(self.config.get('nav_url', 'http://127.0.0.1:4533') + '/auth/login',
+                                        'POST', {'username': username, 'password': password})
         except urllib.error.HTTPError as error:
             if error.code in (400, 401, 403):
                 raise AccountError('nav_credentials', 'Navidrome 用户名或密码不正确，请重新输入。') from None
@@ -120,24 +155,27 @@ class Gateway:
 
     def admin_token(self):
         with self._lock:
-            if self._admin and time.time() - self._admin_at < 900:
+            if self._admin and time.time() - self._admin_at < ADMIN_TOKEN_TTL_SECONDS:
                 return self._admin
-            with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True)) as db:
-                admins = {row[0] for row in db.execute('SELECT id FROM user WHERE is_admin=1')}
-            admin_name = str(self.config.get('admin_username') or '').strip()
-            credentials = None
-            if admin_name:
-                credentials = next(
-                    (r for r in nav_credentials(self.config) if r[0] in admins and str(r[1]) == admin_name), None
-                )
-            if credentials is None:
-                credentials = next((r for r in nav_credentials(self.config) if r[0] in admins), None)
-            if credentials is None:
-                raise AccountError('registration_unavailable', '注册服务暂时不可用，请联系管理员。')
-            result = request_json(self.config.get('nav_url', 'http://127.0.0.1:4533') + '/auth/login', 'POST',
-                                  {'username': credentials[1], 'password': credentials[2]})
-            self._admin, self._admin_at = result['token'], time.time()
-            return self._admin
+        with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True)) as db:
+            admins = {row[0] for row in db.execute('SELECT id FROM user WHERE is_admin=1')}
+        admin_name = str(self.config.get('admin_username') or '').strip()
+        credentials = None
+        if admin_name:
+            credentials = next(
+                (r for r in nav_credentials(self.config) if r[0] in admins and str(r[1]) == admin_name), None
+            )
+        if credentials is None:
+            credentials = next((r for r in nav_credentials(self.config) if r[0] in admins), None)
+        if credentials is None:
+            raise AccountError('registration_unavailable', '注册服务暂时不可用，请联系管理员。')
+        # 网络登录放在锁外，避免 Navidrome 繁忙时阻塞其他账号操作。
+        result = request_json_retry(self.config.get('nav_url', 'http://127.0.0.1:4533') + '/auth/login', 'POST',
+                                    {'username': credentials[1], 'password': credentials[2]})
+        token = result['token']
+        with self._lock:
+            self._admin, self._admin_at = token, time.time()
+        return token
 
     def native_admin(self, path, method='GET', data=None):
         url = self.config.get('nav_url', 'http://127.0.0.1:4533') + '/api/' + path
@@ -311,24 +349,38 @@ class AccountService:
             pass
 
     def db(self):
-        db = sqlite3.connect(self.db_path, timeout=10)
+        db = sqlite3.connect(self.db_path, timeout=DB_BUSY_TIMEOUT_MS / 1000)
         db.row_factory = sqlite3.Row
+        # 先设置 busy_timeout，再切换 WAL，避免并发开连接时 PRAGMA 自身即报锁竞争。
+        db.execute(f'PRAGMA busy_timeout={DB_BUSY_TIMEOUT_MS}')
         db.execute('PRAGMA journal_mode=WAL')
-        db.execute('PRAGMA busy_timeout=10000')
         db.execute('PRAGMA synchronous=NORMAL')
         return DatabaseContext(db)
+
+    def _write(self, operation):
+        """写事务遇 SQLite 短暂锁竞争时回滚后重试；每次操作本身可安全重放。"""
+        total = len(DB_BUSY_RETRY_DELAYS) + 1
+        for attempt in range(total):
+            try:
+                with self.db() as db:
+                    return operation(db)
+            except sqlite3.OperationalError as error:
+                if not _is_db_locked_error(error) or attempt + 1 >= total:
+                    raise
+                time.sleep(DB_BUSY_RETRY_DELAYS[attempt])
 
     def row(self, tg_id):
         with self.db() as db:
             return dict(db.execute('SELECT * FROM accounts WHERE tg_id=?', (tg_id,)).fetchone() or {})
 
     def patch(self, tg_id, **fields):
-        with self.db() as db:
+        def operation(db):
             db.execute('INSERT OR IGNORE INTO accounts(tg_id) VALUES (?)', (tg_id,))
             try:
                 db.execute('UPDATE accounts SET ' + ','.join(k + '=?' for k in fields) + ' WHERE tg_id=?', (*fields.values(), tg_id))
             except sqlite3.IntegrityError:
                 raise AccountError('claimed', '这个账号已绑定到另一个 Telegram 用户，请联系管理员核对。') from None
+        return self._write(operation)
 
     def check_throttle(self, tg_id):
         now = time.time()
@@ -337,18 +389,20 @@ class AccountService:
             if row and now - row['window'] < 600 and row['attempts'] >= 6:
                 raise AccountError('rate_limit', '验证尝试过多，请 10 分钟后再试。')
 
-    def record_failure(self, tg_id):
+    def record_failure(self, tg_id, error=None):
+        if error is not None and _is_transient_error(error):
+            return
         now = time.time()
-        with self.db() as db:
+        def operation(db):
             row = db.execute('SELECT * FROM failures WHERE tg_id=?', (tg_id,)).fetchone()
             if row and now - row['window'] < 600:
                 db.execute('UPDATE failures SET attempts=attempts+1 WHERE tg_id=?', (tg_id,))
             else:
                 db.execute('INSERT OR REPLACE INTO failures VALUES (?,?,1)', (tg_id, now))
+        self._write(operation)
 
     def clear_throttle(self, tg_id):
-        with self.db() as db:
-            db.execute('DELETE FROM failures WHERE tg_id=?', (tg_id,))
+        self._write(lambda db: db.execute('DELETE FROM failures WHERE tg_id=?', (tg_id,)))
 
     def throttle(self, tg_id, record=True):
         """区分检查与计次：record=False 仅检查限流，record=True 同时记录一次尝试。"""
@@ -406,8 +460,8 @@ class AccountService:
             self.trigger_daily()
             self.commit_pair(tg_id)
             return self.status(tg_id)
-        except Exception:
-            self.record_failure(tg_id)
+        except Exception as error:
+            self.record_failure(tg_id, error)
             raise
 
     def login(self, tg_id, username, password):
@@ -431,8 +485,8 @@ class AccountService:
             self.trigger_daily()
             self.commit_pair(tg_id)
             return self.status(tg_id)
-        except Exception:
-            self.record_failure(tg_id)
+        except Exception as error:
+            self.record_failure(tg_id, error)
             raise
 
     def plex_start(self, tg_id, email, restart=False):
@@ -463,8 +517,8 @@ class AccountService:
                 'clientID': client, 'code': pin['code'], 'context[device][product]': 'MusicOps Telegram',
                 'forwardUrl': 'https://t.me/' + self.config.get('bot_username', 'your_musicops_bot')})
             return {'email': email, 'oauth_url': url, 'expires_in': int(expires - time.time()), 'state': 'authorize_plex'}
-        except Exception:
-            self.record_failure(tg_id)
+        except Exception as error:
+            self.record_failure(tg_id, error)
             raise
 
     @staticmethod
@@ -799,7 +853,7 @@ class AccountService:
     def action(self, tg_id, action, data):
         if action == 'events':
             now = time.time()
-            with self.db() as db:
+            def operation(db):
                 # 淘汰超期或已达最大重试次数的不可投递事件，防止永久阻塞全局通知队列
                 db.execute(
                     'UPDATE events SET delivered=-1 WHERE delivered=0 AND (COALESCE(attempts,0)>=? OR (COALESCE(created_at,0)>0 AND created_at<?))',
@@ -819,13 +873,15 @@ class AccountService:
                         'UPDATE events SET attempts=?, next_at=?, delivered=?, created_at=CASE WHEN COALESCE(created_at,0)=0 THEN ? ELSE created_at END WHERE id=? AND delivered=0',
                         (next_attempts, now + backoff, new_delivered, now, r['id']),
                     )
+                return rows
+            rows = self._write(operation)
             return {
                 'events': [{'id': r['id'], 'tg_id': r['tg_id'], 'kind': r['kind']} for r in rows],
                 'guide': self.config.get('service_guide', ''),
             }
         if action == 'ack_event':
-            with self.db() as db:
-                db.execute('UPDATE events SET delivered=1 WHERE id=? AND tg_id=?', (int(data['event_id']), tg_id))
+            event_id = int(data['event_id'])
+            self._write(lambda db: db.execute('UPDATE events SET delivered=1 WHERE id=? AND tg_id=?', (event_id, tg_id)))
             return {'acked': True}
         with self.locks[tg_id % len(self.locks)]:
             from account_extras import ACTIONS, dispatch
@@ -1040,6 +1096,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(400, {'ok': False, 'code': getattr(error, 'code', 'error'), 'message': error.message})
                 return
             act = data.get('action') if 'data' in locals() and isinstance(data, dict) else '?'
+            if _is_transient_error(error):
+                LOG.warning('Account operation temporarily deferred: %s action=%s', type(error).__name__, act)
+                self.reply(503, {'ok': False, 'code': 'temporary',
+                                 'message': '音乐服务暂时繁忙（可能正在索引或同步音乐库），本次操作未完成；请稍等几秒后重试，系统不会重复创建账号或重复发送邀请。'})
+                return
             LOG.exception('Account operation deferred: %s action=%s', type(error).__name__, act)
             if type(error).__name__ == 'HTTPError' and hasattr(error, 'code'):
                 self.reply(502, {'ok': False, 'code': 'upstream_http', 'message': f'上游音乐服务暂时不可用（HTTP {error.code}），请稍后重试或换用其他链接/关键词。'})

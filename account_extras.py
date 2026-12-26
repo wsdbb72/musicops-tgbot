@@ -13,7 +13,7 @@ from playlist_import import load_catalog_map_cached
 
 
 LOG = logging.getLogger('account_extras')
-ACTIONS = {'radio', 'find', 'track_links', 'request_event', 'sync_status', 'sync_resolve', 'health', 'my_stats', 'lastfm', 'playlist_import', 'musicops_sub'}
+ACTIONS = {'radio', 'find', 'track_links', 'request_event', 'sync_status', 'sync_resolve', 'health', 'my_stats', 'lastfm', 'playlist_import', 'musicops_sub', 'admin_users'}
 
 
 def _parse_tg_ids(raw):
@@ -267,6 +267,109 @@ def dispatch(service, tg, action, data):
             raise AccountError('admin_required', '此命令仅供管理员使用。')
         path = Path(cfg['state_dir']) / 'health-status.json'
         return {'health': json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'message': '健康检查正在准备。'}}
+    if action == 'admin_users':
+        if int(tg) not in _admin_ids(service):
+            raise AccountError('admin_required', '仅管理员可用。')
+        import time as _time
+        op = str(data.get('op') or 'list').strip().lower()
+        if op == 'list':
+            q = str(data.get('query') or '').strip().lower()
+            with service.db() as db:
+                rows = [
+                    dict(r)
+                    for r in db.execute(
+                        'SELECT tg_id, nav_id, nav_username, plex_id, plex_username, plex_email, pair_state, pair_error '
+                        'FROM accounts ORDER BY tg_id ASC'
+                    ).fetchall()
+                ]
+            if q:
+                def _hit(r):
+                    for k in ('tg_id', 'nav_id', 'nav_username', 'plex_id', 'plex_username', 'plex_email'):
+                        val = str(r.get(k) or '').lower()
+                        if q in val:
+                            return True
+                    return False
+                rows = [r for r in rows if _hit(r)]
+            return {'users': rows, 'total': len(rows), 'query': str(data.get('query') or '').strip()}
+        if op == 'bind':
+            try:
+                target_tg = int(str(data.get('target_tg_id') or '').strip())
+            except (TypeError, ValueError):
+                target_tg = 0
+            if target_tg <= 0:
+                raise AccountError('invalid', '请提供有效的 TG Chat ID（正整数）。')
+            nav_input = str(data.get('nav_username') or '').strip()
+            plex_email = str(data.get('plex_email') or '').strip()
+            plex_username = str(data.get('plex_username') or '').strip()
+            plex_id = str(data.get('plex_id') or '').strip()
+            if not any((nav_input, plex_email, plex_username, plex_id)):
+                raise AccountError('invalid', '请至少提供 Navidrome 用户名或 Plex 信息。')
+            nav_user = None
+            if nav_input:
+                nav_user = service.gateway.native_user(username=nav_input) or service.gateway.native_user(user_id=nav_input)
+                if not nav_user:
+                    raise AccountError('not_found', f'Navidrome 中找不到用户：{nav_input}')
+            now_ts = _time.time()
+
+            def _apply_bind(db):
+                cur = db.execute(
+                    'SELECT tg_id, nav_id, nav_username, nav_epoch, plex_id, plex_username, plex_email, plex_verified_at '
+                    'FROM accounts WHERE tg_id=?',
+                    (target_tg,),
+                ).fetchone()
+                cur_d = dict(cur) if cur else {}
+                new_nav_id = cur_d.get('nav_id')
+                new_nav_user = cur_d.get('nav_username')
+                new_nav_epoch = cur_d.get('nav_epoch')
+                if nav_user:
+                    conflict = db.execute(
+                        'SELECT tg_id FROM accounts WHERE nav_id=? AND tg_id!=?',
+                        (nav_user['id'], target_tg),
+                    ).fetchone()
+                    if conflict:
+                        raise AccountError('conflict', f'Navidrome 账号 {nav_user["user_name"]} 已绑定给 TG {conflict[0]}。')
+                    new_nav_id = nav_user['id']
+                    new_nav_user = nav_user['user_name']
+                    new_nav_epoch = nav_user.get('token_epoch')
+                new_plex_id = plex_id or cur_d.get('plex_id')
+                new_plex_user = plex_username or cur_d.get('plex_username')
+                new_plex_email = plex_email or cur_d.get('plex_email')
+                new_plex_ver = cur_d.get('plex_verified_at')
+                if any((plex_email, plex_username, plex_id)):
+                    if new_plex_id:
+                        conflict = db.execute(
+                            'SELECT tg_id FROM accounts WHERE plex_id=? AND tg_id!=?',
+                            (new_plex_id, target_tg),
+                        ).fetchone()
+                        if conflict:
+                            raise AccountError('conflict', f'Plex ID {new_plex_id} 已绑定给 TG {conflict[0]}。')
+                    if not new_plex_user and new_plex_email and '@' in new_plex_email:
+                        new_plex_user = new_plex_email.split('@', 1)[0]
+                    new_plex_ver = now_ts
+                db.execute(
+                    'INSERT INTO accounts(tg_id, nav_id, nav_username, nav_epoch, plex_id, plex_username, plex_email, plex_verified_at) '
+                    'VALUES(?, ?, ?, ?, ?, ?, ?, ?) '
+                    'ON CONFLICT(tg_id) DO UPDATE SET '
+                    'nav_id=excluded.nav_id, nav_username=excluded.nav_username, nav_epoch=excluded.nav_epoch, '
+                    'plex_id=excluded.plex_id, plex_username=excluded.plex_username, plex_email=excluded.plex_email, '
+                    'plex_verified_at=excluded.plex_verified_at',
+                    (target_tg, new_nav_id, new_nav_user, new_nav_epoch, new_plex_id, new_plex_user, new_plex_email, new_plex_ver),
+                )
+
+            service._write(_apply_bind)
+            if hasattr(service, 'commit_pair'):
+                try:
+                    service.commit_pair(target_tg)
+                except Exception:
+                    LOG.warning('admin_users bind commit_pair skipped for tg_id=%s', target_tg)
+            with service.db() as db:
+                row = db.execute(
+                    'SELECT tg_id, nav_id, nav_username, plex_id, plex_username, plex_email, pair_state, pair_error '
+                    'FROM accounts WHERE tg_id=?',
+                    (target_tg,),
+                ).fetchone()
+            return {'user': dict(row) if row else {'tg_id': target_tg}}
+        raise AccountError('invalid', '不支持的管理员操作。')
     if action in ('find', 'track_links'):
         status = service.status(tg, validate=False)
         if not status.get('navi', {}).get('bound'):

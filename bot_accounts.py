@@ -1806,6 +1806,14 @@ class AccountUI:
                     # 尚未保存加密凭据：直接进入首次绑定引导（仅采集一次账号密码，随后只需 2FA）。
                     self._am_begin_wrapper_login(uid)
             return True
+        if cmd == '/userid':
+            if chat.get('type','private')!='private':
+                self.send(chat_id or uid,'请私聊机器人操作。');return True
+            if not self._is_admin(uid):
+                self.send(uid,'仅管理员可用。');return True
+            raw_args = raw.split(None, 1)[1].strip() if len(raw.split(None, 1)) > 1 else ''
+            self.handle_userid_command(uid, raw_args)
+            return True
         if chat.get('type','private')!='private':
             if cmd in commands: self.private_link(chat_id);return True
             if self._is_admin(uid) and self._am_has_flow(uid) and (doc or not raw.startswith('/')):
@@ -1886,7 +1894,7 @@ class AccountUI:
                         '（/cancel 可随时取消输入）'
                     )
                 if self._is_admin(uid):
-                    text+='\n\n🔐 管理员：/am_auth（/apple_auth）'
+                    text+='\n\n🔐 管理员：/am_auth（/apple_auth）· /userid'
                 self.send(uid,text,keyboard=self.buttons(status if status.get('ok') else None))
             elif cmd=='/signup': self.start_navi(uid,True)
             elif cmd=='/login':
@@ -3112,6 +3120,86 @@ class AccountUI:
             text='✅ <b>Navidrome 与 Plex 已绑定，点歌已解锁</b>\nNavidrome：'+self.esc(status['navi']['username'])+'\nPlex：'+self.esc(status['plex']['username'])+'\n\n'+self.esc(result.get('guide',''))
             sent=self.send(uid,text)
             if sent.get('ok'):self.client.call(uid,'ack_event',event_id=event['id'])
+
+    def _format_admin_user_row(self, u):
+        tg_id = u.get('tg_id') or ''
+        nav_u = u.get('nav_username') or '-'
+        nav_id = u.get('nav_id') or '-'
+        plex_u = u.get('plex_username') or '-'
+        plex_id = u.get('plex_id') or '-'
+        plex_email = u.get('plex_email') or '-'
+        state = u.get('pair_state') or ('已绑定' if (u.get('nav_id') and (u.get('plex_id') or u.get('plex_email'))) else '部分绑定')
+        return (
+            f'• TG: <code>{self.esc(tg_id)}</code>（{self.esc(state)}）\n'
+            f'  Navi: <code>{self.esc(nav_u)}</code> / <code>{self.esc(nav_id)}</code>\n'
+            f'  Plex: <code>{self.esc(plex_u)}</code> / <code>{self.esc(plex_id)}</code> · {self.esc(plex_email)}'
+        )
+
+    def handle_userid_command(self, uid, raw_args=''):
+        raw = (raw_args or '').strip()
+        parts = raw.split() if raw else []
+        if parts and parts[0].lower() in ('bind', '绑定'):
+            # 用法：
+            # /userid bind <tg_id> navi <nav_username>
+            # /userid bind <tg_id> plex <plex_email> [plex_username] [plex_id]
+            # /userid bind <tg_id> <nav_username> <plex_email>
+            if len(parts) < 4:
+                self.send(
+                    uid,
+                    '<b>手动绑定用法：</b>\n'
+                    '• <code>/userid bind TG_ID navi Navi用户名</code>\n'
+                    '• <code>/userid bind TG_ID plex Plex邮箱 [Plex用户名] [PlexID]</code>\n'
+                    '• <code>/userid bind TG_ID Navi用户名 Plex邮箱</code>',
+                )
+                return
+            target_tg = parts[1]
+            mode = parts[2].lower()
+            payload = {'op': 'bind', 'target_tg_id': target_tg}
+            if mode in ('navi', 'nav', 'navidrome'):
+                payload['nav_username'] = parts[3]
+            elif mode == 'plex':
+                val = parts[3]
+                if '@' in val:
+                    payload['plex_email'] = val
+                else:
+                    payload['plex_username'] = val
+                if len(parts) >= 5:
+                    payload['plex_username'] = parts[4]
+                if len(parts) >= 6:
+                    payload['plex_id'] = parts[5]
+            else:
+                payload['nav_username'] = parts[2]
+                val = parts[3]
+                if '@' in val:
+                    payload['plex_email'] = val
+                else:
+                    payload['plex_username'] = val
+                if len(parts) >= 5:
+                    payload['plex_id'] = parts[4]
+            res = self.client.call(uid, 'admin_users', **payload)
+            if not res.get('ok'):
+                self.error(uid, res)
+                return
+            u = res.get('user') or {}
+            self.send(uid, '✅ <b>手动绑定已更新</b>\n\n' + self._format_admin_user_row(u))
+            return
+
+        res = self.client.call(uid, 'admin_users', op='list', query=raw)
+        if not res.get('ok'):
+            self.error(uid, res)
+            return
+        users = res.get('users') or []
+        if not users:
+            self.send(uid, '未找到匹配的用户绑定记录。' if raw else '当前暂无用户绑定记录。')
+            return
+        header = f'👤 <b>用户绑定信息</b>（共 {len(users)} 人' + (f'，筛选：{self.esc(raw)}' if raw else '') + '）'
+        lines = [header, '']
+        for u in users[:30]:
+            lines.append(self._format_admin_user_row(u))
+        if len(users) > 30:
+            lines.append(f'\n…另有 {len(users) - 30} 人，请用 <code>/userid 关键词</code> 筛选。')
+        lines.append('\n手动绑定：<code>/userid bind TG_ID navi 用户名</code> 或 <code>/userid bind TG_ID plex 邮箱</code>')
+        self.send(uid, '\n'.join(lines))
 
     def start_unbind(self, uid, args=''):
         status = self.client.call(uid, 'status')

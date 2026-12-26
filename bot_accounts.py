@@ -567,29 +567,35 @@ class AccountUI:
         if status is not None:
             rows=[];n=status.get('navi',{});p=status.get('plex',{})
             if not n.get('bound'):
-                if not n.get('username'):rows.append([{'text':'注册 Navidrome','callback_data':'acct:signup'}])
-                rows.append([{'text':'登录 Navidrome','callback_data':'acct:navi'}])
-            if not p.get('bound'):rows.append([{'text':'重新授权 Plex' if p.get('username') else '绑定 Plex / 接收邀请','callback_data':'acct:plex'}])
-            if n.get('bound') and not status.get('ready'):rows.append([{'text':'我的每日推荐','callback_data':'acct:daily'}])
-            if status.get('ready'):rows.append([{'text':'服务地址与歌词设置','callback_data':'acct:services'}])
+                auth_row=[]
+                if not n.get('username'):auth_row.append({'text':'注册 Navidrome','callback_data':'acct:signup'})
+                auth_row.append({'text':'登录 Navidrome','callback_data':'acct:navi'})
+                rows.append(auth_row)
+            if not p.get('bound'):rows.append([{'text':'重新授权 Plex' if p.get('username') else '绑定 Plex','callback_data':'acct:plex'}])
             if status.get('ready'):
-                rows.insert(0,[{'text':'🔄 收藏与歌单同步','callback_data':'acct:sync'}])
-                rows.insert(1,[{'text':'🎵 每日推荐','callback_data':'acct:daily'},{'text':'📊 我的收听统计','callback_data':'acct:stats'}])
-            if n.get('bound'):rows.append([{'text':'🎵 Last.fm 授权与音乐档案','callback_data':'acct:lastfm:status'}])
-            if n.get('bound'):rows.append([{'text':'📡 MusicOps 歌单/歌手订阅','callback_data':'acct:sub:list'}])
-            if n.get('bound') or p.get('bound'):rows.append([{'text':'🔑 统计 API 令牌','callback_data':'acct:token'}])
+                rows.append([{'text':'📡 入库与订阅','callback_data':'acct:sub:list'},{'text':'🔀 合并歌单','callback_data':'merge:menu'}])
+                rows.append([{'text':'⬇️ 无损直下','callback_data':'acct:sub:direct_dl'},{'text':'🔄 歌单同步','callback_data':'acct:sync'}])
+                rows.append([{'text':'🎵 每日推荐','callback_data':'acct:daily'},{'text':'📊 收听统计','callback_data':'acct:stats'}])
+                rows.append([{'text':'🎵 Last.fm','callback_data':'acct:lastfm:status'},{'text':'🔑 API 令牌','callback_data':'acct:token'}])
+                rows.append([{'text':'🌐 服务指南','callback_data':'acct:services'},{'text':'🔄 刷新状态','callback_data':'acct:status'}])
+            else:
+                if n.get('bound'):
+                    rows.append([{'text':'📡 入库与订阅','callback_data':'acct:sub:list'},{'text':'🎵 每日推荐','callback_data':'acct:daily'}])
+                    rows.append([{'text':'🎵 Last.fm','callback_data':'acct:lastfm:status'},{'text':'🔑 API 令牌','callback_data':'acct:token'}])
+                elif p.get('bound'):
+                    rows.append([{'text':'🔑 API 令牌','callback_data':'acct:token'}])
+                rows.append([{'text':'🔄 刷新状态','callback_data':'acct:status'}])
             unbind_row=[]
-            if n.get('bound'):unbind_row.append({'text':'🔓 解绑 Navidrome','callback_data':'acct:unbind_ask:navi'})
+            if n.get('bound'):unbind_row.append({'text':'🔓 解绑 Navi','callback_data':'acct:unbind_ask:navi'})
             if p.get('bound'):unbind_row.append({'text':'🔓 解绑 Plex','callback_data':'acct:unbind_ask:plex'})
             if unbind_row:rows.append(unbind_row)
-            rows.append([{'text':'刷新绑定状态','callback_data':'acct:status'}])
             return rows
-        return [[{'text':'注册 Navidrome','callback_data':'acct:signup'}, {'text':'绑定 Navidrome','callback_data':'acct:navi'}],
-                [{'text':'绑定 Plex / 接收邀请','callback_data':'acct:plex'}],
+        return [[{'text':'注册 Navidrome','callback_data':'acct:signup'}, {'text':'登录 Navidrome','callback_data':'acct:navi'}],
+                [{'text':'绑定 Plex','callback_data':'acct:plex'}],
                 [{'text':'绑定状态','callback_data':'acct:status'}, {'text':'服务指南','callback_data':'acct:services'}]]
     def private_link(self, chat_id):
-        self.send(chat_id, '请先私聊我完成账号注册或绑定。绑定完成后，仍可回到群里按原来的写法点歌。',
-                  keyboard=[[{'text':'私聊绑定账号','url':'https://t.me/'+self.bot_username+'?start=bind'}]])
+        self.send(chat_id, '请私聊我完成操作。',
+                  keyboard=[[{'text':'私聊机器人','url':'https://t.me/'+self.bot_username+'?start=bind'}]])
     def error(self, chat_id, result):
         self.send(chat_id, self.esc(_friendly_error_text(result)), keyboard=[[{'text':'查看账号状态','callback_data':'acct:status'}]])
 
@@ -631,21 +637,20 @@ class AccountUI:
                 return
             token = str(result['token']).strip()
             self.send(uid,
-                      '🔑 <b>个人统计 API 令牌已生成</b>\n'
-                      f'<code>{self.esc(token)}</code>\n\n'
-                      '仅本次显示明文，请妥善保存。令牌只读本人听歌统计，'
-                      '可随时重新生成或吊销；解绑账号时会自动吊销。',
+                      '🔑 <b>统计 API 令牌已生成</b>\n'
+                      f'<code>{self.esc(token)}</code>\n'
+                      '仅本次显示明文，只读本人统计，解绑自动失效。',
                       keyboard=self._token_buttons(token))
             return
         created = info.get('created_at')
         used = info.get('last_used_at')
         created_txt = time.strftime('%Y-%m-%d %H:%M', time.localtime(float(created))) if created else '未知'
-        used_txt = time.strftime('%Y-%m-%d %H:%M', time.localtime(float(used))) if used else '尚未使用'
+        used_txt = time.strftime('%Y-%m-%d %H:%M', time.localtime(float(used))) if used else '未使用'
         self.send(uid,
-                  '🔑 <b>个人统计 API 令牌</b>\n'
+                  '🔑 <b>统计 API 令牌</b>\n'
                   f'前缀：<code>{self.esc(info.get("token_prefix") or "")}</code>\n'
-                  f'创建：{created_txt} · 最近使用：{used_txt}\n\n'
-                  '明文仅在首次生成时显示一次；如遗忘请重新生成（旧令牌立即作废）。',
+                  f'创建：{created_txt} · 最近：{used_txt}\n'
+                  '遗忘请点下方重新生成。',
                   keyboard=self._token_buttons())
 
     def handle_token_callback(self, uid, action, keyboard=None):
@@ -1654,27 +1659,31 @@ class AccountUI:
         if status.get('navi',{}).get('bound'):
             return self.render_status(uid, status)
         self.flow(uid, 'signup_username' if signup else 'login_username')
-        prompt = ('注册 Navidrome：\n请输入新用户名（3–32 位字母、数字、_、- 或 .）。\n注册的是普通用户，不影响现有账号。'
-                  if signup else '绑定已有 Navidrome：\n请输入你的 Navidrome 用户名（不是 Plex 邮箱）。')
-        self.send(uid, prompt+'\n\n/cancel 可取消本次操作。')
+        prompt = ('<b>注册 Navidrome</b>\n请输入新用户名（3–32 位字母/数字/._-）。'
+                  if signup else '<b>登录 Navidrome</b>\n请输入 Navidrome 用户名。')
+        self.send(uid, prompt + '\n/cancel 取消。')
     def start_plex(self, uid):
         status = self.client.call(uid, 'status')
         if not status.get('ok'):return self.error(uid,status)
         if status.get('plex',{}).get('bound'): return self.render_status(uid, status)
         self.flow(uid, 'plex_email')
-        self.send(uid, '绑定 Plex：\n请提前在 https://plex.tv 注册好 Plex 账号。\n\n现在请输入该 Plex 账号绑定的邮箱。随后通过 Plex 官方页面授权并确认邀请，无需发送 Plex 密码。\n\n/cancel 可取消。')
+        self.send(uid, '<b>绑定 Plex</b>\n请输入你的 Plex 注册邮箱（需先在 plex.tv 注册，无需密码）。\n/cancel 取消。')
     def render_status(self, chat_id, result, message_id=None):
         if not result.get('ok'): return self.error(chat_id, result)
         n, p = result.get('navi',{}), result.get('plex',{})
-        lines=['<b>账号绑定状态</b>',
-               ('✅ Navidrome：'+self.esc(n.get('username'))) if n.get('bound') else '⬜ Navidrome：未绑定或需要重新登录',
-               ('✅ Plex：'+self.esc(p.get('username'))) if p.get('bound') else '⬜ Plex：未完成授权或加入',
-               '\n每日推荐：北京时间每天早上 <b>06:00</b> 更新。']
-        if result.get('ready') and result.get('pair_pending'):lines.append('推荐与播放记录同步正在后台建立，不影响已验证账号点歌。')
-        if result.get('ready'): lines.append('✅ 已解锁点歌。继续使用「歌手,歌名 # 留言」或 /song。\n/services 可随时查看服务指南。')
-        elif result.get('pair_error'): lines.append('\n'+self.esc(result['pair_error']))
-        elif result.get('pair_pending'): lines.append('\n两端已验证，正在建立推荐与播放记录同步关联；完成后会自动通知。')
-        else: lines.append('\n可分开绑定两端；两端都完成后才开放点歌。')
+        lines=['<b>账号状态</b>',
+               ('✅ Navidrome：'+self.esc(n.get('username'))) if n.get('bound') else '⬜ Navidrome：未绑定',
+               ('✅ Plex：'+self.esc(p.get('username'))) if p.get('bound') else '⬜ Plex：未绑定']
+        if result.get('ready') and result.get('pair_pending'):
+            lines.append('✅ 已就绪（同步建立中）。')
+        elif result.get('ready'):
+            lines.append('✅ 已就绪，可点歌与同步。')
+        elif result.get('pair_error'):
+            lines.append(self.esc(result['pair_error']))
+        elif result.get('pair_pending'):
+            lines.append('⏳ 正在建立同步，完成后自动通知。')
+        else:
+            lines.append('两端绑定完成后解锁点歌与同步。')
         if p.get('bound'):
             flow=self.state.get('flow:'+str(chat_id))
             if flow and flow.get('step','').startswith('plex_'):self.clear(chat_id, tombstone=False)
@@ -1684,39 +1693,37 @@ class AccountUI:
         def reply(text,keyboard=None):
             if message_id:return self.tg('editMessageText',chat_id=uid,message_id=message_id,text=text,parse_mode='HTML',reply_markup={'inline_keyboard':keyboard or []})
             return self.send(uid,text,keyboard=keyboard)
-        recovery=[[{'text':'重新检查授权 / 加入状态','callback_data':'acct:plex_check'}],[{'text':'重开官方授权链接','callback_data':'acct:plex_restart'},{'text':'更改邮箱','callback_data':'acct:plex_email'}],[{'text':'取消本次绑定','callback_data':'acct:cancel'}]]
-        if not result.get('ok'):return reply(self.esc(result.get('message') or 'Plex 暂未完成请求，授权进度已保留，请重新检查。'),keyboard=recovery)
+        recovery=[[{'text':'重新检查状态','callback_data':'acct:plex_check'}],[{'text':'重开授权链接','callback_data':'acct:plex_restart'},{'text':'更改邮箱','callback_data':'acct:plex_email'}],[{'text':'取消','callback_data':'acct:cancel'}]]
+        if not result.get('ok'):return reply(self.esc(result.get('message') or 'Plex 暂未响应，进度已保留，请重试。'),keyboard=recovery)
         phase=result.get('state')
         if phase=='accounts': return self.render_status(uid,result,message_id=message_id)
         if phase=='authorize_plex':
             self.flow(uid,'plex_authorize',email=result['email'],oauth_url=result['oauth_url'])
-            return reply('Plex 邮箱：<b>'+self.esc(result['email'])+'</b>\n\n1. 从下面这条链接进入 Plex 官方页面，登录此邮箱对应的账号。\n2. 官网完成后回机器人，点「已授权，核对账号」。后台也会自动检查。\n3. 账号验证通过后，另行确认是否发送音乐库邀请；已有访问权时直接绑定。\n\n官网若直接返回，不一定会再次显示确认框，以机器人核对结果为准。请勿只打开普通 Plex 首页登录。',
-                      keyboard=[[{'text':'登录 Plex 官方页面授权','url':result['oauth_url']}],
+            return reply('<b>Plex 授权</b>：'+self.esc(result['email'])+'\n1. 点击下方链接登录 Plex 授权\n2. 完成后回来点「已授权，核对账号」',
+                      keyboard=[[{'text':'打开 Plex 授权页','url':result['oauth_url']}],
                                 [{'text':'已授权，核对账号','callback_data':'acct:plex_check'}],
-                                [{'text':'重开授权链接','callback_data':'acct:plex_restart'},{'text':'更改邮箱','callback_data':'acct:plex_email'}],
+                                [{'text':'重开链接','callback_data':'acct:plex_restart'},{'text':'改邮箱','callback_data':'acct:plex_email'}],
                                 [{'text':'取消','callback_data':'acct:cancel'}]])
         elif phase=='authorization_pending':
             keyboard=[]
-            if result.get('oauth_url'):keyboard.append([{'text':'重新打开当前 Plex 官方授权页','url':result['oauth_url']}])
-            return reply(self.esc(result['message'])+'\n后台会继续检查，无需反复点击。',keyboard=keyboard+recovery)
+            if result.get('oauth_url'):keyboard.append([{'text':'打开 Plex 授权页','url':result['oauth_url']}])
+            return reply(self.esc(result['message'])+'\n后台会自动检查。',keyboard=keyboard+recovery)
         elif phase=='invitation_check_pending':
-            return reply(self.esc(result['message']),keyboard=[[{'text':'检查加入状态','callback_data':'acct:plex_check'}],[{'text':'稍后重新确认邀请','callback_data':'acct:plex_confirm'}]])
+            return reply(self.esc(result['message']),keyboard=[[{'text':'检查加入状态','callback_data':'acct:plex_check'}],[{'text':'重新确认邀请','callback_data':'acct:plex_confirm'}]])
         elif phase=='confirm_invitation':
-            return reply('已收到 Plex 官方授权，邮箱验证通过：'+self.esc(result['email'])+'\n确认邀请此 Plex 账号访问音乐库？未确认前不会发送邀请。',
+            return reply('Plex 邮箱验证通过：<b>'+self.esc(result['email'])+'</b>\n确认发送音乐库邀请？',
                       keyboard=[[{'text':'确认发送邀请','callback_data':'acct:plex_confirm'},{'text':'取消','callback_data':'acct:cancel'}]])
         elif phase=='invitation_pending':
-            text=('此 Plex 账号已有音乐库访问授权，正在等待账号状态刷新：' if result.get('access_already_granted') else ('Plex 访问授权已补充或更新，账号：' if result.get('updated_share') else ('邀请邮件已发送至 ' if result.get('email_sent') else '邀请已在 Plex 中待接收，邮箱：')))+self.esc(result['email'])
-            text+='\n\n请点击下面链接加入，或查看邮件（含垃圾邮件）。接受后返回点击「已加入，检查绑定」。'
-            if not result.get('specific_join_url'): text+='\nPlex 本次未返回专属链接，按钮将打开官方邀请页面。'
-            text+='\n\n刚接受邀请可能需要几秒生效；重复检查不会重复发送邮件。'
-            return reply(text,keyboard=[[{'text':'一键加入 Plex 音乐库' if result.get('specific_join_url') else '前往 Plex 接收邀请','url':result['join_url']}],
+            prefix=('已有访问权限，等待刷新：' if result.get('access_already_granted') else ('访问权限已更新：' if result.get('updated_share') else ('邀请已发送至 ' if result.get('email_sent') else '待接收邀请：')))
+            text=prefix+'<b>'+self.esc(result['email'])+'</b>\n请点击下方链接加入（或查收邮件），完成后点「已加入，检查绑定」。'
+            return reply(text,keyboard=[[{'text':'加入 Plex 音乐库' if result.get('specific_join_url') else '前往接收邀请','url':result['join_url']}],
                                         [{'text':'已加入，检查绑定','callback_data':'acct:plex_check'}]])
     def start_direct_dl(self, uid, query=''):
         raw = (query or '').strip()
         self.clear(uid, tombstone=False)
         if not raw:
             self.flow(uid, 'direct_dl')
-            self.send(uid, '⬇️ <b>Qobuz 直下（不入库）</b>\n请发送歌名或 <code>歌手 歌名</code>，无损文件会直接发到当前对话。\n\n也可用 <code>/download 歌手 歌名</code> 一步检索；/cancel 可取消。')
+            self.send(uid, '⬇️ <b>Qobuz 无损直下</b>\n发送 <code>歌手 歌名</code> 即可直接下载无损文件（不入库）。\n/cancel 取消。')
             return
         self.handle_direct_dl_query(uid, raw, auto_single=True)
 
@@ -1820,13 +1827,9 @@ class AccountUI:
         if cmd in commands:
             if cmd in ('/import','/歌单'):
                 self.send(uid,
-                    '🎧 <b>歌单导入</b>\n\n'
-                    '把<b>网易云</b>或<b>QQ 音乐</b>的歌单链接直接发给我，我会：\n'
-                    '① 逐首在曲库里找（每 200 首一批，超过 1000 首时每 1000 首报一次进度）\n'
-                    '② 在你自己的 Navidrome 里生成同样排序的歌单，Plex 约 5 分钟后自动同步\n'
-                    '③ 把库里没有的歌列出来（歌名 / 歌手 / 专辑）\n\n'
-                    '同一个歌单再发一次时，可以选择<b>覆盖原歌单</b>或<b>生成新歌单</b>。\n\n'
-                    '💡 现在也可以直接在 /sub 订阅或单次入库歌单完成后，一键选择同步创建到你的 Navidrome & Plex 歌单。\n\n如需单独导入，直接把链接发过来就行（单次最多 20000 首）。\n\n🔀 /merge 可把多个外部歌单或已有 Navidrome 歌单合并去重成一个歌单，发送 /merge 查看用法。')
+                    '🎧 <b>歌单导入</b>\n'
+                    '直接发送网易云 / QQ 音乐等歌单链接即可导入，缺失曲目会自动补齐。\n'
+                    '合并歌单请用 /merge。')
                 return True
             if cmd in ('/merge','/合并'):
                 raw_args = raw.split(None,1)[1].strip() if len(raw.split(None,1))>1 else ''
@@ -1850,23 +1853,46 @@ class AccountUI:
                 return True
             if cmd in ('/start','/help','/menu'):
                 status=self.client.call(uid,'status')
-                if status.get('ok') and status.get('ready'):
-                    text='<b>你的音乐入口</b>\n\n🔎 /find 歌名或歌手：查歌并打开双端入口，不会点歌\n🎙 /song 歌手,歌名：交给 DJ 安排播放\n📻 /queue 当前播放与待播队列\n🎵 /daily 你的每日推荐（北京时间06:00更新）\n🔄 /sync 收藏、个人歌单同步及冲突处理\n🎧 直接发送网易云 / QQ 音乐歌单链接：导入成你自己的歌单，缺歌会列出，可覆盖或新建\n📊 /stats 你的过去24小时收听\n🌐 /services 服务地址、歌词设置\n👤 /status 账号状态\n\n每天22:30收到日报，周日20:00收到周榜，均为北京时间。\n\n⚠️ 电台只能在 Navidrome 端收听（Plexamp 不支持自定义直播流）。想听电台请先切换到 Navi。'
+                is_ready = bool(status.get('ok') and status.get('ready'))
+                if cmd == '/help':
+                    text=(
+                        '<b>命令速查</b>\n\n'
+                        '• 发歌单链接：直接导入歌单\n'
+                        '• /sub：入库或订阅歌单、歌手、专辑\n'
+                        '• /download 歌手 歌名：直下无损文件\n'
+                        '• /merge：合并去重多个歌单\n'
+                        '• /find 关键词：查歌并打开双端\n'
+                        '• /song 歌手,歌名：点歌 · /queue：队列\n'
+                        '• /daily：每日推荐 · /sync：双端同步 · /stats：统计\n'
+                        '• /lastfm · /token · /services · /status · /unbind\n'
+                        '（电台直播仅支持 Navidrome 端）'
+                    )
+                    if self.legacy_help:
+                        text += '\n\n' + self.legacy_help
+                elif is_ready:
+                    text=(
+                        '<b>MusicOps 音乐助手</b>\n\n'
+                        '• 直接发歌单链接：导入歌单\n'
+                        '• /sub：入库/订阅 · /download：无损直下\n'
+                        '• /find 关键词：查歌 · /merge：合并歌单\n\n'
+                        '点击下方按钮快速操作，完整命令见 /help。'
+                    )
                 else:
-                    text='<b>欢迎来到音乐电台</b>\n\n① 没有 Navidrome 账号：/signup 自助注册；已有账号：/login navi。\n② 先注册 Plex 账号，再 /login plex，用注册邮箱完成官方授权、接收音乐库邀请。两端可任意顺序绑定。\n③ /status 查看进度；两端验证成功后解锁点歌、个人电台和同步。\n\n⚠️ 电台只能在 Navidrome 端收听（Plexamp 不支持自定义直播流）。想听电台请先切换到 Navi。\n\n/cancel 退出当前输入步骤，已绑定账号保留。请只在私聊中输入账号信息，机器人不会索要 Plex 密码。'
-                if cmd=='/help':text+='\n\n'+self.legacy_help
-                text+='\n\n🎵 /lastfm 绑定 Last.fm，同步双端听歌记录、查看个人榜单与喜欢。'
-                text+='\n🔀 /merge 合并外部链接或已有 Navidrome 歌单（去重保序）'
-                text+='\n📡 /sub 订阅歌单或歌手（自动走 MusicOps 无损下载入库）\n🔓 /unbind 解绑 Navidrome 或 Plex 账号'
-                text+='\n⬇️ /download 歌手 歌名：从 Qobuz 直接下载无损文件到当前对话（不入库）'
+                    text=(
+                        '<b>欢迎使用 MusicOps</b>\n\n'
+                        '1. 注册或登录 Navidrome\n'
+                        '2. 绑定 Plex 并接受邀请\n'
+                        '两端完成后解锁点歌、歌单同步与每日推荐。\n'
+                        '（/cancel 可随时取消输入）'
+                    )
                 if self._is_admin(uid):
-                    text+='\n\n🔐 管理员命令：/am_auth（别名 /apple_auth）Apple Music 授权管理'
+                    text+='\n\n🔐 管理员：/am_auth（/apple_auth）'
                 self.send(uid,text,keyboard=self.buttons(status if status.get('ok') else None))
             elif cmd=='/signup': self.start_navi(uid,True)
             elif cmd=='/login':
                 if args in ('navi','navidrome'):self.start_navi(uid,False)
                 elif args=='plex':self.start_plex(uid)
-                else:self.send(uid,'选择要绑定的平台。两端可以分开操作，先完成任意一端都可以。',keyboard=self.buttons())
+                else:self.send(uid,'请选择要绑定的平台：',keyboard=self.buttons())
             elif cmd in ('/unbind','/解绑'):
                 self.start_unbind(uid, args)
             elif cmd in ('/sub','/subscribe','/订阅'):
@@ -1888,9 +1914,9 @@ class AccountUI:
             elif cmd=='/daily':
                 result=self.client.call(uid,'daily')
                 if not result.get('ok'):self.error(uid,result)
-                else:self.send(uid,'<b>你的每日推荐</b>\n名称：'+self.esc(result['name'])+'\n更新时间：北京时间每天 06:00\n'+
-                               ('当前批次：'+self.esc(result['date'])+' · '+str(result['count'])+' 首' if result.get('date') else '首次推荐正在准备，稍后在音乐客户端的歌单中查看。')+
-                               '\nPlex：'+('已同步' if result.get('plex_ready') else '绑定并加入 Plex 音乐库后自动同步'))
+                else:self.send(uid,'🎵 <b>每日推荐</b>（每天 06:00 更新）\n'+self.esc(result['name'])+'\n'+
+                                (self.esc(result['date'])+' · '+str(result['count'])+' 首' if result.get('date') else '首次推荐准备中，稍后在客户端查看。')+
+                                '\nPlex：'+('已同步' if result.get('plex_ready') else '绑定后自动同步'))
             return True
         if self._is_admin(uid):
             had_am_flow = self._am_has_flow(uid)
@@ -1963,7 +1989,7 @@ class AccountUI:
                 self.send(uid,'用户名格式不符合要求，请输入 3–32 位字母、数字、_、- 或 .。');return True
             if len(raw)>128:self.send(uid,'用户名太长，请重新输入。');return True
             self.flow(uid,'signup_password' if step=='signup_username' else 'login_password',username=raw)
-            self.send(uid,'请输入 Navidrome 密码'+('（8–128 位）' if step=='signup_username' else '')+'。\n仅用于这次注册或验证，机器人不会保存密码，并会尝试删除这条密码消息。')
+            self.send(uid,'请输入密码'+('（8–128 位）' if step=='signup_username' else '')+'，发送后自动撤回。')
         elif step=='signup_password':
             if not 8<=len(entered)<=128:self.send(uid,'密码需为 8–128 位，请重新设置。');return True
             flow.update(step='signup_confirm',until=time.time()+900);self.state.put('flow:'+str(uid),flow,ttl=900);self.passwords[uid]=entered
@@ -2233,7 +2259,7 @@ class AccountUI:
             self._async_sync_user_sub_playlists(uid)
         elif action=='sub:once_track':
             self.flow(uid, 'once_track')
-            self.send(uid, '🎵 <b>单曲搜索入库</b>\n请发送歌名（推荐格式：<code>歌手 歌名</code>），搜出后可选择仅入库单曲或整张专辑。')
+            self.send(uid, '🎵 <b>单曲入库</b>\n发送 <code>歌手 歌名</code> 检索，/cancel 取消。')
         elif action.startswith('sub:pick_track:'):
             parts = action.split(':')
             mode = parts[2] if len(parts) > 2 else 'single'
@@ -2352,21 +2378,15 @@ class AccountUI:
             else:
                 saved['scope'] = 'album' if scope == 'album' else 'single'
                 self.state.put('pl-scope:' + pkey, saved, ttl=3600)
-                mode_txt = '周期订阅歌单' if saved.get('subscribe') else '单次入库歌单'
-                scope_txt = '下载每首歌所属的整张专辑' if saved['scope'] == 'album' else '仅下载歌单里的单曲'
-                sync_desc = (
-                    '选择「是」会自动创建你的 <b>Navidrome</b> 私有歌单（<b>Plex</b> 约 5 分钟同步），后续新增与补齐的曲目也会自动更新。'
-                    if saved.get('subscribe') else
-                    '选择「是」会自动创建你的 <b>Navidrome</b> 私有歌单（<b>Plex</b> 约 5 分钟同步）。'
-                )
+                mode_txt = '订阅歌单' if saved.get('subscribe') else '入库歌单'
+                scope_txt = '整张专辑' if saved['scope'] == 'album' else '仅单曲'
                 txt = (
-                    f'📂 <b>{mode_txt} — 第 2/2 步：是否导入到你的个人歌单？</b>\n'
-                    f'已选范围：<b>{scope_txt}</b>\n\n'
-                    + sync_desc
+                    f'📂 <b>{mode_txt}（2/2）</b> · 范围：<b>{scope_txt}</b>\n'
+                    '是否同步建到你的个人歌单？'
                 )
                 kb = [
-                    [{'text': '✅ 是，同时导入到我的 Navidrome / Plex 歌单', 'callback_data': f'acct:sub:pl_sync:yes:{pkey}'}],
-                    [{'text': '⏭ 否，仅 MusicOps 下载入库曲库', 'callback_data': f'acct:sub:pl_sync:no:{pkey}'}],
+                    [{'text': '✅ 是，同步建个人歌单', 'callback_data': f'acct:sub:pl_sync:yes:{pkey}'}],
+                    [{'text': '⏭ 否，仅入库曲库', 'callback_data': f'acct:sub:pl_sync:no:{pkey}'}],
                     [{'text': '取消', 'callback_data': 'acct:cancel'}],
                 ]
                 message_id = (cq.get('message') or {}).get('message_id')
@@ -2411,18 +2431,18 @@ class AccountUI:
         elif action in ('sub:add_playlist','sub:once_playlist'):
             sub = (action == 'sub:add_playlist')
             self.flow(uid, 'sub_playlist' if sub else 'once_playlist')
-            title = '📡 <b>订阅歌单（周期自动追新）</b>' if sub else '📥 <b>单次入库歌单（不订阅）</b>'
-            self.send(uid, title + '\n\n请发送任意平台公开歌单链接或分享文案（支持网易云、QQ 音乐、<b>汽水音乐</b>、酷狗、酷我、咪咕、Spotify、Apple Music、YouTube、Qobuz、Deezer）。\n\n/cancel 可取消。')
+            title = '📡 <b>订阅歌单</b>' if sub else '📥 <b>单次入库歌单</b>'
+            self.send(uid, title + '\n发送公开歌单链接或分享文案即可（支持网易云、QQ、汽水、Spotify、Apple Music 等）。\n/cancel 取消。')
         elif action in ('sub:add_artist','sub:once_artist'):
             sub = (action == 'sub:add_artist')
             self.flow(uid, 'sub_artist' if sub else 'once_artist')
-            title = '🎤 <b>订阅歌手（周期自动追新）</b>' if sub else '📥 <b>单次入库歌手（不订阅）</b>'
-            self.send(uid, title + '\n\n请直接发送歌手名称，我会检索候选供你确认。\n\n/cancel 可取消。')
+            title = '🎤 <b>订阅歌手</b>' if sub else '📥 <b>单次入库歌手</b>'
+            self.send(uid, title + '\n发送歌手名称即可，/cancel 取消。')
         elif action in ('sub:add_album','sub:once_album'):
             sub = (action == 'sub:add_album')
             self.flow(uid, 'sub_album' if sub else 'once_album')
-            title = '📀 <b>订阅专辑（追踪并入库）</b>' if sub else '💿 <b>单次入库专辑（不订阅）</b>'
-            self.send(uid, title + '\n\n请发送：<code>歌手名 - 专辑名</code> 或 <code>歌手名 - 专辑名 2024</code>（可选补充年份；不确定的会发候选按钮让你确认）。\n\n/cancel 可取消。')
+            title = '📀 <b>订阅专辑</b>' if sub else '💿 <b>单次入库专辑</b>'
+            self.send(uid, title + '\n发送 <code>歌手 - 专辑</code>（可选年份），/cancel 取消。')
         elif action.startswith('sub:pick:'):
             parts = action.split(':')
             if len(parts) == 4:
@@ -2572,13 +2592,8 @@ class AccountUI:
         self.clear(uid, tombstone=False)
         self._clear_merge_session(uid)
         text = (
-            '🔀 <b>合并歌单</b>\n\n'
-            '请选择合并模式：\n'
-            '• 已有歌单多选合并：只使用你 Navidrome 里的歌单。\n'
-            '• 在线歌单 + 本地歌单合并：把外部平台歌单和你的本地歌单合并去重。\n\n'
-            '<b>快捷命令行：</b>\n'
-            '• <code>/merge 新歌单名 | 来源1 | 来源2</code>\n'
-            '• <code>/merge 链接1 链接2</code>'
+            '🔀 <b>合并歌单</b>\n'
+            '选择合并方式，或直接发 <code>/merge 链接1 链接2</code>。'
         )
         keyboard = [
             [{'text': '📂 合并我的已有歌单', 'callback_data': 'merge:mode:local'}],
@@ -2773,6 +2788,9 @@ class AccountUI:
     def _handle_merge_callback(self, cq, action, chat):
         uid = (cq.get('from') or {}).get('id')
         parts = action.split(':')
+        if action == 'merge:menu':
+            self._show_merge_menu(uid)
+            return True
         if action == 'merge:cancel':
             self.clear(uid, tombstone=False)
             self._clear_merge_session(uid)
@@ -2993,30 +3011,27 @@ class AccountUI:
         missing=result.get('missing') or []
         if missing:
             lines.append('')
-            lines.append('<b>库里没有：</b>')
-            for track in missing[:20]:
-                album=('《'+self.esc(track.get('album'))+'》') if track.get('album') else ''
-                lines.append('• '+self.esc(track.get('title'))+' — '+self.esc(track.get('artist'))+' '+album)
-            if len(missing)>20:lines.append('…另有 '+str(len(missing)-20)+' 首')
+            lines.append('<b>缺失曲目：</b>')
+            for track in missing[:12]:
+                lines.append('• '+self.esc(track.get('title'))+' — '+self.esc(track.get('artist')))
+            if len(missing)>12:lines.append('…另有 '+str(len(missing)-12)+' 首')
         keyboard=[]
         existing=result.get('existing')
         if result.get('matched_count'):
             if existing:
                 lines.append('')
-                lines.append('此前导入过：'+self.esc(existing.get('name'))+'（'+str(existing.get('count'))+' 首）')
+                lines.append('已有歌单：'+self.esc(existing.get('name'))+'（'+str(existing.get('count'))+' 首）')
                 keyboard.append([{'text':'覆盖原歌单','callback_data':'acct:pl|over|'+key},
-                                 {'text':'生成新歌单','callback_data':'acct:pl|new|'+key}])
+                                 {'text':'新建歌单','callback_data':'acct:pl|new|'+key}])
             else:
                 keyboard.append([{'text':'创建歌单','callback_data':'acct:pl|new|'+key}])
         else:
-            lines.append('')
-            lines.append('库里一首都没匹配上，暂时无法创建歌单。')
+            lines.append('\n库内暂无匹配曲目，无法创建歌单。')
         ingestible=result.get('ingestible') or 0
         if result.get('matched_count') and result.get('missing_count'):
-            lines.append('')
-            lines.append('💡 点击「创建/覆盖歌单」后，缺失曲目会自动提交后台入库，补齐后按原顺序加入歌单。')
+            lines.append('创建/覆盖后缺失曲目将自动补齐。')
         if ingestible:
-            keyboard.append([{'text':'仅把 %d 首缺失提交 MusicOps 入库' % ingestible,'callback_data':'acct:pl|ingest|'+key}])
+            keyboard.append([{'text':'仅补齐缺失 (%d 首)' % ingestible,'callback_data':'acct:pl|ingest|'+key}])
         keyboard.append([{'text':'取消','callback_data':'acct:pl|cancel|'+key}])
         text='\n'.join(lines)
         if message_id:
@@ -3044,13 +3059,12 @@ class AccountUI:
         verb='覆盖' if result.get('mode')=='overwrite' else '创建'
         extra=''
         if result.get('deduped'):
-            extra='\n已去除 %d 首重复曲目' % result['deduped']
+            extra+='\n已去重 %d 首' % result['deduped']
         auto_q=int(result.get('auto_queued_missing') or 0)
         if auto_q>0:
-            extra+='\n📥 已入库 <b>%d</b> 首缺失曲目将自动补齐，完成后会按原顺序加入歌单' % auto_q
-        text=('✅ 已'+verb+'歌单\n<b>'+self.esc(result.get('name'))+'</b>\n'
-              +str(result.get('count',0))+' 首'+extra+'\n\n'
-              'Navidrome 已生效，Plex 约 5 分钟内自动同步。')
+            extra+='\n📥 缺失 <b>%d</b> 首已自动补齐，完成后按原顺序加入歌单' % auto_q
+        text=('✅ 已'+verb+'歌单：<b>'+self.esc(result.get('name'))+'</b>（'+str(result.get('count',0))+' 首）'
+              +extra+'\nPlex 约 5 分钟内同步。')
         self.send(uid,text,keyboard=[[{'text':'查看同步状态','callback_data':'acct:sync'}]])
         return result
     def gate(self,uid,chat_id):
@@ -3069,7 +3083,7 @@ class AccountUI:
             self.send(uid,'<b>'+self.esc(song['title'])+'</b> — '+self.esc(song['artist'])+'\n'+self.esc(song.get('album','')),keyboard=[buttons] if buttons else None)
     def render_sync(self,uid,result):
         if not result.get('ok'):return self.error(uid,result)
-        self.send(uid,'<b>你的两端同步</b>\n已关联 '+str(result.get('pairs',0))+' 份个人歌单，约每 5 分钟自动同步。\n删除后另一端会保留为「已删除 · 原名」。')
+        self.send(uid,'🔄 <b>双端同步</b>\n已关联 '+str(result.get('pairs',0))+' 份歌单，每 5 分钟自动同步。')
         for item in result.get('unsupported',[])[:10]:
             self.send(uid,'<b>'+self.esc(item['name'])+'</b>\n'+self.esc(item['reason']))
         for item in result.get('conflicts',[])[:10]:
@@ -3120,15 +3134,15 @@ class AccountUI:
         if n.get('bound') and p.get('bound'):
             rows.append([{'text': '🔓 全部解绑（Navidrome + Plex）', 'callback_data': 'acct:unbind_ask:all'}])
         rows.append([{'text': '取消', 'callback_data': 'acct:cancel'}])
-        self.send(uid, '<b>解绑账号</b>\n\n请选择要解绑的平台（解绑仅解除 Telegram 与该平台的绑定及同步关联，不会删除你的 Navidrome/Plex 账号和音乐库）：', keyboard=rows)
+        self.send(uid, '<b>解绑账号</b>\n仅解除机器人绑定，不删账号与曲库。请选择：', keyboard=rows)
 
     def confirm_unbind(self, uid, target):
         label = {'navi': 'Navidrome', 'plex': 'Plex', 'all': 'Navidrome + Plex'}.get(target, target)
         self.send(
             uid,
-            f'⚠️ 确认要解绑 <b>{self.esc(label)}</b> 吗？\n解绑后可随时使用 /login 重新绑定其他账号。',
+            f'⚠️ 确认解绑 <b>{self.esc(label)}</b>？之后可随时 /login 重绑。',
             keyboard=[
-                [{'text': f'✅ 确认解绑 {label}', 'callback_data': f'acct:unbind_do:{target}'}, {'text': '取消', 'callback_data': 'acct:cancel'}]
+                [{'text': f'✅ 确认解绑', 'callback_data': f'acct:unbind_do:{target}'}, {'text': '取消', 'callback_data': 'acct:cancel'}]
             ],
         )
 
@@ -3395,13 +3409,13 @@ class AccountUI:
         import hashlib, time as _t
         pkey = hashlib.sha1(f'{uid}:pl:{raw}:{_t.time()}'.encode()).hexdigest()[:10]
         self.state.put('pl-scope:' + pkey, {'target': raw, 'subscribe': bool(subscribe)}, ttl=3600)
-        mode_txt = '周期订阅歌单' if subscribe else '单次入库歌单'
+        mode_txt = '订阅歌单' if subscribe else '入库歌单'
         kb = [
-            [{'text': '🎵 仅下载歌单里的单曲（推荐）', 'callback_data': f'acct:sub:pl_scope:single:{pkey}'}],
-            [{'text': '💿 下载每首歌所属的整张专辑', 'callback_data': f'acct:sub:pl_scope:album:{pkey}'}],
+            [{'text': '🎵 仅单曲（推荐）', 'callback_data': f'acct:sub:pl_scope:single:{pkey}'}],
+            [{'text': '💿 整张专辑', 'callback_data': f'acct:sub:pl_scope:album:{pkey}'}],
             [{'text': '取消', 'callback_data': 'acct:cancel'}],
         ]
-        self.send(uid, f'📋 <b>{mode_txt} — 第 1/2 步：选择下载范围</b>\n• <b>仅单曲</b>：只入库歌单里的歌曲\n• <b>整张专辑</b>：入库每首歌所在的完整专辑', keyboard=kb)
+        self.send(uid, f'📋 <b>{mode_txt}（1/2）</b>：选择下载范围', keyboard=kb)
 
     def _async_sync_user_sub_playlists(self, uid, playlist_id=''):
         """后台增量同步该用户已开启跟随的订阅歌单，有新增曲目时主动发回执（带去重与并发上限）。"""
@@ -3511,31 +3525,25 @@ class AccountUI:
         is_admin = self._is_admin(uid, res)
         scope_txt = '全部订阅' if is_admin else '我的订阅'
         lines = [
-            '<b>📡 入库与订阅中心</b>',
-            f'当前{scope_txt}：<b>{len(items)}</b> 项',
-            '',
-            '<b>支持直接发送任意平台链接：</b>歌单 / 专辑 / 单曲（网易云、QQ、汽水、酷狗、酷我、Spotify、Apple Music、YouTube、Qobuz、Deezer）',
-            '<b>快捷命令：</b>',
-            '• 单次：<code>/sub once 链接</code> · <code>/sub once artist 歌手</code> · <code>/sub once album 歌手 - 专辑 [年份]</code>',
-            '• 订阅：<code>/sub 链接</code> · <code>/sub artist 歌手</code> · <code>/sub album 歌手 - 专辑 [年份]</code> · <code>/sub chart 美区|日区</code>',
-            '• Qobuz 直下：<code>/download 歌手 歌名</code>（直接发送无损文件到当前对话，不入库）',
+            f'<b>📡 入库与订阅</b>（{scope_txt}：<b>{len(items)}</b> 项）',
+            '点击下方按钮，或直接发 <code>/sub 链接/歌手</code>。',
         ]
         kb = [
             [
-                {'text': '📥 单次入库歌单', 'callback_data': 'acct:sub:once_playlist'},
-                {'text': '📡 周期订阅歌单', 'callback_data': 'acct:sub:add_playlist'},
+                {'text': '📥 入库歌单', 'callback_data': 'acct:sub:once_playlist'},
+                {'text': '📡 订阅歌单', 'callback_data': 'acct:sub:add_playlist'},
             ],
             [
-                {'text': '📥 单次入库歌手', 'callback_data': 'acct:sub:once_artist'},
-                {'text': '🎤 周期订阅歌手', 'callback_data': 'acct:sub:add_artist'},
+                {'text': '📥 入库歌手', 'callback_data': 'acct:sub:once_artist'},
+                {'text': '🎤 订阅歌手', 'callback_data': 'acct:sub:add_artist'},
             ],
             [
-                {'text': '💿 单次入库专辑', 'callback_data': 'acct:sub:once_album'},
-                {'text': '📀 周期订阅专辑', 'callback_data': 'acct:sub:add_album'},
+                {'text': '💿 入库专辑', 'callback_data': 'acct:sub:once_album'},
+                {'text': '📀 订阅专辑', 'callback_data': 'acct:sub:add_album'},
             ],
             [
-                {'text': '🎵 单曲搜索入库', 'callback_data': 'acct:sub:once_track'},
-                {'text': '⬇️ Qobuz直下文件', 'callback_data': 'acct:sub:direct_dl'},
+                {'text': '🎵 单曲入库', 'callback_data': 'acct:sub:once_track'},
+                {'text': '⬇️ 无损直下', 'callback_data': 'acct:sub:direct_dl'},
             ],
             [
                 {'text': '🏆 Apple 美区榜', 'callback_data': 'acct:sub:chart:us'},
@@ -3553,37 +3561,38 @@ class AccountUI:
             return self.error(uid, res)
         items = res.get('subscriptions') or []
         is_admin = self._is_admin(uid, res)
-        title = '全部订阅列表（管理员视图）' if is_admin else '我的订阅列表'
+        title = '全部订阅（管理员）' if is_admin else '我的订阅'
         page_size = 6
         total_pages = max(1, (len(items) + page_size - 1) // page_size)
         page = max(0, min(int(page or 0), total_pages - 1))
         page_items = items[page * page_size:(page + 1) * page_size]
         page_hint = f' · 第 {page + 1}/{total_pages} 页' if total_pages > 1 else ''
-        lines = [f'<b>📋 {title}</b>（共 {len(items)} 项{page_hint}）']
+        lines = [f'<b>📋 {title}</b>（{len(items)} 项{page_hint}）']
         kb = []
         if not items:
-            lines.append('\n当前还没有任何订阅。')
+            lines.append('\n暂无订阅。')
         else:
             lines.append('')
             for offset, it in enumerate(page_items):
                 idx = page * page_size + offset + 1
                 if it.get('platform') == 'album':
-                    kind = '📀 专辑'
+                    kind = '📀'
                 elif it.get('platform') == 'apple_chart':
-                    kind = '🏆 排行榜'
+                    kind = '🏆'
                 elif it.get('artist_id'):
-                    kind = '🎤 歌手'
+                    kind = '🎤'
                 else:
-                    kind = '🎧 歌单'
+                    kind = '🎧'
                 is_paused = bool(it.get('paused'))
-                st = '⏸ 暂停' if is_paused else '✅ 运行中'
+                st = '⏸ 暂停' if is_paused else '✅'
                 static_txt = ' · 静态订阅（不追新）' if it.get('static_subscription') else ''
-                lines.append(f'{idx}. {kind} <b>{self.esc(it.get("name"))}</b> · {st}{static_txt}')
+                lines.append(f'{idx}. {kind} <b>{self.esc(it.get("name"))}</b> {st}{static_txt}')
                 if it.get('static_subscription_reason'):
                     lines.append(f'   说明：{self.esc(str(it.get("static_subscription_reason"))[:80])}')
-                lines.append(f'   ID: <code>{self.esc(it.get("playlist_id"))}</code> · 每 {self.esc(it.get("interval_hours", 6))}h')
+                if is_admin:
+                    lines.append(f'   ID: <code>{self.esc(it.get("playlist_id"))}</code> · 每 {self.esc(it.get("interval_hours", 6))}h')
                 if it.get('last_result'):
-                    lines.append(f'   最近：{self.esc(str(it.get("last_result"))[:70])}')
+                    lines.append(f'   最近：{self.esc(str(it.get("last_result"))[:60])}')
                 pid = str(it.get('playlist_id') or '')
                 if pid and len(pid) <= 46:
                     short = str(it.get('name') or pid)[:10]

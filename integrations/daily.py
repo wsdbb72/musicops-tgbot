@@ -119,7 +119,7 @@ class Client:
 
     def __init__(self, base, username, password):
         self.base, self.username, self.password = base.rstrip('/'), username, password
-        self.timeout = 45
+        self.timeout = 90
 
     def call(self, method, **params):
         salt = secrets.token_hex(12)
@@ -128,7 +128,7 @@ class Client:
         data = urllib.parse.urlencode(query, doseq=True).encode()
         # Keep authentication and song selections out of HTTP access-log query strings.
         req = urllib.request.Request(self.base + '/rest/' + method + '.view', data=data)
-        attempts = 3 if method in self.READ_METHODS else 1
+        attempts = 4 if method in self.READ_METHODS else 1
         for attempt in range(attempts):
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as response:
@@ -137,7 +137,7 @@ class Client:
             except (TimeoutError, urllib.error.URLError, ConnectionError, OSError) as err:
                 if attempt + 1 >= attempts:
                     raise
-                delay = 1.5 * (attempt + 1)
+                delay = 3.0 * (2 ** attempt)
                 LOG.warning('Subsonic %s 读取瞬态失败，%.1fs 后重试（%d/%d）: %s',
                             method, delay, attempt + 2, attempts, type(err).__name__)
                 time.sleep(delay)

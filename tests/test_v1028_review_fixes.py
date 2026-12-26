@@ -136,7 +136,7 @@ def test_daily_client_retries_read_methods_but_not_writes(monkeypatch):
 
     monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
     cli = daily.Client('http://127.0.0.1:4533', 'u', 'p')
-    assert cli.timeout == 45
+    assert cli.timeout == 90
     res = cli.call('getPlaylists')
     assert res['status'] == 'ok'
     assert len(calls) == 3

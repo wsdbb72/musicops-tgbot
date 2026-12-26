@@ -146,7 +146,7 @@ def _decode_sync_cursor(raw):
 def _ensure_activity_schema(activity_db):
     """Idempotently ensure indexes, event_changes table, triggers and initial backfill."""
     if not activity_db.exists():
-        return
+        return False
     db = sqlite3.connect(str(activity_db), timeout=10)
     try:
         db.execute('PRAGMA busy_timeout=10000')
@@ -155,7 +155,7 @@ def _ensure_activity_schema(activity_db):
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'"
         ).fetchone()
         if not has_events:
-            return
+            return False
         with db:
             db.executescript('''
 CREATE INDEX IF NOT EXISTS idx_events_uid_kind_at ON events(uid, kind, at DESC, id DESC);
@@ -218,8 +218,9 @@ END;
                     (now_ts,),
                 )
                 db.execute("INSERT OR REPLACE INTO journal(id, value) VALUES('event_changes_backfilled_v1', '1')")
+        return True
     except sqlite3.Error:
-        return
+        return False
     finally:
         db.close()
 
@@ -240,6 +241,7 @@ class ListeningStore:
         self._catalog_cache = (0.0, None)
         self._schema_lock = threading.Lock()
         self._schema_ready = False
+        self._schema_retry_after = 0.0
         self._last_used_lock = threading.Lock()
         self._last_used_written = {}
         self._ensure_schema_once()
@@ -247,11 +249,16 @@ class ListeningStore:
     def _ensure_schema_once(self):
         if self._schema_ready:
             return
+        now_m = time.monotonic()
+        if now_m < self._schema_retry_after:
+            return
         with self._schema_lock:
-            if self._schema_ready:
+            if self._schema_ready or time.monotonic() < self._schema_retry_after:
                 return
-            _ensure_activity_schema(self.activity_db)
-            self._schema_ready = True
+            if _ensure_activity_schema(self.activity_db):
+                self._schema_ready = True
+            else:
+                self._schema_retry_after = time.monotonic() + 5.0
 
     def _connect(self, path, readonly=True):
         if not path.exists():
@@ -308,17 +315,25 @@ class ListeningStore:
             float(row['last_used_at'] or 0.0),
             float(self._last_used_written.get(tg_id, 0.0)),
         )
-        # 节流更新 last_used_at（每 5 分钟至多写一次）；写锁繁忙时静默跳过，不影响只读请求
+        # 节流更新 last_used_at（每 5 分钟至多写一次）；先锁内预占窗口再锁外短超时写入，绝不阻塞并发鉴权
         if now - last_written >= LAST_USED_THROTTLE_SECONDS:
+            should_write = False
             with self._last_used_lock:
                 prev = self._last_used_written.get(tg_id, 0.0)
                 if now - prev >= LAST_USED_THROTTLE_SECONDS:
+                    self._last_used_written[tg_id] = now
+                    should_write = True
+            if should_write:
+                try:
+                    wdb = sqlite3.connect(str(self.account_db), timeout=0.5)
                     try:
-                        with self._open(self.account_db, readonly=False) as wdb:
+                        wdb.execute('PRAGMA busy_timeout=500')
+                        with wdb:
                             wdb.execute('UPDATE api_tokens SET last_used_at=? WHERE tg_id=?', (now, tg_id))
-                        self._last_used_written[tg_id] = now
-                    except sqlite3.Error:
-                        pass
+                    finally:
+                        wdb.close()
+                except sqlite3.Error:
+                    pass
         name = (dict(acct or {}).get('nav_username') or dict(acct or {}).get('plex_username') or '')
         return {
             'tg_id': tg_id,
@@ -484,7 +499,7 @@ class ListeningStore:
             ctype = 'image/jpeg'
         return data, ctype
 
-    def _fetch_plex_artwork(self, track_id):
+    def _fetch_plex_artwork(self, track_id, timeout=ARTWORK_TIMEOUT_SECONDS):
         if not self._has_plex_artwork_source():
             return None
         thumb = self._plex_thumb_for_track(track_id)
@@ -500,10 +515,11 @@ class ListeningStore:
             'url': thumb,
         })
         url = f'{plex_url}/photo/:/transcode?{query}'
-        return self._fetch_image_bytes(url, headers={'X-Plex-Token': plex_token}, timeout=ARTWORK_TIMEOUT_SECONDS)
+        return self._fetch_image_bytes(url, headers={'X-Plex-Token': plex_token}, timeout=timeout)
 
     def artwork(self, track_id):
-        """Fetch cover art bytes for a track (Navidrome first, Plex fallback); fast 8s timeout."""
+        """Fetch cover art bytes for a track (Navidrome first, Plex fallback); shared 8s budget."""
+        deadline = time.monotonic() + ARTWORK_TIMEOUT_SECONDS
         nav_db = self.nav_db or (Path(self.config['nav_db']) if self.config.get('nav_db') else None)
         album_id = None
         if nav_db and Path(nav_db).exists():
@@ -518,28 +534,33 @@ class ListeningStore:
             except sqlite3.Error:
                 album_id = None
         if album_id:
-            try:
-                username, password = self._nav_credentials()
-                base = str(self.config.get('nav_url') or 'http://127.0.0.1:4533').rstrip('/')
-                salt = secrets.token_hex(12)
-                query = {
-                    'u': username,
-                    't': hashlib.md5((password + salt).encode('utf-8')).hexdigest(),
-                    's': salt,
-                    'v': '1.16.1',
-                    'c': 'MusicOps-ListeningAPI',
-                    'f': 'json',
-                    'id': 'al-' + album_id,
-                    'size': '600',
-                }
-                url = base + '/rest/getCoverArt.view?' + urlencode(query)
-                img = self._fetch_image_bytes(url, timeout=ARTWORK_TIMEOUT_SECONDS)
-                if img:
-                    return img
-            except RuntimeError:
-                pass
-        # Navidrome 无图或超时时快速回退 Plex 封面；均无则返回 None（由上层 10 秒内返回 404）
-        return self._fetch_plex_artwork(track_id)
+            remaining = deadline - time.monotonic()
+            if remaining > 0.5:
+                try:
+                    username, password = self._nav_credentials()
+                    base = str(self.config.get('nav_url') or 'http://127.0.0.1:4533').rstrip('/')
+                    salt = secrets.token_hex(12)
+                    query = {
+                        'u': username,
+                        't': hashlib.md5((password + salt).encode('utf-8')).hexdigest(),
+                        's': salt,
+                        'v': '1.16.1',
+                        'c': 'MusicOps-ListeningAPI',
+                        'f': 'json',
+                        'id': 'al-' + album_id,
+                        'size': '600',
+                    }
+                    url = base + '/rest/getCoverArt.view?' + urlencode(query)
+                    img = self._fetch_image_bytes(url, timeout=min(4.5, remaining))
+                    if img:
+                        return img
+                except RuntimeError:
+                    pass
+        # Navidrome 无图或超时时用剩余预算快速回退 Plex 封面；总耗时严控在 8s 内
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.5:
+            return None
+        return self._fetch_plex_artwork(track_id, timeout=remaining)
 
     def profile(self, auth):
         self._ensure_schema_once()
@@ -852,7 +873,7 @@ class ListeningHandler(BaseHTTPRequestHandler):
         store = self.server.store
         try:
             auth = store.authenticate(token)
-        except sqlite3.Error:
+        except (sqlite3.Error, RuntimeError, OSError):
             self._error(503, 'UPSTREAM_UNAVAILABLE')
             return
         if not auth:
@@ -865,7 +886,7 @@ class ListeningHandler(BaseHTTPRequestHandler):
         if artwork_match:
             try:
                 track_id = store.artwork_track(auth['user_id'], artwork_match.group(1))
-            except sqlite3.Error:
+            except (sqlite3.Error, RuntimeError, OSError):
                 self._error(503, 'UPSTREAM_UNAVAILABLE')
                 return
             if not track_id:

@@ -1141,12 +1141,42 @@ def _search_in_index(index, track):
     )
 
 
+MAX_SEARCH3_FALLBACK_TRACKS = 50
+SEARCH3_FALLBACK_BUDGET_SECONDS = 60.0
+SEARCH3_MAX_CONSECUTIVE_ERRORS = 3
+
+
+def _fallback_search_tracks(client, tracks, *, max_tracks=MAX_SEARCH3_FALLBACK_TRACKS):
+    """受控回退到 Subsonic search3：超过阈值拒绝批量回退，带总时间预算与连续异常熔断。"""
+    items = list(tracks)
+    if not items:
+        return []
+    if len(items) > max_tracks:
+        raise AccountError(
+            'temp_unavailable',
+            f'本地曲库索引暂不可用，已中止 {len(items)} 首批量检索以避免过载，请稍后重试。',
+        )
+    deadline = time.monotonic() + SEARCH3_FALLBACK_BUDGET_SECONDS
+    results = [None] * len(items)
+    consecutive_errors = 0
+    for idx, track in enumerate(items):
+        if time.monotonic() >= deadline:
+            raise AccountError('temp_unavailable', '批量检索超出时间预算，请稍后重试。')
+        try:
+            results[idx] = search_one(client, track)
+            consecutive_errors = 0
+        except Exception:
+            consecutive_errors += 1
+            if consecutive_errors >= SEARCH3_MAX_CONSECUTIVE_ERRORS:
+                raise AccountError('temp_unavailable', 'Navidrome 检索连续超时，已熔断本轮同步，请稍后重试。')
+    return results
+
+
 def _match_tracks_with_index(client, local_index, tracks, service=None, uid=None):
     """先用内存索引批量匹配；不完整索引出现大批量未命中（>20）时优先升级为只读 nav_db 完整索引，
     避免数千首缺歌并发打爆 Subsonic search3。"""
     if local_index is None:
-        with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
-            return list(pool.map(lambda t: search_one(client, t), tracks))
+        return _fallback_search_tracks(client, tracks)
     hits = [_search_in_index(local_index, t) for t in tracks]
     if not getattr(local_index, 'complete', True):
         miss_idx = [i for i, hit in enumerate(hits) if not (hit and hit.get('id'))]
@@ -1159,8 +1189,7 @@ def _match_tracks_with_index(client, local_index, tracks, service=None, uid=None
                         if hit and hit.get('id'):
                             hits[i] = hit
                     return hits
-            with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
-                fallback = list(pool.map(lambda i: search_one(client, tracks[i]), miss_idx))
+            fallback = _fallback_search_tracks(client, [tracks[i] for i in miss_idx])
             for i, hit in zip(miss_idx, fallback):
                 if hit and hit.get('id'):
                     hits[i] = hit
@@ -2439,15 +2468,13 @@ def match_stage(service, uid, key, batch=BATCH_SIZE):
                         upgraded = True
                 if not upgraded:
                     client = client_for(service, uid)
-                    with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
-                        fallback = list(pool.map(lambda i: search_one(client, chunk[i]), miss_idx))
+                    fallback = _fallback_search_tracks(client, [chunk[i] for i in miss_idx])
                     for i, hit in zip(miss_idx, fallback):
                         if hit and hit.get('id'):
                             results[i] = hit
     else:
         client = client_for(service, uid)
-        with ThreadPoolExecutor(max_workers=MATCH_WORKERS) as pool:
-            results = list(pool.map(lambda t: search_one(client, t), chunk))
+        results = _fallback_search_tracks(client, chunk)
 
     matched, missing = [], []
     for track, hit in zip(chunk, results):

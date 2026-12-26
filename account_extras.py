@@ -292,6 +292,9 @@ def dispatch(service, tg, action, data):
                 rows = [r for r in rows if _hit(r)]
             return {'users': rows, 'total': len(rows), 'query': str(data.get('query') or '').strip()}
         if op == 'bind':
+            import sqlite3 as _sqlite3
+            from bindings import load as load_bindings, save as save_bindings, decrypt_token, encrypt_token
+
             try:
                 target_tg = int(str(data.get('target_tg_id') or '').strip())
             except (TypeError, ValueError):
@@ -311,64 +314,158 @@ def dispatch(service, tg, action, data):
                     raise AccountError('not_found', f'Navidrome 中找不到用户：{nav_input}')
             now_ts = _time.time()
 
-            def _apply_bind(db):
-                cur = db.execute(
-                    'SELECT tg_id, nav_id, nav_username, nav_epoch, plex_id, plex_username, plex_email, plex_verified_at '
-                    'FROM accounts WHERE tg_id=?',
-                    (target_tg,),
-                ).fetchone()
-                cur_d = dict(cur) if cur else {}
-                new_nav_id = cur_d.get('nav_id')
-                new_nav_user = cur_d.get('nav_username')
-                new_nav_epoch = cur_d.get('nav_epoch')
-                if nav_user:
-                    conflict = db.execute(
-                        'SELECT tg_id FROM accounts WHERE nav_id=? AND tg_id!=?',
-                        (nav_user['id'], target_tg),
+            def _lookup_binding_token_for_plex(target_plex_id):
+                if not target_plex_id:
+                    return None
+                try:
+                    stored = load_bindings(cfg)
+                except Exception:
+                    return None
+                for nav_key, entry in (stored or {}).items():
+                    if not isinstance(entry, dict):
+                        continue
+                    if str(entry.get('plex_id') or '') != str(target_plex_id):
+                        continue
+                    tok_enc = entry.get('token_enc')
+                    if not tok_enc:
+                        continue
+                    try:
+                        raw_tok = decrypt_token(cfg, nav_key, tok_enc)
+                        if raw_tok:
+                            return encrypt_token(cfg, 'tg:' + str(target_tg), raw_tok)
+                    except Exception:
+                        continue
+                return None
+
+            locks = getattr(service, 'locks', None)
+            target_lock = locks[target_tg % len(locks)] if locks else None
+
+            def _run_bind():
+                meta = {'old_nav_id': None, 'new_nav_id': None, 'has_server_token': False}
+
+                def _apply_bind(db):
+                    cur = db.execute(
+                        'SELECT tg_id, nav_id, nav_username, nav_epoch, plex_id, plex_username, plex_email, '
+                        'plex_auth_enc, server_token_enc, plex_verified_at, pair_state, pair_error '
+                        'FROM accounts WHERE tg_id=?',
+                        (target_tg,),
                     ).fetchone()
-                    if conflict:
-                        raise AccountError('conflict', f'Navidrome 账号 {nav_user["user_name"]} 已绑定给 TG {conflict[0]}。')
-                    new_nav_id = nav_user['id']
-                    new_nav_user = nav_user['user_name']
-                    new_nav_epoch = nav_user.get('token_epoch')
-                new_plex_id = plex_id or cur_d.get('plex_id')
-                new_plex_user = plex_username or cur_d.get('plex_username')
-                new_plex_email = plex_email or cur_d.get('plex_email')
-                new_plex_ver = cur_d.get('plex_verified_at')
-                if any((plex_email, plex_username, plex_id)):
-                    if new_plex_id:
+                    cur_d = dict(cur) if cur else {}
+                    old_nav_id = cur_d.get('nav_id')
+                    old_plex_id = cur_d.get('plex_id')
+                    new_nav_id = old_nav_id
+                    new_nav_user = cur_d.get('nav_username')
+                    new_nav_epoch = cur_d.get('nav_epoch')
+                    nav_changed = False
+                    if nav_user:
                         conflict = db.execute(
-                            'SELECT tg_id FROM accounts WHERE plex_id=? AND tg_id!=?',
-                            (new_plex_id, target_tg),
+                            'SELECT tg_id FROM accounts WHERE nav_id=? AND tg_id!=?',
+                            (nav_user['id'], target_tg),
                         ).fetchone()
                         if conflict:
-                            raise AccountError('conflict', f'Plex ID {new_plex_id} 已绑定给 TG {conflict[0]}。')
-                    if not new_plex_user and new_plex_email and '@' in new_plex_email:
-                        new_plex_user = new_plex_email.split('@', 1)[0]
-                    new_plex_ver = now_ts
-                db.execute(
-                    'INSERT INTO accounts(tg_id, nav_id, nav_username, nav_epoch, plex_id, plex_username, plex_email, plex_verified_at) '
-                    'VALUES(?, ?, ?, ?, ?, ?, ?, ?) '
-                    'ON CONFLICT(tg_id) DO UPDATE SET '
-                    'nav_id=excluded.nav_id, nav_username=excluded.nav_username, nav_epoch=excluded.nav_epoch, '
-                    'plex_id=excluded.plex_id, plex_username=excluded.plex_username, plex_email=excluded.plex_email, '
-                    'plex_verified_at=excluded.plex_verified_at',
-                    (target_tg, new_nav_id, new_nav_user, new_nav_epoch, new_plex_id, new_plex_user, new_plex_email, new_plex_ver),
-                )
+                            raise AccountError('conflict', f'Navidrome 账号 {nav_user["user_name"]} 已绑定给 TG {conflict[0]}。')
+                        nav_changed = bool(old_nav_id and str(old_nav_id) != str(nav_user['id']))
+                        new_nav_id = nav_user['id']
+                        new_nav_user = nav_user['user_name']
+                        new_nav_epoch = nav_user.get('token_epoch')
+                    new_plex_id = plex_id or old_plex_id
+                    new_plex_user = plex_username or cur_d.get('plex_username')
+                    new_plex_email = plex_email or cur_d.get('plex_email')
+                    new_plex_auth_enc = cur_d.get('plex_auth_enc')
+                    new_server_token_enc = cur_d.get('server_token_enc')
+                    new_plex_ver = cur_d.get('plex_verified_at')
+                    plex_updated = any((plex_email, plex_username, plex_id))
+                    plex_id_changed = bool(plex_id and old_plex_id and str(plex_id) != str(old_plex_id))
+                    if plex_id_changed:
+                        # 改绑 Plex 时绝不能继承旧 Plex 账号的加密 token
+                        new_plex_auth_enc = None
+                        new_server_token_enc = None
+                    if plex_updated:
+                        if new_plex_id:
+                            conflict = db.execute(
+                                'SELECT tg_id FROM accounts WHERE plex_id=? AND tg_id!=?',
+                                (new_plex_id, target_tg),
+                            ).fetchone()
+                            if conflict:
+                                raise AccountError('conflict', f'Plex ID {new_plex_id} 已绑定给 TG {conflict[0]}。')
+                        if not new_plex_user and new_plex_email and '@' in new_plex_email:
+                            new_plex_user = new_plex_email.split('@', 1)[0]
+                        if new_plex_id and not new_server_token_enc:
+                            recovered_tok = _lookup_binding_token_for_plex(new_plex_id)
+                            if recovered_tok:
+                                new_server_token_enc = recovered_tok
+                        new_plex_ver = now_ts
+                    has_full_pair = bool(new_nav_id and new_plex_id and new_server_token_enc)
+                    new_pair_state = cur_d.get('pair_state')
+                    new_pair_error = cur_d.get('pair_error')
+                    if nav_changed or plex_id_changed or not has_full_pair or nav_user or plex_updated:
+                        new_pair_state = 'pending'
+                        new_pair_error = None
+                    try:
+                        db.execute(
+                            'INSERT INTO accounts(tg_id, nav_id, nav_username, nav_epoch, plex_id, plex_username, '
+                            'plex_email, plex_auth_enc, server_token_enc, plex_verified_at, pair_state, pair_error) '
+                            'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+                            'ON CONFLICT(tg_id) DO UPDATE SET '
+                            'nav_id=excluded.nav_id, nav_username=excluded.nav_username, nav_epoch=excluded.nav_epoch, '
+                            'plex_id=excluded.plex_id, plex_username=excluded.plex_username, plex_email=excluded.plex_email, '
+                            'plex_auth_enc=excluded.plex_auth_enc, server_token_enc=excluded.server_token_enc, '
+                            'plex_verified_at=excluded.plex_verified_at, pair_state=excluded.pair_state, pair_error=excluded.pair_error',
+                            (
+                                target_tg, new_nav_id, new_nav_user, new_nav_epoch, new_plex_id, new_plex_user,
+                                new_plex_email, new_plex_auth_enc, new_server_token_enc, new_plex_ver,
+                                new_pair_state, new_pair_error,
+                            ),
+                        )
+                    except _sqlite3.IntegrityError:
+                        raise AccountError('conflict', '该 Navidrome 或 Plex 账号已绑定给其他 Telegram 用户。') from None
+                    if nav_changed and old_nav_id:
+                        db.execute('DELETE FROM api_tokens WHERE user_id=?', (str(old_nav_id),))
+                    if plex_id_changed and old_plex_id:
+                        db.execute('DELETE FROM api_tokens WHERE user_id=?', ('plex_' + str(old_plex_id),))
+                    meta['old_nav_id'] = old_nav_id if nav_changed else None
+                    meta['new_nav_id'] = new_nav_id
+                    meta['has_server_token'] = bool(new_server_token_enc)
 
-            service._write(_apply_bind)
-            if hasattr(service, 'commit_pair'):
-                try:
-                    service.commit_pair(target_tg)
-                except Exception:
-                    LOG.warning('admin_users bind commit_pair skipped for tg_id=%s', target_tg)
-            with service.db() as db:
-                row = db.execute(
-                    'SELECT tg_id, nav_id, nav_username, plex_id, plex_username, plex_email, pair_state, pair_error '
-                    'FROM accounts WHERE tg_id=?',
-                    (target_tg,),
-                ).fetchone()
-            return {'user': dict(row) if row else {'tg_id': target_tg}}
+                service._write(_apply_bind)
+                if meta['old_nav_id']:
+                    try:
+                        with service.integration_lock() as held:
+                            if held:
+                                stored = load_bindings(cfg)
+                                if meta['old_nav_id'] in stored:
+                                    stored.pop(meta['old_nav_id'], None)
+                                    save_bindings(cfg, stored)
+                            else:
+                                LOG.warning(
+                                    'admin_users bind skipped pruning old nav_id=%s from plex-bindings: integration lock busy',
+                                    meta['old_nav_id'],
+                                )
+                    except Exception:
+                        LOG.warning('admin_users bind failed to prune old nav_id=%s from plex-bindings', meta['old_nav_id'])
+                if hasattr(service, 'commit_pair') and meta['has_server_token']:
+                    try:
+                        service.commit_pair(target_tg)
+                    except Exception:
+                        LOG.warning('admin_users bind commit_pair skipped for tg_id=%s', target_tg)
+                with service.db() as db:
+                    row = db.execute(
+                        'SELECT tg_id, nav_id, nav_username, plex_id, plex_username, plex_email, pair_state, pair_error '
+                        'FROM accounts WHERE tg_id=?',
+                        (target_tg,),
+                    ).fetchone()
+                user_dict = dict(row) if row else {'tg_id': target_tg}
+                has_plex_info = bool(user_dict.get('plex_id') or user_dict.get('plex_email') or user_dict.get('plex_username'))
+                return {
+                    'user': user_dict,
+                    'plex_token_ready': bool(meta['has_server_token']),
+                    'needs_plex_oauth': bool(has_plex_info and not meta['has_server_token']),
+                }
+
+            if target_lock is not None:
+                with target_lock:
+                    return _run_bind()
+            return _run_bind()
         raise AccountError('invalid', '不支持的管理员操作。')
     if action in ('find', 'track_links'):
         status = service.status(tg, validate=False)
@@ -380,6 +477,8 @@ def dispatch(service, tg, action, data):
         if not user:
             raise AccountError('invalid', '音乐账号不存在。')
         client = Client(cfg.get('nav_url', 'http://127.0.0.1:4533'), user[1], user[2])
+        client.timeout = 12
+        client.read_attempts = 2
         if action == 'track_links':
             song_id = str(data.get('track', ''))
             if not song_id or len(song_id) > 128:
@@ -413,6 +512,20 @@ def dispatch(service, tg, action, data):
                 links['plex'] = plex_base + '/web/index.html#!/server/' + urllib.parse.quote(str(machine), safe='') + '/details?key=' + urllib.parse.quote('/library/metadata/' + str(p), safe='')
             results.append({'title': song.get('title', ''), 'artist': song.get('artist', ''), 'album': song.get('album', ''), 'links': links})
         return {'songs': results}
+    if action == 'playlist_import' and str(data.get('stage') or '') in ('unregister_sync', 'list_sync'):
+        status = service.status(tg, validate=False)
+        if not status.get('navi', {}).get('bound'):
+            raise AccountError('binding_required', '先 /login navi 绑定自己的 Navidrome 账号。')
+        import playlist_import
+        try:
+            return playlist_import.handle(service, tg, data)
+        except AccountError:
+            raise
+        except Exception as error:
+            if type(error).__name__ == 'AccountError' and hasattr(error, 'code') and hasattr(error, 'message'):
+                raise AccountError(error.code, error.message)
+            LOG.exception('playlist_import failed')
+            raise AccountError('temporary', '歌单同步操作暂时未完成，请稍后重试。')
     if not service.status(tg, validate=True)['ready']:
         raise AccountError('binding_required', '先 /login 完成两端绑定。')
     row = service.row(tg)

@@ -523,12 +523,82 @@ class AccountUI:
     _sync_pl_sem = threading.BoundedSemaphore(8)
     _sync_pl_lock = threading.Lock()
     _sync_pl_running = set()
+    _PASSWORD_TTL = 900  # 15 分钟自动过期清理内存中的注册密码缓存
 
     def __init__(self, send, tg, bot_username, legacy_help, state=None, client=None):
         self.send, self.tg, self.bot_username = send, tg, bot_username
         self.legacy_help = legacy_help
         self.state, self.client = state or State(), client or Client()
         self.passwords = {}  # RAM only; never saved in State or logs.
+        self._password_expires = {}  # uid -> expires_at timestamp
+
+    def _prune_passwords(self):
+        now = time.time()
+        expired = [k for k, exp in list(self._password_expires.items()) if now > float(exp)]
+        for k in expired:
+            self._password_expires.pop(k, None)
+            self.passwords.pop(k, None)
+
+    def _set_password(self, uid, password):
+        self._prune_passwords()
+        self.passwords[uid] = password
+        self._password_expires[uid] = time.time() + self._PASSWORD_TTL
+
+    def _get_password(self, uid):
+        self._prune_passwords()
+        exp = self._password_expires.get(uid)
+        if exp is not None and time.time() > float(exp):
+            self._password_expires.pop(uid, None)
+            self.passwords.pop(uid, None)
+            return None
+        return self.passwords.get(uid)
+
+    def _pop_password(self, uid):
+        self.passwords.pop(uid, None)
+        self._password_expires.pop(uid, None)
+
+    def _sub_cb_ref(self, uid, pid, name=''):
+        """为订阅生成安全回调标识：短 pid 兼容直传，超长 pid (>46 字节) 映射短 token 到 state。"""
+        pid = str(pid or '').strip()
+        if not pid:
+            return ''
+        clean_name = str(name or '').strip()[:120]
+        if clean_name:
+            self.state.put(f'sub-name:{uid}:{pid}', clean_name, ttl=86400)
+        if len(pid.encode('utf-8')) <= 46:
+            return pid
+        tok = hashlib.sha1(f'{uid}:{pid}'.encode('utf-8')).hexdigest()[:10]
+        self.state.put(f'sub-pid:{uid}:{tok}', {'pid': pid, 'name': clean_name}, ttl=86400)
+        return 't:' + tok
+
+    def _resolve_sub_ref(self, uid, raw_ref):
+        """解析订阅回调标识（兼容短 token t:<hex> 与旧直接 pid），返回 (pid, cached_name)。"""
+        ref = str(raw_ref or '').strip()
+        if not ref:
+            return '', ''
+        if ref.startswith('t:'):
+            tok = ref[2:]
+            rec = self.state.get(f'sub-pid:{uid}:{tok}')
+            if isinstance(rec, dict) and rec.get('pid'):
+                return str(rec['pid']), str(rec.get('name') or '')
+            return '', ''
+        cached_name = self.state.get(f'sub-name:{uid}:{ref}')
+        return ref, (str(cached_name) if isinstance(cached_name, str) else '')
+
+    def _sub_display_label(self, uid, pid, name='', is_admin=None):
+        """面向普通用户展示可读歌单/订阅名称，避免泄露内部 pid；管理员保留 pid 便于排障。"""
+        admin = self._is_admin(uid) if is_admin is None else bool(is_admin)
+        clean_name = str(name or '').strip()
+        clean_pid = str(pid or '').strip()
+        if admin:
+            if clean_name and clean_pid:
+                return f'<b>{self.esc(clean_name)}</b>（<code>{self.esc(clean_pid)}</code>）'
+            if clean_pid:
+                return f'<code>{self.esc(clean_pid)}</code>'
+            return f'<b>{self.esc(clean_name)}</b>' if clean_name else '该订阅'
+        if clean_name:
+            return f'<b>{self.esc(clean_name)}</b>'
+        return '该订阅'
     @staticmethod
     def esc(value): return html.escape('' if value is None else str(value))
     @classmethod
@@ -621,14 +691,20 @@ class AccountUI:
         return bool(navi or plex), status
 
     def render_token(self, uid):
-        bound, _ = self._token_require_bound(uid)
+        bound, status = self._token_require_bound(uid)
+        if isinstance(status, dict) and status.get('ok') is False:
+            self.error(uid, status)
+            return
         if not bound:
             self.send(uid, '请先绑定音乐账号，再获取个人统计 API 令牌。',
                       keyboard=[[{'text': '查看绑定状态', 'callback_data': 'acct:status'}]])
             return
         info = self.client.call(uid, 'token_info')
-        if info.get('ok') is False and info.get('code') == 'binding_required':
-            self.send(uid, '请先绑定音乐账号，再获取个人统计 API 令牌。')
+        if info.get('ok') is False:
+            if info.get('code') == 'binding_required':
+                self.send(uid, '请先绑定音乐账号，再获取个人统计 API 令牌。')
+            else:
+                self.error(uid, info)
             return
         if not info.get('configured'):
             result = self.client.call(uid, 'token_issue')
@@ -797,6 +873,7 @@ class AccountUI:
             self.send(uid, '✅ 已取消。')
 
     def _am_put_flow(self, uid, step, **data):
+        self.clear(uid, tombstone=False)
         payload = {'step': step, 'until': time.time() + self._AM_FLOW_TTL}
         payload.update(data)
         self.state.put(self._am_flow_key(uid), payload, ttl=self._AM_FLOW_TTL)
@@ -1315,16 +1392,7 @@ class AccountUI:
             self._am_abort_flow(uid, call_cancel=True)
             self.send(uid, '❌ 登录失败：' + self._am_reason(exc))
             return
-        normalized, _, _, src = self._am_login_info(res)
-        self._am_clear_flow(uid)
-        if normalized == 'authenticated':
-            self.send(uid, self._am_unified_success_text(res))
-        else:
-            reason_val = self._am_find_deep(res, ('error', 'message', 'reason', 'detail', 'description'))
-            if reason_val is None and isinstance(src, dict) and any(k in src for k in ('error', 'message', 'reason', 'detail')):
-                reason_val = src
-            reason = self._am_reason(reason_val if reason_val is not None else (src if isinstance(src, dict) else res))
-            self.send(uid, '❌ 登录失败：' + reason)
+        self._am_handle_login_response(uid, res, fallback_sid=session_id)
 
     @staticmethod
     def _am_format_subscription(value):
@@ -1564,7 +1632,7 @@ class AccountUI:
         return True
 
     def clear(self, uid, tombstone=True):
-        self.passwords.pop(uid, None)
+        self._pop_password(uid)
         key = 'flow:' + str(uid)
         prev = self.state.get(key, allow_expired=True)
         prev_step = prev.get('step', '') if isinstance(prev, dict) else ''
@@ -1575,7 +1643,9 @@ class AccountUI:
         else:
             self.state.remove(key)
     def flow(self, uid, step, **data):
-        self.passwords.pop(uid, None)
+        self._pop_password(uid)
+        if self._am_has_flow(uid):
+            self._am_abort_flow(uid, call_cancel=True)
         self.state.put('flow:'+str(uid), {'step':step,'until':time.time()+900,**data}, ttl=900)
     def _submit_signup(self, uid, username, password):
         submit_key='signup-submit:'+str(uid)
@@ -1586,14 +1656,14 @@ class AccountUI:
             self.state.put('flow:'+str(uid), {'step':'signup_submitting','username':username,'until':time.time()+900}, ttl=900)
             result = self.client.call(uid, 'signup', username=username, password=password)
             if result.get('ok'):
-                self.passwords.pop(uid, None)
+                self._pop_password(uid)
                 self.clear(uid, tombstone=False)
                 self.render_status(uid, result)
                 return result
             if str(result.get('code') or '').lower() == 'already_bound':
                 status = self.client.call(uid, 'status')
                 if status.get('ok') and (status.get('navi') or {}).get('bound'):
-                    self.passwords.pop(uid, None)
+                    self._pop_password(uid)
                     self.clear(uid, tombstone=False)
                     self.render_status(uid, status)
                     return status
@@ -1603,21 +1673,21 @@ class AccountUI:
                     flow = {}
                 flow.update(step='signup_confirm', username=username, until=time.time() + 900)
                 self.state.put('flow:' + str(uid), flow, ttl=900)
-                self.passwords[uid] = password
+                self._set_password(uid, password)
                 self.send(uid, self.esc(_friendly_error_text(result)) +
                           '\n\n本次注册暂未确认完成，可直接点击下方按钮重试，无需重新输入密码；也可 /status 查看是否已创建成功。',
                           keyboard=[[{'text': '🔄 重试注册', 'callback_data': 'acct:signup_retry'}],
                                     [{'text': '查看账号状态', 'callback_data': 'acct:status'},
                                      {'text': '取消', 'callback_data': 'acct:cancel'}]])
                 return result
-            self.passwords.pop(uid, None)
+            self._pop_password(uid)
             self.flow(uid, 'signup_password', username=username)
             self.error(uid, result)
             return result
         except Exception:
             # 网络/解析异常也要恢复可重试状态，避免状态机卡在“提交中”。
             self.state.put('flow:'+str(uid), {'step':'signup_confirm','username':username,'until':time.time() + 900}, ttl=900)
-            self.passwords[uid] = password
+            self._set_password(uid, password)
             self.send(uid, '注册请求暂未完成，可直接点击「重试注册」，无需重新输入密码；也可 /status 查看是否已创建成功。',
                       keyboard=[[{'text': '🔄 重试注册', 'callback_data': 'acct:signup_retry'}],
                                 [{'text': '查看账号状态', 'callback_data': 'acct:status'},
@@ -1860,6 +1930,9 @@ class AccountUI:
                     else:self.error(uid,result)
                 return True
             if cmd in ('/start','/help','/menu'):
+                if cmd == '/start' and args == 'token':
+                    self.render_token(uid)
+                    return True
                 status=self.client.call(uid,'status')
                 is_ready = bool(status.get('ok') and status.get('ready'))
                 if cmd == '/help':
@@ -1990,6 +2063,8 @@ class AccountUI:
             self.clear(uid, tombstone=False);self.send(uid,'本次输入步骤已超时，请 /signup 或 /login 重新开始。刚才的内容没有作为点歌提交。');return True
         if step in ('signup_submitting', 'login_submitting'):
             self.send(uid, '⏳ 正在处理上一次请求，请稍候；完成后会自动返回结果，请勿重复提交。');return True
+        if not raw and doc:
+            self.send(uid, '当前步骤需要文字输入，请发送文字内容，或发送 /cancel 取消。');return True
         if raw.startswith('/'):
             self.send(uid,'你正在输入账号信息。请先 /cancel，再使用其他命令。');return True
         if step in ('signup_username','login_username'):
@@ -2000,12 +2075,12 @@ class AccountUI:
             self.send(uid,'请输入密码'+('（8–128 位）' if step=='signup_username' else '')+'，发送后自动撤回。')
         elif step=='signup_password':
             if not 8<=len(entered)<=128:self.send(uid,'密码需为 8–128 位，请重新设置。');return True
-            flow.update(step='signup_confirm',until=time.time()+900);self.state.put('flow:'+str(uid),flow,ttl=900);self.passwords[uid]=entered
+            flow.update(step='signup_confirm',until=time.time()+900);self.state.put('flow:'+str(uid),flow,ttl=900);self._set_password(uid, entered)
             self.send(uid,'请再输入一次密码以确认。')
         elif step=='signup_confirm':
-            password=self.passwords.get(uid)
+            password=self._get_password(uid)
             if password is None or entered!=password:
-                self.passwords.pop(uid,None)
+                self._pop_password(uid)
                 self.flow(uid,'signup_password',username=flow['username']);self.send(uid,'密码确认不一致或会话已重启，请重新设置密码。');return True
             self.send(uid,'正在创建普通账号并开通音乐库访问…')
             self._submit_signup(uid, flow['username'], password)
@@ -2096,7 +2171,7 @@ class AccountUI:
             self._save_merge_session(uid, session)
             local = lists[local_idx]
             kb = [
-                [{'text': '📥 直接合并进「' + self.esc(local.get('name')) + '」', 'callback_data': 'merge:online_exec:append'}],
+                [{'text': '📥 直接合并进「' + str(local.get('name') or '') + '」', 'callback_data': 'merge:online_exec:append'}],
                 [{'text': '✨ 另存为新歌单', 'callback_data': 'merge:online_exec:new'}],
                 [{'text': '❌ 取消', 'callback_data': 'merge:cancel'}],
             ]
@@ -2188,7 +2263,7 @@ class AccountUI:
             self.handle_message({'text':'/'+action,'from':{'id':uid},'chat':{'id':uid,'type':'private'}});return True
         if action.startswith('resolve:'):
             try:
-                _,index,choice,version=action.split(':')
+                _,index,choice,version=action.split(':', 3)
                 result=self.client.call(uid,'sync_resolve',index=int(index),choice=choice,version=version)
                 if result.get('ok'):self.send(uid,'选择已保存，下一轮同步会执行。原有版本有恢复记录，可 /sync 查看进度。')
                 else:self.error(uid,result)
@@ -2201,7 +2276,7 @@ class AccountUI:
             if isinstance(flow, dict) and flow.get('step') == 'signup_submitting':
                 self.send(uid,'⏳ 正在创建账号，请稍候，无需重复点击。')
                 return True
-            password=self.passwords.get(uid)
+            password=self._get_password(uid)
             if not isinstance(flow, dict):
                 not_expired=False
             else:
@@ -2305,8 +2380,15 @@ class AccountUI:
                     sub_pid, is_sub, sub_name, sub_plat = '', False, '', ''
                 url = self._normalize_playlist_import_url(raw_url, platform=sub_plat)
                 self.send(uid, '📂 正在创建你的 Navidrome 私有歌单…')
-                applied = self.start_import(uid, url, auto_apply=True, skip_auto_fill=True)
-                if is_sub and isinstance(applied, dict) and applied.get('nav_id'):
+                try:
+                    applied = self.start_import(uid, url, auto_apply=True, skip_auto_fill=True)
+                except Exception:
+                    self.state.remove('sub-import-used:' + ikey)
+                    self.send(uid, '歌单同步暂时失败，请稍后重新点击重试。')
+                    return True
+                if not (isinstance(applied, dict) and applied.get('nav_id')):
+                    self.state.remove('sub-import-used:' + ikey)
+                elif is_sub:
                     reg = self.client.call(
                         uid, 'playlist_import', stage='register_sync',
                         url=url, playlist_id=sub_pid,
@@ -2456,52 +2538,78 @@ class AccountUI:
             if len(parts) == 4:
                 self.handle_sub_pick(uid, parts[2], parts[3])
         elif action.startswith('sub:check:'):
-            pid=action.split(':',2)[2]
-            self.send(uid,'⏳ 正在检查订阅并入库…')
-            res=self.client.call(uid,'musicops_sub',op='check',playlist_id=pid)
+            raw_ref = action.split(':', 2)[2]
+            pid, sub_name = self._resolve_sub_ref(uid, raw_ref)
+            if not pid:
+                self.send(uid, '⚠️ 该订阅操作按钮已过期，请刷新订阅管理列表。')
+                return True
+            self.send(uid, '⏳ 正在检查订阅并入库…')
+            res = self.client.call(uid, 'musicops_sub', op='check', playlist_id=pid)
             if res.get('ok'):
-                checked=res.get('checked') or {}
+                checked = res.get('checked') or {}
                 detail = str(checked.get('message') or '').strip()
-                msg_txt = '✅ 检查完成，新增入库：'+str(checked.get('queued',0))+' 项'
+                msg_txt = '✅ 检查完成，新增入库：' + str(checked.get('queued', 0)) + ' 项'
                 if detail:
                     msg_txt += '\n详情：' + self.esc(detail[:160])
                 self.send(uid, msg_txt)
                 self._async_sync_user_sub_playlists(uid, playlist_id=pid)
             else:
-                self.error(uid,res)
+                self.error(uid, res)
         elif action.startswith('sub:pause:') or action.startswith('sub:resume:'):
             paused = action.startswith('sub:pause:')
-            pid = action.split(':', 2)[2]
+            raw_ref = action.split(':', 2)[2]
+            pid, sub_name = self._resolve_sub_ref(uid, raw_ref)
+            if not pid:
+                self.send(uid, '⚠️ 该订阅操作按钮已过期，请刷新订阅管理列表。')
+                return True
             res = self.client.call(uid, 'musicops_sub', op='pause', playlist_id=pid, paused=paused)
             if res.get('ok'):
-                self.send(uid, ('⏸ 已暂停订阅：' if paused else '▶️ 已恢复订阅：') + '<code>' + self.esc(pid) + '</code>')
+                lbl = self._sub_display_label(uid, pid, sub_name)
+                self.send(uid, ('⏸ 已暂停订阅：' if paused else '▶️ 已恢复订阅：') + lbl)
                 self.render_sub_manage(uid)
             else:
                 self.error(uid, res)
         elif action.startswith('sub:del_ask:'):
-            pid = action.split(':', 2)[2]
+            raw_ref = action.split(':', 2)[2]
+            pid, sub_name = self._resolve_sub_ref(uid, raw_ref)
+            if not pid:
+                self.send(uid, '⚠️ 该订阅操作按钮已过期，请刷新订阅管理列表。')
+                return True
+            cb_ref = self._sub_cb_ref(uid, pid, sub_name)
+            lbl = self._sub_display_label(uid, pid, sub_name)
+            id_line = f'订阅：{lbl}' if not self._is_admin(uid) else f'ID：<code>{self.esc(pid)}</code>' + (f'（{self.esc(sub_name)}）' if sub_name else '')
             self.send(
                 uid,
-                f'⚠️ <b>确认取消订阅？</b>\nID：<code>{self.esc(pid)}</code>\n取消后将停止自动追新并解除个人歌单同步，已入库歌曲不会被删除。',
+                f'⚠️ <b>确认取消订阅？</b>\n{id_line}\n取消后将停止自动追新并解除个人歌单同步，已入库歌曲不会被删除。',
                 keyboard=[
-                    [{'text': '✅ 确认取消订阅', 'callback_data': f'acct:sub:del:{pid[:48]}'}],
+                    [{'text': '✅ 确认取消订阅', 'callback_data': f'acct:sub:del:{cb_ref}'}],
                     [{'text': '⬅️ 返回管理列表', 'callback_data': 'acct:sub:manage:0'}],
                 ],
             )
         elif action.startswith('sub:del:'):
-            pid=action.split(':',2)[2]
-            res=self.client.call(uid,'musicops_sub',op='delete',playlist_id=pid)
+            raw_ref = action.split(':', 2)[2]
+            pid, sub_name = self._resolve_sub_ref(uid, raw_ref)
+            if not pid:
+                self.send(uid, '⚠️ 该订阅操作按钮已过期，请刷新订阅管理列表。')
+                return True
+            res = self.client.call(uid, 'musicops_sub', op='delete', playlist_id=pid)
             if res.get('ok'):
-                unreg=self.client.call(uid,'playlist_import',stage='unregister_sync',playlist_id=pid)
-                if not isinstance(unreg,dict) or not unreg.get('ok'):
-                    err_msg=self.esc((unreg or {}).get('message') or '账号服务未确认') if isinstance(unreg,dict) else '账号服务未响应'
-                    self.send(uid,'⚠️ 已取消 MusicOps 订阅：<code>'+self.esc(pid)+'</code>\n但解除个人歌单自动同步失败（'+err_msg+'），请稍后重试或联系管理员。')
+                lbl = self._sub_display_label(uid, pid, sub_name)
+                unreg = self.client.call(uid, 'playlist_import', stage='unregister_sync', playlist_id=pid)
+                if not isinstance(unreg, dict) or not unreg.get('ok'):
+                    err_msg = self.esc((unreg or {}).get('message') or '账号服务未确认') if isinstance(unreg, dict) else '账号服务未响应'
+                    self.send(uid, f'⚠️ 已取消 MusicOps 订阅：{lbl}\n但解除个人歌单自动同步失败（{err_msg}），请稍后重试或联系管理员。')
                 else:
-                    self.send(uid,'🗑 已取消订阅：<code>'+self.esc(pid)+'</code>')
+                    self.send(uid, '🗑 已取消订阅：' + lbl)
                 self.render_sub_manage(uid)
             else:
-                self.error(uid,res)
-        elif action=='cancel':self.clear(uid);self.client.call(uid,'cancel');self.send(uid,'已取消当前操作。')
+                self.error(uid, res)
+        elif action=='cancel':
+            had_am = self._am_has_flow(uid)
+            self.clear(uid);self._clear_merge_session(uid);self.client.call(uid,'cancel')
+            if had_am:
+                self._am_abort_flow(uid, call_cancel=True)
+            self.send(uid,'已取消当前操作。')
         return True
     def render_lastfm(self,uid,operation='status',message_id=None):
         def reply(text,keyboard=None):
@@ -2627,7 +2735,7 @@ class AccountUI:
             pl = lists[idx]
             checked = idx in selected
             mark = '✅' if checked else '⬜'
-            label = f'{mark} {self.esc(pl.get("name"))} ({pl.get("song_count", 0)}首)'
+            label = f'{mark} {str(pl.get("name") or "")} ({pl.get("song_count", 0)}首)'
             rows.append([{'text': label, 'callback_data': f'{prefix}:{idx}'}])
         nav_row = []
         if page > 0:
@@ -2710,7 +2818,7 @@ class AccountUI:
             if not pl:
                 continue
             rows.append([{
-                'text': '📌 合并进「' + self.esc(pl.get('name')) + '」',
+                'text': '📌 合并进「' + str(pl.get('name') or '') + '」',
                 'callback_data': f'merge:target:{idx}',
             }])
         rows.append([{'text': '✨ 合并为新歌单', 'callback_data': 'merge:target:new'}])
@@ -3161,12 +3269,16 @@ class AccountUI:
                 val = parts[3]
                 if '@' in val:
                     payload['plex_email'] = val
+                    if len(parts) >= 5:
+                        payload['plex_username'] = parts[4]
+                    if len(parts) >= 6:
+                        payload['plex_id'] = parts[5]
                 else:
                     payload['plex_username'] = val
-                if len(parts) >= 5:
-                    payload['plex_username'] = parts[4]
-                if len(parts) >= 6:
-                    payload['plex_id'] = parts[5]
+                    if len(parts) >= 5:
+                        payload['plex_id'] = parts[4]
+                    if len(parts) >= 6 and '@' in parts[5]:
+                        payload['plex_email'] = parts[5]
             else:
                 payload['nav_username'] = parts[2]
                 val = parts[3]
@@ -3181,7 +3293,10 @@ class AccountUI:
                 self.error(uid, res)
                 return
             u = res.get('user') or {}
-            self.send(uid, '✅ <b>手动绑定已更新</b>\n\n' + self._format_admin_user_row(u))
+            msg_text = '✅ <b>手动绑定已更新</b>\n\n' + self._format_admin_user_row(u)
+            if res.get('needs_plex_oauth'):
+                msg_text += '\n\n⚠️ 已登记 Plex 资料，尚未拿到授权令牌，需用户私聊 /login plex 完成授权。'
+            self.send(uid, msg_text)
             return
 
         res = self.client.call(uid, 'admin_users', op='list', query=raw)
@@ -3193,13 +3308,35 @@ class AccountUI:
             self.send(uid, '未找到匹配的用户绑定记录。' if raw else '当前暂无用户绑定记录。')
             return
         header = f'👤 <b>用户绑定信息</b>（共 {len(users)} 人' + (f'，筛选：{self.esc(raw)}' if raw else '') + '）'
-        lines = [header, '']
-        for u in users[:30]:
-            lines.append(self._format_admin_user_row(u))
-        if len(users) > 30:
-            lines.append(f'\n…另有 {len(users) - 30} 人，请用 <code>/userid 关键词</code> 筛选。')
-        lines.append('\n手动绑定：<code>/userid bind TG_ID navi 用户名</code> 或 <code>/userid bind TG_ID plex 邮箱</code>')
-        self.send(uid, '\n'.join(lines))
+        footer = '\n手动绑定：<code>/userid bind TG_ID navi 用户名</code> 或 <code>/userid bind TG_ID plex 邮箱</code>'
+        max_chars = 3500
+        shown_users = users[:30]
+        chunks = []
+        cur_lines = [header, '']
+        cur_len = len(header) + 2
+        for u in shown_users:
+            entry = self._format_admin_user_row(u)
+            min_keep = 3 if not chunks else 1
+            if cur_len + len(entry) + 1 > max_chars and len(cur_lines) >= min_keep:
+                chunks.append('\n'.join(cur_lines))
+                cur_lines = [entry]
+                cur_len = len(entry)
+            else:
+                cur_lines.append(entry)
+                cur_len += len(entry) + 1
+        tail_notes = []
+        if len(users) > len(shown_users):
+            tail_notes.append(f'\n…另有 {len(users) - len(shown_users)} 人，请用 <code>/userid 关键词</code> 筛选。')
+        tail_notes.append(footer)
+        tail_text = '\n'.join(tail_notes)
+        if cur_len + len(tail_text) + 1 > max_chars and cur_lines:
+            chunks.append('\n'.join(cur_lines))
+            chunks.append(tail_text.lstrip('\n'))
+        else:
+            cur_lines.append(tail_text)
+            chunks.append('\n'.join(cur_lines))
+        for chunk in chunks:
+            self.send(uid, chunk)
 
     def start_unbind(self, uid, args=''):
         status = self.client.call(uid, 'status')
@@ -3271,31 +3408,42 @@ class AccountUI:
         rest = parts[1].strip() if len(parts) > 1 else ''
         if head in ('list', 'ls', '列表'):
             return self.render_subscriptions(uid)
-        if head in ('del', 'delete', 'rm', 'remove', '取消') and rest:
+        if head in ('del', 'delete', 'rm', 'remove', '取消'):
+            if not rest:
+                return self.send(uid, '用法：<code>/sub del 订阅ID</code>，或点 /sub 管理列表中的「🗑 取消」。')
             res = self.client.call(uid, 'musicops_sub', op='delete', playlist_id=rest)
             if res.get('ok'):
+                _, sub_name = self._resolve_sub_ref(uid, rest)
+                lbl = self._sub_display_label(uid, rest, sub_name)
                 unreg = self.client.call(uid, 'playlist_import', stage='unregister_sync', playlist_id=rest)
                 if not isinstance(unreg, dict) or not unreg.get('ok'):
-                    err_msg = self.esc((unreg or {}).get('message') or '账号服务未确认') if isinstance(unreg, dict) else '账号服务未响应'
                     self.send(uid, '⚠️ 已取消订阅，但关闭个人歌单自动同步失败，请稍后重试或联系管理员。')
                 else:
-                    self.send(uid, '🗑 已取消订阅：<code>' + self.esc(rest) + '</code>')
+                    self.send(uid, '🗑 已取消订阅：' + lbl)
                 return self.render_subscriptions(uid)
             return self.error(uid, res)
-        if head in ('pause', 'resume', '暂停', '恢复') and rest:
+        if head in ('pause', 'resume', '暂停', '恢复'):
+            if not rest:
+                return self.send(uid, '用法：<code>/sub pause 订阅ID</code> 或 <code>/sub resume 订阅ID</code>，也可在 /sub 管理列表中点击按钮。')
             paused = head in ('pause', '暂停')
             res = self.client.call(uid, 'musicops_sub', op='pause', playlist_id=rest, paused=paused)
             if res.get('ok'):
-                self.send(uid, ('⏸ 已暂停订阅：' if paused else '▶️ 已恢复订阅：') + '<code>' + self.esc(rest) + '</code>')
+                _, sub_name = self._resolve_sub_ref(uid, rest)
+                lbl = self._sub_display_label(uid, rest, sub_name)
+                self.send(uid, ('⏸ 已暂停订阅：' if paused else '▶️ 已恢复订阅：') + lbl)
                 return self.render_sub_manage(uid)
             return self.error(uid, res)
-        if head in ('check', 'run', '检查') and rest:
+        if head in ('check', 'run', '检查'):
+            if not rest:
+                return self.send(uid, '用法：<code>/sub check 订阅ID</code>，或在 /sub 管理列表中点击「🔄 检查」。')
             self.send(uid, '⏳ 正在检查订阅…')
             res = self.client.call(uid, 'musicops_sub', op='check', playlist_id=rest)
             if res.get('ok'):
                 checked = res.get('checked') or {}
                 detail = str(checked.get('message') or '').strip()
-                msg_txt = '✅ 检查完成：<code>' + self.esc(rest) + '</code>（新增入库 ' + str(checked.get('queued', 0)) + ' 项）'
+                _, sub_name = self._resolve_sub_ref(uid, rest)
+                lbl = self._sub_display_label(uid, rest, sub_name)
+                msg_txt = '✅ 检查完成：' + lbl + '（新增入库 ' + str(checked.get('queued', 0)) + ' 项）'
                 if detail:
                     msg_txt += '\n详情：' + self.esc(detail[:160])
                 self.send(uid, msg_txt)
@@ -3303,17 +3451,25 @@ class AccountUI:
                 return
             return self.error(uid, res)
         subscribe = True
-        if head in ('once', 'import', '单次', '入库') and rest:
+        if head in ('once', 'import', '单次', '入库'):
+            if not rest:
+                return self.send(uid, '用法：<code>/sub once 歌单链接 / 歌手名 / album 歌手 - 专辑</code>')
             subscribe = False
             raw = rest
             parts = raw.split(None, 1)
             head = parts[0].lower()
             rest = parts[1].strip() if len(parts) > 1 else ''
-        if head in ('album', '专辑') and rest:
+        if head in ('album', '专辑'):
+            if not rest:
+                return self.send(uid, '用法：<code>/sub album 歌手 - 专辑名</code>（可选年份）')
             return self.do_sub_album_flow(uid, rest, subscribe=subscribe)
-        if head in ('artist', 'singer', '歌手') and rest:
+        if head in ('artist', 'singer', '歌手'):
+            if not rest:
+                return self.send(uid, '用法：<code>/sub artist 歌手名</code>')
             return self.do_sub_artist_flow(uid, rest, subscribe=subscribe)
-        if head in ('playlist', '歌单') and rest:
+        if head in ('playlist', '歌单'):
+            if not rest:
+                return self.send(uid, '用法：<code>/sub playlist 歌单链接</code>')
             return self.ask_playlist_scope(uid, rest, subscribe=subscribe)
         if head in ('chart', 'charts', 'rank', '排行', '排行榜', '榜单'):
             return self.do_sub_chart_flow(uid, rest, subscribe=subscribe)
@@ -3446,7 +3602,7 @@ class AccountUI:
             f'✅ <b>已提交专辑{mode_txt}</b>',
             f'专辑：{self._preview(name, 160)}',
         ]
-        if pid:
+        if pid and self._is_admin(uid):
             lines.append(f'任务/订阅 ID：<code>{self.esc(pid)}</code>')
         lines.append('已提交入库，完成后会自动加入订阅。')
         kb = [[{'text': '📡 查看全部订阅', 'callback_data': 'acct:sub:list'}]]
@@ -3482,7 +3638,7 @@ class AccountUI:
             f'数量：Top {int(added.get("queued") or top)} 张（{mode_txt}）',
         ]
         pid = added.get('playlist_id') or ''
-        if pid:
+        if pid and self._is_admin(uid):
             lines.append(f'订阅 ID：<code>{self.esc(pid)}</code>')
         lines.append('已提交入库，完成后会自动加入订阅。')
         kb = [[{'text': '📡 查看订阅', 'callback_data': 'acct:sub:list'}]]
@@ -3567,7 +3723,7 @@ class AccountUI:
         if not sub_failed and (added.get('static_subscription') or added.get('remote_subscribe_skipped')):
             static_reason = str(added.get('static_subscription_reason') or added.get('remote_subscribe_skipped') or '仅按当前已保存列表周期检查，不会自动拉取远端新增曲目。')
             lines.append('📌 静态订阅（不追新）：' + self.esc(static_reason))
-        if pid:
+        if pid and self._is_admin(uid):
             lines.append(f'ID：<code>{self.esc(pid)}</code>')
         if added.get('track_count'):
             lines.append(f'解析曲目：{self.esc(added.get("track_count"))} 首')
@@ -3578,7 +3734,8 @@ class AccountUI:
             lines.append(f'已提交入库（本次 {self.esc(queued)} 首）。')
         kb = [[{'text': '📡 查看我的/全部订阅', 'callback_data': 'acct:sub:list'}]]
         if subscribe and pid and not sub_failed:
-            kb.insert(0, [{'text': '🔄 立即再次检查入库', 'callback_data': 'acct:sub:check:' + pid[:48]}])
+            cb_ref = self._sub_cb_ref(uid, pid, name)
+            kb.insert(0, [{'text': '🔄 立即再次检查入库', 'callback_data': 'acct:sub:check:' + cb_ref}])
         is_playlist_media = (kind == 'playlist' and added.get('media_kind', 'playlist') == 'playlist')
         sub_plat = str(added.get('platform') or '')
         norm_url = self._normalize_playlist_import_url(target, platform=sub_plat)
@@ -3682,17 +3839,19 @@ class AccountUI:
                 if it.get('last_result'):
                     lines.append(f'   最近：{self.esc(str(it.get("last_result"))[:60])}')
                 pid = str(it.get('playlist_id') or '')
-                if pid and len(pid) <= 46:
-                    short = str(it.get('name') or pid)[:10]
+                if pid:
+                    sub_name = str(it.get('name') or '')
+                    cb_ref = self._sub_cb_ref(uid, pid, sub_name)
+                    short = (sub_name or pid)[:10]
                     toggle_btn = (
-                        {'text': f'▶️ 恢复', 'callback_data': f'acct:sub:resume:{pid}'}
+                        {'text': f'▶️ 恢复', 'callback_data': f'acct:sub:resume:{cb_ref}'}
                         if is_paused else
-                        {'text': f'⏸ 暂停', 'callback_data': f'acct:sub:pause:{pid}'}
+                        {'text': f'⏸ 暂停', 'callback_data': f'acct:sub:pause:{cb_ref}'}
                     )
                     kb.append([
-                        {'text': f'🔄 检查 {short}', 'callback_data': f'acct:sub:check:{pid}'},
+                        {'text': f'🔄 检查 {short}', 'callback_data': f'acct:sub:check:{cb_ref}'},
                         toggle_btn,
-                        {'text': '🗑 取消', 'callback_data': f'acct:sub:del_ask:{pid}'},
+                        {'text': '🗑 取消', 'callback_data': f'acct:sub:del_ask:{cb_ref}'},
                     ])
         if total_pages > 1:
             nav = []

@@ -35,8 +35,11 @@ SYNC_MAX_LIMIT = 500
 RATE_MAX = 60
 RATE_WINDOW = 60.0
 LAST_USED_THROTTLE_SECONDS = 300.0
+MAX_LAST_USED_ENTRIES = 4096
 ARTWORK_TIMEOUT_SECONDS = 8.0
 MAX_ARTWORK_CACHE_ENTRIES = 16384
+ARTWORK_MISS_TTL_SECONDS = 60.0
+MAX_ARTWORK_MISS_ENTRIES = 2048
 TOMBSTONE_RETENTION_SECONDS = 30 * 86400
 
 
@@ -237,6 +240,7 @@ class ListeningStore:
         self._nav_cred_cache = (0.0, None)
         self._artwork_lock = threading.Lock()
         self._artwork_map = collections.OrderedDict()
+        self._artwork_misses = collections.OrderedDict()
         self._catalog_lock = threading.Lock()
         self._catalog_cache = (0.0, None)
         self._schema_lock = threading.Lock()
@@ -306,9 +310,21 @@ class ListeningStore:
             if not row:
                 return None
             acct = db.execute(
-                'SELECT nav_username,plex_username FROM accounts WHERE tg_id=?',
+                'SELECT nav_id,plex_id,nav_username,plex_username FROM accounts WHERE tg_id=?',
                 (row['tg_id'],),
             ).fetchone()
+        if not acct:
+            return None
+        token_uid = str(row['user_id'] or '').strip()
+        nav_id = str(acct['nav_id'] or '').strip()
+        plex_id = str(acct['plex_id'] or '').strip()
+        allowed_uids = set()
+        if nav_id:
+            allowed_uids.add(nav_id)
+        if plex_id:
+            allowed_uids.add('plex_' + plex_id)
+        if not token_uid or token_uid not in allowed_uids:
+            return None
         tg_id = row['tg_id']
         now = self.now()
         last_written = max(
@@ -323,6 +339,14 @@ class ListeningStore:
                 if now - prev >= LAST_USED_THROTTLE_SECONDS:
                     self._last_used_written[tg_id] = now
                     should_write = True
+                    if len(self._last_used_written) > MAX_LAST_USED_ENTRIES:
+                        cutoff = now - LAST_USED_THROTTLE_SECONDS
+                        self._last_used_written = {
+                            k: v for k, v in self._last_used_written.items() if v >= cutoff
+                        }
+                        if len(self._last_used_written) > MAX_LAST_USED_ENTRIES:
+                            newest = sorted(self._last_used_written.items(), key=lambda kv: kv[1], reverse=True)
+                            self._last_used_written = dict(newest[:MAX_LAST_USED_ENTRIES])
             if should_write:
                 try:
                     wdb = sqlite3.connect(str(self.account_db), timeout=0.5)
@@ -334,7 +358,7 @@ class ListeningStore:
                         wdb.close()
                 except sqlite3.Error:
                     pass
-        name = (dict(acct or {}).get('nav_username') or dict(acct or {}).get('plex_username') or '')
+        name = (dict(acct).get('nav_username') or dict(acct).get('plex_username') or '')
         return {
             'tg_id': tg_id,
             'user_id': row['user_id'],
@@ -347,6 +371,7 @@ class ListeningStore:
             return
         cache_key = (str(user_id), _artwork_digest(track_id))
         with self._artwork_lock:
+            self._artwork_misses.pop(cache_key, None)
             self._artwork_map[cache_key] = str(track_id)
             self._artwork_map.move_to_end(cache_key)
             while len(self._artwork_map) > MAX_ARTWORK_CACHE_ENTRIES:
@@ -433,11 +458,18 @@ class ListeningStore:
     def artwork_track(self, user_id, key):
         """Return the user's track id whose sha256 matches the artwork key, else None."""
         cache_key = (str(user_id), str(key))
+        now = self.now()
         with self._artwork_lock:
             cached = self._artwork_map.get(cache_key)
             if cached is not None:
                 self._artwork_map.move_to_end(cache_key)
                 return cached
+            miss_until = self._artwork_misses.get(cache_key)
+            if miss_until is not None:
+                if now < miss_until:
+                    self._artwork_misses.move_to_end(cache_key)
+                    return None
+                self._artwork_misses.pop(cache_key, None)
         with self._open(self.activity_db) as db:
             rows = db.execute(
                 "SELECT DISTINCT COALESCE(NULLIF(track, ''), id) AS t FROM events WHERE uid=? AND kind='play'",
@@ -451,6 +483,12 @@ class ListeningStore:
             self._remember_artwork(user_id, track)
             if _artwork_digest(track) == key:
                 found = track
+        if found is None:
+            with self._artwork_lock:
+                self._artwork_misses[cache_key] = self.now() + ARTWORK_MISS_TTL_SECONDS
+                self._artwork_misses.move_to_end(cache_key)
+                while len(self._artwork_misses) > MAX_ARTWORK_MISS_ENTRIES:
+                    self._artwork_misses.popitem(last=False)
         return found
 
     def _nav_credentials(self):

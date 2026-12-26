@@ -235,7 +235,7 @@ class Gateway:
         return self.native_user(user_id=result['id'])
 
     def native_libraries(self, user_id):
-        with contextlib.closing(sqlite3.connect('file:' + self.config['nav_db'] + '?mode=ro', uri=True)) as db:
+        with contextlib.closing(self._nav_read()) as db:
             ids = self.config.get('signup_library_ids') or [r[0] for r in db.execute('SELECT id FROM library')]
         if not ids:
             raise AccountError('registration_unavailable', '音乐资料库暂不可用，账号已保留，请稍后重新登录。')
@@ -383,7 +383,7 @@ class AccountService:
                 db.execute('ALTER TABLE events ADD COLUMN next_at REAL DEFAULT 0')
             if 'created_at' not in event_cols:
                 db.execute('ALTER TABLE events ADD COLUMN created_at REAL DEFAULT 0')
-        self._write(setup)
+        self._write(setup, immediate=False)
         try:
             self.db_path.chmod(0o600)
         except OSError:
@@ -401,15 +401,17 @@ class AccountService:
             raise
         return db
 
-    def db(self):
-        return DatabaseContext(self._connect())
+    def db(self, immediate=False):
+        return DatabaseContext(self._connect(), immediate=immediate)
 
-    def _write(self, operation):
-        """写事务遇 SQLite 短暂锁竞争时回滚后重试；每次操作本身可安全重放。"""
+    def _write(self, operation, immediate=True):
+        """写事务显式 BEGIN IMMEDIATE，遇 SQLite 短暂锁竞争时回滚后重试；每次操作本身可安全重放。"""
         total = len(DB_BUSY_RETRY_DELAYS) + 1
         for attempt in range(total):
             try:
                 with self.db() as db:
+                    if immediate and not db.in_transaction:
+                        db.execute('BEGIN IMMEDIATE')
                     return operation(db)
             except sqlite3.OperationalError as error:
                 if not _is_db_locked_error(error) or attempt + 1 >= total:
@@ -609,11 +611,15 @@ class AccountService:
             self.record_failure(tg_id, error)
             raise
 
+    @staticmethod
+    def _plex_bound(row):
+        return bool(row.get('plex_id') and row.get('server_token_enc') and (row.get('plex_verified_at') or 0) >= 0)
+
     def plex_start(self, tg_id, email, restart=False):
         email = email.strip()
         if len(email) > 254 or not EMAIL.fullmatch(email):
             raise AccountError('email', '请输入注册 Plex 时使用的完整邮箱，例如 name@example.com。')
-        if self.row(tg_id).get('plex_id') and (self.row(tg_id).get('plex_verified_at') or 0) >= 0:
+        if self._plex_bound(self.row(tg_id)):
             raise AccountError('already_bound', 'Plex 已绑定。/status 查看当前账号。')
         if not restart:
             with self.db() as db:
@@ -628,10 +634,11 @@ class AccountService:
             client = 'MusicOps-TG-' + str(uuid.uuid4())
             pin = self.gateway.pin_start(client)
             expires = time.time() + min(int(pin.get('expiresIn') or 900), 1800)
-            with self.db() as db:
+            def _save_pin(db):
                 db.execute('INSERT OR REPLACE INTO pins(tg_id,email,client,pin_id,code,expires,rejected) VALUES (?,?,?,?,?,?,NULL)',
                            (tg_id, email, client, str(pin['id']), pin['code'], expires))
                 db.execute("DELETE FROM events WHERE tg_id=? AND kind IN ('plex_authorized','plex_bound')", (tg_id,))
+            self._write(_save_pin)
             self.clear_throttle(tg_id)
             url = 'https://app.plex.tv/auth#?' + urllib.parse.urlencode({
                 'clientID': client, 'code': pin['code'], 'context[device][product]': 'MusicOps Telegram',
@@ -670,24 +677,21 @@ class AccountService:
         user = self.gateway.plex_user(token)
         if (user.get('email') or '').casefold() != pin['email'].casefold():
             # 标记该 PIN 已拒绝，终止后台每 20 秒的无效轮询
-            with self.db() as db:
-                db.execute("UPDATE pins SET rejected='plex_email_mismatch' WHERE tg_id=?", (tg_id,))
+            self._write(lambda db: db.execute("UPDATE pins SET rejected='plex_email_mismatch' WHERE tg_id=?", (tg_id,)))
             raise self._rejected_pin_error('plex_email_mismatch')
         if user.get('confirmed') is False:
             raise AccountError('plex_email_unverified', '请先完成 Plex 的邮箱验证，然后返回重试。')
         with self.db() as db:
             claimed = db.execute('SELECT tg_id FROM accounts WHERE plex_id=? AND tg_id<>?', (str(user['id']), tg_id)).fetchone()
         if claimed:
-            with self.db() as db:
-                db.execute("UPDATE pins SET rejected='claimed' WHERE tg_id=?", (tg_id,))
+            self._write(lambda db: db.execute("UPDATE pins SET rejected='claimed' WHERE tg_id=?", (tg_id,)))
             raise self._rejected_pin_error('claimed')
         encrypted = encrypt_token(self.config, 'tg:' + str(tg_id), token)
-        with self.db() as db:
-            db.execute('UPDATE pins SET auth_enc=?,expires=?,rejected=NULL WHERE tg_id=?', (encrypted, time.time() + 86400, tg_id))
+        self._write(lambda db: db.execute('UPDATE pins SET auth_enc=?,expires=?,rejected=NULL WHERE tg_id=?', (encrypted, time.time() + 86400, tg_id)))
         return user, token
 
     def plex_confirm(self, tg_id, confirm=False):
-        if self.row(tg_id).get('plex_id') and (self.row(tg_id).get('plex_verified_at') or 0) >= 0:
+        if self._plex_bound(self.row(tg_id)):
             self.commit_pair(tg_id)
             return self.status(tg_id)
         pin = self.pin(tg_id)
@@ -701,8 +705,7 @@ class AccountService:
                        plex_email=user['email'], plex_auth_enc=encrypt_token(self.config, 'tg:' + str(tg_id), token),
                        server_token_enc=encrypt_token(self.config, 'tg:' + str(tg_id), access), plex_verified_at=time.time(),
                        pair_state='pending', pair_error=None)
-            with self.db() as db:
-                db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,))
+            self._write(lambda db: db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,)))
             self.clear_throttle(tg_id)
             self.commit_pair(tg_id)
             return self.status(tg_id)
@@ -713,11 +716,9 @@ class AccountService:
         if pin.get('invite_at') and time.time() - pin['invite_at'] < 60:
             return {'state': 'invitation_check_pending', 'message': '邀请发送结果正在确认，请稍后检查；当前不会重复发送邮件。'}
         # Journal before sending; on an uncertain response subsequent attempts re-check Plex pending shares.
-        with self.db() as db:
-            db.execute('UPDATE pins SET invite_at=? WHERE tg_id=?', (time.time(), tg_id))
+        self._write(lambda db: db.execute('UPDATE pins SET invite_at=? WHERE tg_id=?', (time.time(), tg_id)))
         invitation = self.gateway.invite(pin['email'], str(user['id']))
-        with self.db() as db:
-            db.execute('UPDATE pins SET invite_json=? WHERE tg_id=?', (json.dumps(invitation), tg_id))
+        self._write(lambda db: db.execute('UPDATE pins SET invite_json=? WHERE tg_id=?', (json.dumps(invitation), tg_id)))
         return {'state': 'invitation_pending', 'email': pin['email'], **invitation}
 
     def pin_url(self, pin):
@@ -753,7 +754,8 @@ class AccountService:
         digest = self._personal_token_hash(token)
         prefix = token[:10] + '…'
         now = time.time()
-        with self.db() as db:
+
+        def _issue(db):
             existing = db.execute('SELECT token_hash FROM api_tokens WHERE tg_id=?', (tg_id,)).fetchone()
             if existing and not rotate:
                 raise AccountError('token_exists', '已有统计 API 令牌，请重新生成或吊销。')
@@ -761,12 +763,14 @@ class AccountService:
                 'INSERT OR REPLACE INTO api_tokens(tg_id,user_id,token_hash,token_prefix,created_at,last_used_at) VALUES (?,?,?,?,?,NULL)',
                 (tg_id, user_id, digest, prefix, now),
             )
-        return {'ok': True, 'token': token, 'rotated': bool(existing), 'prefix': prefix}
+            return bool(existing)
+
+        rotated = self._write(_issue)
+        return {'ok': True, 'token': token, 'rotated': rotated, 'prefix': prefix}
 
     def revoke_personal_token(self, tg_id):
-        with self.db() as db:
-            cur = db.execute('DELETE FROM api_tokens WHERE tg_id=?', (tg_id,))
-        return {'ok': True, 'revoked': cur.rowcount > 0}
+        revoked = self._write(lambda db: db.execute('DELETE FROM api_tokens WHERE tg_id=?', (tg_id,)).rowcount > 0)
+        return {'ok': True, 'revoked': revoked}
 
     def authenticate_personal_token(self, token):
         token = str(token or '').strip()
@@ -774,18 +778,36 @@ class AccountService:
             return None
         digest = self._personal_token_hash(token)
         now = time.time()
-        with self.db() as db:
+
+        def _auth(db):
             row = db.execute('SELECT tg_id, user_id FROM api_tokens WHERE token_hash=?', (digest,)).fetchone()
             if not row:
                 return None
+            acct = db.execute(
+                'SELECT nav_id, plex_id, nav_username, plex_username FROM accounts WHERE tg_id=?',
+                (row['tg_id'],),
+            ).fetchone()
+            if not acct:
+                return None
+            token_uid = str(row['user_id'] or '').strip()
+            nav_id = str(acct['nav_id'] or '').strip()
+            plex_id = str(acct['plex_id'] or '').strip()
+            allowed_uids = set()
+            if nav_id:
+                allowed_uids.add(nav_id)
+            if plex_id:
+                allowed_uids.add('plex_' + plex_id)
+            if not token_uid or token_uid not in allowed_uids:
+                return None
             db.execute('UPDATE api_tokens SET last_used_at=? WHERE tg_id=?', (now, row['tg_id']))
-        acct = self.row(row['tg_id'])
-        return {
-            'tg_id': row['tg_id'],
-            'user_id': row['user_id'],
-            'username': acct.get('nav_username') or acct.get('plex_username') or '',
-            'display_name': acct.get('nav_username') or acct.get('plex_username') or '',
-        }
+            return {
+                'tg_id': row['tg_id'],
+                'user_id': row['user_id'],
+                'username': acct['nav_username'] or acct['plex_username'] or '',
+                'display_name': acct['nav_username'] or acct['plex_username'] or '',
+            }
+
+        return self._write(_auth)
 
     def unbind(self, tg_id, target='all'):
         target = str(target or 'all').strip().lower()
@@ -806,7 +828,7 @@ class AccountService:
         if not removed:
             raise AccountError('not_bound', '当前没有可解绑的对应账号。')
         def _do_unbind_db():
-            with self.db() as db:
+            def _op(db):
                 if target == 'navi':
                     db.execute(
                         'UPDATE accounts SET nav_id=NULL, nav_username=NULL, nav_epoch=NULL, pair_state=NULL, pair_error=NULL WHERE tg_id=?',
@@ -828,7 +850,12 @@ class AccountService:
                     db.execute('DELETE FROM registrations WHERE tg_id=?', (tg_id,))
                 if target == 'all':
                     db.execute('DELETE FROM api_tokens WHERE tg_id=?', (tg_id,))
+                if target in ('navi', 'all') and old_nav_id:
+                    db.execute('DELETE FROM api_tokens WHERE user_id=?', (str(old_nav_id),))
+                if target in ('plex', 'all') and old_plex_id:
+                    db.execute('DELETE FROM api_tokens WHERE user_id=?', ('plex_' + str(old_plex_id),))
                 db.execute("DELETE FROM events WHERE tg_id=? AND kind IN ('binding_complete','plex_authorized')", (tg_id,))
+            self._write(_op)
 
         if old_nav_id:
             with self.integration_lock() as held:
@@ -861,7 +888,7 @@ class AccountService:
             self.patch(tg_id, nav_username=native['user_name'])
             row['nav_username'] = native['user_name']
         nav_ok = bool(native and native.get('library_access', True) and native.get('token_epoch', 0) == (row.get('nav_epoch') or 0))
-        plex_ok = bool(row.get('plex_id') and row.get('server_token_enc') and (row.get('plex_verified_at') or 0) >= 0)
+        plex_ok = self._plex_bound(row)
         if plex_ok and nav_ok and validate and time.time() - (row.get('plex_verified_at') or 0) > 300:
             access = decrypt_token(self.config, 'tg:' + str(tg_id), row['server_token_enc'])
             plex_ok = self.gateway.verify_access(access)
@@ -898,8 +925,7 @@ class AccountService:
             if not held:
                 # Identity verification and song access do not wait for recommendation I/O.
                 if self.status(tg_id)['ready']:
-                    with self.db() as db:
-                        self._enqueue_event(db, tg_id, 'binding_complete')
+                    self._write(lambda db: self._enqueue_event(db, tg_id, 'binding_complete'))
                 return False
             stored = load_bindings(self.config)
             old = stored.get(row['nav_id'])
@@ -917,9 +943,10 @@ class AccountService:
                 if row['nav_id'] in state:
                     state[row['nav_id']]['needs_regeneration'] = True
                     save_state(path, state)
-            with self.db() as db:
+            def _mark_linked(db):
                 db.execute("UPDATE accounts SET pair_state='linked',pair_error=NULL WHERE tg_id=?", (tg_id,))
                 self._enqueue_event(db, tg_id, 'binding_complete')
+            self._write(_mark_linked)
         self.trigger_daily()
         return True
 
@@ -950,8 +977,7 @@ class AccountService:
 
     def trigger_daily(self):
         if self.config.get('trigger_daily', True):
-            with self.db() as db:
-                db.execute("INSERT OR REPLACE INTO jobs VALUES ('daily_requested',?)", (time.time(),))
+            self._write(lambda db: db.execute("INSERT OR REPLACE INTO jobs VALUES ('daily_requested',?)", (time.time(),)))
 
     def start_requested_daily(self):
         if not self.config.get('trigger_daily', True):
@@ -966,9 +992,10 @@ class AccountService:
             return
         result = subprocess.run(['systemctl', 'start', '--no-block', 'navidrome-daily.service'], capture_output=True, timeout=5)
         if result.returncode == 0:
-            with self.db() as db:
+            def _mark_started(db):
                 db.execute("DELETE FROM jobs WHERE key='daily_requested' AND value=?", (row[0],))
                 db.execute("INSERT OR REPLACE INTO jobs VALUES ('daily_last_start',?)", (time.time(),))
+            self._write(_mark_started)
 
     def action(self, tg_id, action, data):
         if action == 'events':
@@ -1003,13 +1030,22 @@ class AccountService:
             event_id = int(data['event_id'])
             self._write(lambda db: db.execute('UPDATE events SET delivered=1 WHERE id=? AND tg_id=?', (event_id, tg_id)))
             return {'acked': True}
-        with self.locks[tg_id % len(self.locks)]:
+        buckets = {tg_id % len(self.locks)}
+        if action == 'admin_users' and isinstance(data, dict) and str(data.get('op') or '').strip().lower() == 'bind':
+            try:
+                _target_tg = int(str(data.get('target_tg_id') or '').strip())
+                if _target_tg > 0:
+                    buckets.add(_target_tg % len(self.locks))
+            except (TypeError, ValueError):
+                pass
+        with contextlib.ExitStack() as _lock_stack:
+            for _bucket in sorted(buckets):
+                _lock_stack.enter_context(self.locks[_bucket])
             from account_extras import ACTIONS, dispatch
             if action in ACTIONS:
                 return dispatch(self, tg_id, action, data)
             if action == 'cancel':
-                with self.db() as db:
-                    db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,))
+                self._write(lambda db: db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,)))
                 return {'cancelled': True}
             if action == 'daily':
                 status = self.status(tg_id)
@@ -1038,8 +1074,10 @@ class AccountService:
             if action == 'plex_confirm':
                 result = self.plex_confirm(tg_id, data.get('confirm') is True)
                 if result.get('state') not in ('authorization_pending',):
-                    with self.db() as db:
-                        db.execute("INSERT INTO events(tg_id,kind,delivered) VALUES (?,'plex_authorized',1) ON CONFLICT(tg_id,kind) DO UPDATE SET delivered=1", (tg_id,))
+                    self._write(lambda db: db.execute(
+                        "INSERT INTO events(tg_id,kind,delivered) VALUES (?,'plex_authorized',1) ON CONFLICT(tg_id,kind) DO UPDATE SET delivered=1",
+                        (tg_id,),
+                    ))
                 return result
             if action == 'status':
                 row = self.row(tg_id)
@@ -1080,10 +1118,9 @@ class AccountService:
     def _check_pending_pin_unlocked(self, tg_id):
         """后台巡检单个待确认 PIN：Plex 网络调用在用户锁外执行，仅状态读写持短锁。"""
         with self.locks[tg_id % len(self.locks)]:
-            with self.db() as db:
-                db.execute('UPDATE pins SET checked_at=? WHERE tg_id=?', (time.time(), tg_id))
+            self._write(lambda db: db.execute('UPDATE pins SET checked_at=? WHERE tg_id=?', (time.time(), tg_id)))
             acct = self.row(tg_id)
-            if acct.get('plex_id') and (acct.get('plex_verified_at') or 0) >= 0:
+            if self._plex_bound(acct):
                 self.commit_pair(tg_id)
                 return self.status(tg_id)
             pin = self.pin(tg_id)
@@ -1109,27 +1146,23 @@ class AccountService:
             if not cur_pin or cur_pin['pin_id'] != pin['pin_id'] or cur_pin['rejected']:
                 return {'state': 'stale'}
             if not email_ok:
-                with self.db() as db:
-                    db.execute("UPDATE pins SET rejected='plex_email_mismatch' WHERE tg_id=?", (tg_id,))
+                self._write(lambda db: db.execute("UPDATE pins SET rejected='plex_email_mismatch' WHERE tg_id=?", (tg_id,)))
                 raise self._rejected_pin_error('plex_email_mismatch')
             if not confirmed_ok:
                 raise AccountError('plex_email_unverified', '请先完成 Plex 的邮箱验证，然后返回重试。')
             with self.db() as db:
                 claimed = db.execute('SELECT tg_id FROM accounts WHERE plex_id=? AND tg_id<>?', (str(user['id']), tg_id)).fetchone()
             if claimed:
-                with self.db() as db:
-                    db.execute("UPDATE pins SET rejected='claimed' WHERE tg_id=?", (tg_id,))
+                self._write(lambda db: db.execute("UPDATE pins SET rejected='claimed' WHERE tg_id=?", (tg_id,)))
                 raise self._rejected_pin_error('claimed')
             encrypted = encrypt_token(self.config, 'tg:' + str(tg_id), token)
-            with self.db() as db:
-                db.execute('UPDATE pins SET auth_enc=?,expires=?,rejected=NULL WHERE tg_id=?', (encrypted, time.time() + 86400, tg_id))
+            self._write(lambda db: db.execute('UPDATE pins SET auth_enc=?,expires=?,rejected=NULL WHERE tg_id=?', (encrypted, time.time() + 86400, tg_id)))
             if access:
                 self.patch(tg_id, plex_id=str(user['id']), plex_username=user.get('username') or user.get('title') or user['email'],
                            plex_email=user['email'], plex_auth_enc=encrypted,
                            server_token_enc=encrypt_token(self.config, 'tg:' + str(tg_id), access), plex_verified_at=time.time(),
                            pair_state='pending', pair_error=None)
-                with self.db() as db:
-                    db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,))
+                self._write(lambda db: db.execute('DELETE FROM pins WHERE tg_id=?', (tg_id,)))
                 self.clear_throttle(tg_id)
                 self.commit_pair(tg_id)
                 return self.status(tg_id)
@@ -1148,11 +1181,9 @@ class AccountService:
             try:
                 result = self._check_pending_pin_unlocked(tg_id)
                 if result.get('state') == 'confirm_invitation':
-                    with self.db() as db:
-                        self._enqueue_event(db, tg_id, 'plex_authorized')
+                    self._write(lambda db, _tg=tg_id: self._enqueue_event(db, _tg, 'plex_authorized'))
                 elif result.get('state') == 'accounts' and result.get('plex', {}).get('bound') and not result.get('ready'):
-                    with self.db() as db:
-                        self._enqueue_event(db, tg_id, 'plex_bound')
+                    self._write(lambda db, _tg=tg_id: self._enqueue_event(db, _tg, 'plex_bound'))
             except Exception as error:
                 LOG.warning('Invitation acceptance check deferred: %s', type(error).__name__)
         with self.db() as db:
@@ -1167,18 +1198,23 @@ class AccountService:
 
 
 class DatabaseContext:
-    def __init__(self, db):
+    def __init__(self, db, immediate=False):
         self.db = db
+        self.immediate = immediate
 
     def __enter__(self):
+        if self.immediate and not self.db.in_transaction:
+            self.db.execute('BEGIN IMMEDIATE')
         return self.db
 
     def __exit__(self, kind, value, trace):
         try:
             if kind:
-                self.db.rollback()
+                if self.db.in_transaction:
+                    self.db.rollback()
             else:
-                self.db.commit()
+                if self.db.in_transaction:
+                    self.db.commit()
         finally:
             self.db.close()
 
@@ -1245,7 +1281,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             pass
 
 

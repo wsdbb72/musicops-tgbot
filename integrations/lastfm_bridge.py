@@ -113,21 +113,38 @@ CREATE TABLE IF NOT EXISTS api_rate(key TEXT PRIMARY KEY, ts REAL NOT NULL);
             if not state_dir:
                 return 0.0
             path = Path(state_dir) / 'lastfm.sqlite'
+        resolved = str(Path(path).resolve())
         db = None
         try:
             db = sqlite3.connect(path, timeout=10, isolation_level=None)
             db.execute('PRAGMA busy_timeout=10000')
-            db.execute('CREATE TABLE IF NOT EXISTS api_rate(key TEXT PRIMARY KEY, ts REAL NOT NULL)')
-            db.execute('BEGIN IMMEDIATE')
-            row = db.execute("SELECT ts FROM api_rate WHERE key='lastfm_api'").fetchone()
-            now = time.time()
-            last = float(row[0]) if row and row[0] is not None else 0.0
-            if last <= 0 or last > now + 1.0:
-                last = 0.0
-            earliest = max(now, last + _API_MIN_INTERVAL, now + max(0.0, float(min_delay or 0.0)))
-            db.execute("INSERT OR REPLACE INTO api_rate(key,ts) VALUES('lastfm_api',?)", (earliest,))
-            db.execute('COMMIT')
-            return max(0.0, earliest - now)
+            if resolved not in _INITIALIZED_DBS:
+                db.execute('CREATE TABLE IF NOT EXISTS api_rate(key TEXT PRIMARY KEY, ts REAL NOT NULL)')
+                with _INIT_LOCK:
+                    _INITIALIZED_DBS.add(resolved)
+            for attempt in range(2):
+                try:
+                    db.execute('BEGIN IMMEDIATE')
+                    row = db.execute("SELECT ts FROM api_rate WHERE key='lastfm_api'").fetchone()
+                    now = time.time()
+                    last = float(row[0]) if row and row[0] is not None else 0.0
+                    if last <= 0 or last > now + 1.0:
+                        last = 0.0
+                    earliest = max(now, last + _API_MIN_INTERVAL, now + max(0.0, float(min_delay or 0.0)))
+                    db.execute("INSERT OR REPLACE INTO api_rate(key,ts) VALUES('lastfm_api',?)", (earliest,))
+                    db.execute('COMMIT')
+                    return max(0.0, earliest - now)
+                except sqlite3.OperationalError as exc:
+                    try:
+                        db.execute('ROLLBACK')
+                    except Exception:
+                        pass
+                    if attempt == 0 and 'no such table' in str(exc).lower():
+                        db.execute('CREATE TABLE IF NOT EXISTS api_rate(key TEXT PRIMARY KEY, ts REAL NOT NULL)')
+                        with _INIT_LOCK:
+                            _INITIALIZED_DBS.add(resolved)
+                        continue
+                    raise
         except Exception as exc:
             if db is not None:
                 try:
@@ -145,16 +162,15 @@ CREATE TABLE IF NOT EXISTS api_rate(key TEXT PRIMARY KEY, ts REAL NOT NULL);
 
     def api(self, method, session=None, **params):
         global _API_LAST_REQUEST
-        # 模块级锁 + 上次请求时间 + lastfm.sqlite 共享时间戳：同时覆盖同进程多实例与跨进程限流。
+        # 模块级锁内仅预占下次允许时间戳，time.sleep 移至锁外执行，避免阻塞并发线程计算配额。
         with _API_RATE_LOCK:
-            local_delay = _API_MIN_INTERVAL - (time.monotonic() - _API_LAST_REQUEST)
-            if local_delay < 0:
-                local_delay = 0.0
+            now_m = time.monotonic()
+            local_delay = max(0.0, _API_MIN_INTERVAL - (now_m - _API_LAST_REQUEST))
             shared_delay = self._reserve_shared_rate_slot(local_delay)
             delay = max(local_delay, shared_delay)
-            if delay > 0:
-                time.sleep(delay)
-            _API_LAST_REQUEST = time.monotonic()
+            _API_LAST_REQUEST = now_m + delay
+        if delay > 0:
+            time.sleep(delay)
         values = {'method': method, 'api_key': self.config['lastfm_api_key'], **params}
         if session:
             values['sk'] = session

@@ -1473,6 +1473,8 @@ def _save_and_enqueue_lines(
             sub_ok = True
         except MusicOpsError as e:
             sub_error = str(e)
+            if not _is_uncertain_network_error(e):
+                _clear_pending_sub_claim('', tg_id, pid=pid)
             logger.warning('创建歌单订阅失败 %s: %s', pid, e)
     pl_display_name = pl.get('name') or save_name
     if pid:
@@ -1713,9 +1715,13 @@ def process_playlist(
             },
             timeout=240,
         )
-    except MusicOpsError:
+    except MusicOpsError as e:
         if plat != 'qishui':
+            if subscribe and not _is_uncertain_network_error(e):
+                _clear_pending_sub_claim(expanded, tg_id)
             raise
+        if subscribe:
+            _clear_pending_sub_claim(expanded, tg_id)
         # 汽水音乐 HTML _ROUTER_DATA 兜底：保存为歌单并触发入库
         fb = _fetch_qishui_fallback(expanded)
         return _save_and_enqueue_lines(
@@ -1748,6 +1754,8 @@ def process_playlist(
             _claim_sub_owner(expanded, playlist_id, tg_id)
         except MusicOpsError as e:
             sub_error = str(e)
+            if not _is_uncertain_network_error(e):
+                _clear_pending_sub_claim(expanded, tg_id, pid=playlist_id)
             logger.warning('同步订阅周期 interval_hours 失败 %s: %s', playlist_id, e)
     enq = {}
     async_enq = False
@@ -2155,11 +2163,16 @@ def process_artist(
         return {'playlist_id': job_id, 'artist_id': subject_id, 'name': display_name or query_value, 'queued': 1, 'subscribed': False}
     claim_ref = f'artist:{raw}'
     _record_pending_sub_claim(claim_ref, tg_id)
-    body = _v1(
-        '/v1/subscriptions',
-        {'artist': raw, 'interval_hours': max(1, min(168, int(interval_hours or 12))), 'include_existing': True},
-        timeout=60,
-    )
+    try:
+        body = _v1(
+            '/v1/subscriptions',
+            {'artist': raw, 'interval_hours': max(1, min(168, int(interval_hours or 12))), 'include_existing': True},
+            timeout=60,
+        )
+    except MusicOpsError as e:
+        if not _is_uncertain_network_error(e):
+            _clear_pending_sub_claim(claim_ref, tg_id)
+        raise
     sub = body.get('subscription') or {}
     pid = sub.get('playlist_id') or ''
     if pid:
@@ -2388,10 +2401,11 @@ def process_apple_chart(region: str, top: int = 25, subscribe: bool = True, tg_i
     albums = fetch_apple_chart_albums(region, top)
     lines = [f"{a['artist']} - {a['album']}" for a in albums]
     name = f'Apple Music {label} 排行榜 Top {len(lines)}'
-    pid = _save_and_enqueue_lines(
+    saved = _save_and_enqueue_lines(
         name, lines, 'applemusic-chart',
         subscribe=False, interval_hours=24, tg_id=tg_id,
     )
+    pid = str((saved.get('playlist_id') if isinstance(saved, dict) else saved) or '')
     sub_id = ''
     if subscribe:
         sub_id = f'applechart-{region}'
@@ -2401,7 +2415,7 @@ def process_apple_chart(region: str, top: int = 25, subscribe: bool = True, tg_i
             for r in rows:
                 if r.get('id') == sub_id:
                     r['top'] = max(int(r.get('top') or 0), top)
-                    r['seen'] = seen
+                    r['seen'] = list(dict.fromkeys(list(r.get('seen') or []) + seen))[-500:]
                     r['last_result'] = f'已入库 Top {len(lines)} 张专辑'
                     return rows
             rows.append({
@@ -2410,7 +2424,7 @@ def process_apple_chart(region: str, top: int = 25, subscribe: bool = True, tg_i
                 'top': top,
                 'interval_hours': 24,
                 'paused': False,
-                'seen': seen,
+                'seen': seen[-500:],
                 'last_result': f'已入库 Top {len(lines)} 张专辑',
             })
             return rows
@@ -2513,9 +2527,10 @@ def check_subscription(playlist_id: str):
             added_n = len(new_lines)
 
         def _update_chart(cur_rows):
+            ordered_keys = [f"{a['artist']} - {a['album']}".lower() for a in albums]
             for r in cur_rows:
                 if r.get('id') == pid:
-                    r['seen'] = list(keys)
+                    r['seen'] = list(dict.fromkeys(list(r.get('seen') or []) + ordered_keys))[-500:]
                     r['last_result'] = f'已检查：新增入队 {added_n} 张'
                     break
             return cur_rows
@@ -2606,6 +2621,64 @@ def _record_pending_sub_claim(url: str, tg_id: int, pid: str = '') -> str:
         logger.warning('写入订阅占位失败 %s: %s', u or pid, e)
         return ''
     return key
+
+
+def _is_uncertain_network_error(err) -> bool:
+    """判断错误是否属于结果不确定的网络超时/断连（此类错误需保留 pending claim 供对账恢复）。"""
+    msg = str(err or '').lower()
+    if any(tok in msg for tok in (
+        '服务不可达', 'timed out', 'timeout', 'connectionreset', 'connection reset',
+        'remotedisconnected', 'broken pipe', 'eof occurred', 'http 502', 'http 503', 'http 504',
+    )):
+        return True
+    return False
+
+
+def _clear_pending_sub_claim(url: str, tg_id: int, pid: str = '') -> None:
+    """确定性失败时清理当前用户在 _pending_claims 中的占位，避免垃圾占位堆积。"""
+    u = str(url or '').strip()
+    pid = str(pid or '').strip()
+    try:
+        uid = int(tg_id or 0)
+    except Exception:
+        uid = 0
+    if (not u and not pid) or uid <= 0:
+        return
+    key = _pending_claim_key(u) if u else ''
+    pid_key = ('pid:' + hashlib.sha1(pid.encode('utf-8')).hexdigest()[:12]) if pid else ''
+
+    def _drop(mapping):
+        if not isinstance(mapping, dict):
+            return mapping
+        pending = mapping.get(PENDING_CLAIM_KEY)
+        if not isinstance(pending, dict):
+            return mapping
+        for k, v in list(pending.items()):
+            if not isinstance(v, dict):
+                continue
+            matched = bool((key and k == key) or (pid_key and k == pid_key) or (pid and str(v.get('playlist_id') or '') == pid))
+            if not matched:
+                continue
+            remaining = [o for o in _normalize_owner_ids(v.get('tg_ids')) if o != uid]
+            per_user_pids = v.get('playlist_ids') if isinstance(v.get('playlist_ids'), dict) else None
+            if isinstance(per_user_pids, dict):
+                per_user_pids.pop(str(uid), None)
+            if remaining:
+                v['tg_ids'] = remaining
+                if isinstance(per_user_pids, dict):
+                    v['playlist_ids'] = per_user_pids
+            else:
+                pending.pop(k, None)
+        if pending:
+            mapping[PENDING_CLAIM_KEY] = pending
+        else:
+            mapping.pop(PENDING_CLAIM_KEY, None)
+        return mapping
+
+    try:
+        _update_json_file(SUB_OWNERS_FILE, dict, _drop)
+    except Exception as e:
+        logger.warning('清理订阅占位失败 %s: %s', u or pid, e)
 
 
 def _claim_sub_owner(url: str, pid: str, tg_id: int) -> None:
@@ -2911,13 +2984,14 @@ def delete_subscription(playlist_id: str, tg_id: int = 0, is_admin: bool = False
             raise MusicOpsError('只能取消你自己的订阅')
         if decision['action'] == 'detached':
             return {'ok': True, 'detached': True, 'remaining_owners': decision['remaining']}
+    owner_drop_uid = 0 if is_admin else uid
     if pid.startswith('mbartist-'):
         _update_json_file(
             ARTIST_MB_SUBS_FILE,
             list,
             lambda rows: [r for r in rows if r.get('id') != pid],
         )
-        _remove_sub_owner(pid)
+        _remove_sub_owner(pid, owner_drop_uid)
         return {'ok': True}
     if pid.startswith('album-'):
         _update_json_file(
@@ -2925,7 +2999,7 @@ def delete_subscription(playlist_id: str, tg_id: int = 0, is_admin: bool = False
             list,
             lambda rows: [r for r in rows if r.get('id') != pid],
         )
-        _remove_sub_owner(pid)
+        _remove_sub_owner(pid, owner_drop_uid)
         return {'ok': True}
     if pid.startswith('applechart-'):
         _update_json_file(
@@ -2933,10 +3007,10 @@ def delete_subscription(playlist_id: str, tg_id: int = 0, is_admin: bool = False
             list,
             lambda rows: [r for r in rows if r.get('id') != pid],
         )
-        _remove_sub_owner(pid)
+        _remove_sub_owner(pid, owner_drop_uid)
         return {'ok': True}
     res = _v1('/v1/subscriptions/delete', {'playlist_id': pid}, timeout=30)
-    _remove_sub_owner(pid)
+    _remove_sub_owner(pid, owner_drop_uid)
     return res
 
 
@@ -2944,8 +3018,12 @@ def pause_subscription(playlist_id: str, paused: bool = True, tg_id: int = 0, is
     """暂停或恢复订阅（统一支持 MusicOps 远端订阅与本地歌手/专辑/排行榜订阅）。"""
     pid = str(playlist_id).strip()
     uid = int(tg_id or 0)
-    if uid > 0 and not is_admin and not can_manage_sub(uid, pid, is_admin=False):
-        raise MusicOpsError('只能操作你自己的订阅')
+    if uid > 0 and not is_admin:
+        owners = _normalize_owner_ids(_load_sub_owners().get(pid))
+        if uid not in owners:
+            raise MusicOpsError('只能操作你自己的订阅')
+        if len(owners) > 1:
+            raise MusicOpsError('该订阅由多位用户共享，为避免影响他人，仅管理员可全局暂停/恢复；如需退出请直接取消你自己的订阅。')
     paused_flag = bool(paused)
     status_note = '已暂停' if paused_flag else '已恢复'
     local_map = (
@@ -3518,7 +3596,7 @@ def qobuz_direct_search(query: str, limit: int = 6) -> list:
 
 def get_apple_music_wrapper_status():
     """查询 Apple Music Wrapper / ALAC 与 Cookie 当前状态。"""
-    return _v1('/api/applemusic/wrapper/status')
+    return _v1('/api/applemusic/wrapper/status', timeout=15)
 
 
 def start_apple_music_wrapper_login(email='', password='', prefer_sms=True, use_saved=False):
@@ -3582,9 +3660,73 @@ def refresh_apple_music_cookies(content, fmt='auto'):
     })
 
 
+class _SpooledMultipartBody:
+    """流式 multipart/form-data 请求体（基于 SpooledTemporaryFile，大 APK 落盘零双倍内存）。"""
+
+    _CHUNK_SIZE = 65536
+    _SMALL_PREVIEW_LIMIT = 65536
+
+    def __init__(self, spooled, total_length: int):
+        self._file = spooled
+        self._length = int(total_length)
+        self._closed = False
+        self._small_preview = None
+
+    def __len__(self) -> int:
+        return self._length
+
+    def read(self, size: int = -1) -> bytes:
+        if self._closed:
+            return b''
+        return self._file.read(size)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._file.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._file.tell()
+
+    def __contains__(self, item) -> bool:
+        if not isinstance(item, (bytes, bytearray, memoryview)):
+            return False
+        needle = bytes(item)
+        if self._small_preview is not None:
+            return needle in self._small_preview
+        if self._closed:
+            return False
+        pos = self._file.tell()
+        try:
+            self._file.seek(0)
+            overlap = max(0, len(needle) - 1)
+            prev = b''
+            while True:
+                chunk = self._file.read(self._CHUNK_SIZE)
+                if not chunk:
+                    return False
+                buf = prev + chunk
+                if needle in buf:
+                    return True
+                prev = buf[-overlap:] if overlap else b''
+        finally:
+            self._file.seek(pos)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        try:
+            if self._length <= self._SMALL_PREVIEW_LIMIT:
+                self._file.seek(0)
+                self._small_preview = self._file.read()
+        except Exception:
+            pass
+        try:
+            self._file.close()
+        finally:
+            self._closed = True
+
+
 def upload_apple_music_wrapper_apk(filename, file_bytes):
-    """上传 Apple Music Wrapper APK（multipart/form-data，字段名 file）。"""
-    raw_bytes = bytes(file_bytes or b'')
+    """上传 Apple Music Wrapper APK（multipart/form-data，字段名 file；流式分块避免双倍内存）。"""
     safe_name = os.path.basename(str(filename or 'wrapper.apk')).replace('\r', '').replace('\n', '').replace('"', '_') or 'wrapper.apk'
     boundary = '----MusicOpsBoundary' + uuid.uuid4().hex
     head = (
@@ -3593,36 +3735,61 @@ def upload_apple_music_wrapper_apk(filename, file_bytes):
         'Content-Type: application/vnd.android.package-archive\r\n\r\n'
     ).encode('utf-8')
     tail = f'\r\n--{boundary}--\r\n'.encode('ascii')
-    body_bytes = head + raw_bytes + tail
-    headers = {
-        'Authorization': _auth(),
-        'Accept': 'application/json',
-        'Content-Type': f'multipart/form-data; boundary={boundary}',
-        'Content-Length': str(len(body_bytes)),
-    }
-    req = urllib.request.Request(
-        _resolve_base_url() + '/api/applemusic/wrapper/apk',
-        data=body_bytes,
-        headers=headers,
-        method='POST',
-    )
+
+    spooled = tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode='w+b')
+    body_stream = None
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            raw = resp.read().decode('utf-8', 'replace')
-            body = json.loads(raw) if raw.strip() else {}
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode('utf-8', 'replace')
+        total_len = spooled.write(head)
+        if hasattr(file_bytes, 'read'):
+            while True:
+                chunk = file_bytes.read(65536)
+                if not chunk:
+                    break
+                total_len += spooled.write(chunk)
+        elif file_bytes:
+            mv = memoryview(file_bytes)
+            for offset in range(0, len(mv), 65536):
+                total_len += spooled.write(mv[offset:offset + 65536])
+        total_len += spooled.write(tail)
+        spooled.seek(0)
+        body_stream = _SpooledMultipartBody(spooled, total_len)
+        headers = {
+            'Authorization': _auth(),
+            'Accept': 'application/json',
+            'Content-Type': f'multipart/form-data; boundary={boundary}',
+            'Content-Length': str(total_len),
+        }
+        req = urllib.request.Request(
+            _resolve_base_url() + '/api/applemusic/wrapper/apk',
+            data=body_stream,
+            headers=headers,
+            method='POST',
+        )
         try:
-            body = json.loads(raw)
-            msg = body.get('error') or body.get('message') or body.get('code') or f'HTTP {e.code}'
-        except Exception:
-            msg = f'HTTP {e.code}'
-        raise MusicOpsError(f'MusicOps 返回错误：{msg}')
-    except Exception as e:
-        raise MusicOpsError(f'MusicOps 服务不可达：{e}')
-    if isinstance(body, dict) and body.get('ok') is False:
-        raise MusicOpsError(body.get('error') or body.get('message') or body.get('code') or 'MusicOps 返回失败')
-    return body
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                raw = resp.read().decode('utf-8', 'replace')
+                body = json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode('utf-8', 'replace')
+            try:
+                body = json.loads(raw)
+                msg = body.get('error') or body.get('message') or body.get('code') or f'HTTP {e.code}'
+            except Exception:
+                msg = f'HTTP {e.code}'
+            raise MusicOpsError(f'MusicOps 返回错误：{msg}')
+        except Exception as e:
+            raise MusicOpsError(f'MusicOps 服务不可达：{e}')
+        if isinstance(body, dict) and body.get('ok') is False:
+            raise MusicOpsError(body.get('error') or body.get('message') or body.get('code') or 'MusicOps 返回失败')
+        return body
+    finally:
+        if body_stream is not None:
+            body_stream.close()
+        else:
+            try:
+                spooled.close()
+            except Exception:
+                pass
 
 
 def _read_tg_bot_token() -> str:

@@ -14,6 +14,7 @@
 """
 from contextlib import closing, contextmanager
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -912,20 +913,26 @@ def pick(songs, title, artist, album='', duration=None):
     return ranked[0][5]
 
 
-def search_one(client, track):
+def search_one(client, track, raise_on_error=False):
     title, artist = track['title'], track.get('artist', '')
     album, duration = track.get('album', ''), track.get('duration')
     first = artist.split(' / ')[0].strip()
     queries = ('%s %s' % (title, first), title) if first else (title,)
+    last_error = None
+    succeeded = False
     for query in queries:
         try:
             result = client.call('search3', query=query, songCount=20, artistCount=0, albumCount=0)
-        except Exception:
+            succeeded = True
+        except Exception as err:
+            last_error = err
             continue
         songs = (result.get('searchResult3') or {}).get('song') or []
         hit = pick(songs, title, artist, album=album, duration=duration)
         if hit:
             return hit
+    if raise_on_error and not succeeded and last_error is not None:
+        raise last_error
     return None
 
 
@@ -1159,16 +1166,49 @@ def _fallback_search_tracks(client, tracks, *, max_tracks=MAX_SEARCH3_FALLBACK_T
     deadline = time.monotonic() + SEARCH3_FALLBACK_BUDGET_SECONDS
     results = [None] * len(items)
     consecutive_errors = 0
-    for idx, track in enumerate(items):
-        if time.monotonic() >= deadline:
-            raise AccountError('temp_unavailable', '批量检索超出时间预算，请稍后重试。')
-        try:
-            results[idx] = search_one(client, track)
-            consecutive_errors = 0
-        except Exception:
-            consecutive_errors += 1
-            if consecutive_errors >= SEARCH3_MAX_CONSECUTIVE_ERRORS:
-                raise AccountError('temp_unavailable', 'Navidrome 检索连续超时，已熔断本轮同步，请稍后重试。')
+    try:
+        supports_raise = 'raise_on_error' in inspect.signature(search_one).parameters
+    except (TypeError, ValueError):
+        supports_raise = False
+    has_timeout = hasattr(client, 'timeout')
+    has_attempts = hasattr(client, 'read_attempts')
+    old_timeout = getattr(client, 'timeout', None) if has_timeout else None
+    old_attempts = getattr(client, 'read_attempts', None) if has_attempts else None
+    try:
+        if has_timeout:
+            try:
+                client.timeout = min(float(old_timeout or 90), 15.0)
+            except Exception:
+                pass
+        if has_attempts:
+            try:
+                client.read_attempts = 1
+            except Exception:
+                pass
+        for idx, track in enumerate(items):
+            if time.monotonic() >= deadline:
+                raise AccountError('temp_unavailable', '批量检索超出时间预算，请稍后重试。')
+            try:
+                if supports_raise:
+                    results[idx] = search_one(client, track, raise_on_error=True)
+                else:
+                    results[idx] = search_one(client, track)
+                consecutive_errors = 0
+            except Exception:
+                consecutive_errors += 1
+                if consecutive_errors >= SEARCH3_MAX_CONSECUTIVE_ERRORS:
+                    raise AccountError('temp_unavailable', 'Navidrome 检索连续超时，已熔断本轮同步，请稍后重试。')
+    finally:
+        if has_timeout:
+            try:
+                client.timeout = old_timeout
+            except Exception:
+                pass
+        if has_attempts:
+            try:
+                client.read_attempts = old_attempts
+            except Exception:
+                pass
     return results
 
 
@@ -1197,9 +1237,9 @@ def _match_tracks_with_index(client, local_index, tracks, service=None, uid=None
 
 
 def client_for(service, uid):
-    """用该用户自己的 Navidrome 凭据建 Subsonic 客户端（密码在库内可逆加密，仅内存解密）。"""
-    from daily import Client, accounts
-    user = next((u for u in accounts(service.config) if u[0] == uid), None)
+    """用该用户自己的 Navidrome 凭据建 Subsonic 客户端（仅按单用户解密，避免全服遍历解密）。"""
+    from daily import Client, account_for
+    user = account_for(service.config, uid)
     if not user:
         raise AccountError('credential', '没有找到你的 Navidrome 账号，请重新 /login navi。')
     return Client(service.config.get('nav_url', 'http://127.0.0.1:4533'), user[1], user[2])
@@ -1933,14 +1973,17 @@ def _load_nav_playlist_via_db(service, uid, nav_pl_id='', name=''):
         return None
 
 
-def _sync_single_subscription(service, record):
+def _sync_single_subscription(service, record, prefetched_playlist=None):
     """增量同步单个已登记的订阅歌单到该用户的 Navidrome 私有歌单。"""
     nav_uid = str(record.get('nav_uid') or '').strip()
     url = str(record.get('url') or '').strip()
     if not nav_uid or not url:
         return {'status': 'skipped', 'reason': 'missing_uid_or_url', 'added': 0}
 
-    _, _, playlist = _fetch_remote_playlist(url)
+    if prefetched_playlist is not None:
+        playlist = prefetched_playlist
+    else:
+        _, _, playlist = _fetch_remote_playlist(url)
     if not playlist or not playlist.get('tracks'):
         return {'status': 'fetch_failed', 'reason': 'empty_remote', 'added': 0}
 
@@ -2289,45 +2332,102 @@ def _integration_lock(state_dir, wait_seconds: float = 0.0):
 
 
 def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None, lock_wait_seconds: float = 0.0):
-    """同步所有（或指定用户/订阅 ID 的）已登记订阅歌单到对应用户的 Navidrome 私有歌单。"""
+    """同步所有（或指定用户/订阅 ID 的）已登记订阅歌单到对应用户的 Navidrome 私有歌单。
+
+    远端歌单网络拉取在 integration.lock 之外执行，仅在写 Navidrome 与状态文件时短时持锁，
+    避免慢网/大歌单拉取长时间阻塞解绑/配对/其他同步任务。
+    """
     state_dir = (getattr(service, 'config', None) or {}).get('state_dir')
     sync_path = sub_sync_store_path(service)
     lock_root = state_dir or str(sync_path.parent)
-    with _integration_lock(lock_root, wait_seconds=lock_wait_seconds) as acquired:
-        if not acquired:
-            logger.info('integration.lock 已被其他任务占用，跳过本轮订阅歌单同步')
-            return {
-                'checked': 0,
-                'updated': 0,
-                'total_added': 0,
-                'errors': 0,
-                'skipped': True,
-                'reason': 'busy',
-                'details': [],
-            }
-        with _locked_store(sync_path):
-            store = _read_store_unlocked(sync_path)
-        items = store.get('items') if isinstance(store.get('items'), dict) else {}
-        targets = []
-        for key, rec in items.items():
-            if not isinstance(rec, dict):
-                continue
-            if only_tg_id is not None and int(rec.get('tg_id') or 0) != int(only_tg_id):
-                continue
-            if only_playlist_id and str(rec.get('playlist_id') or '').strip() != str(only_playlist_id).strip():
-                continue
-            targets.append((key, dict(rec)))
+    with _locked_store(sync_path):
+        store = _read_store_unlocked(sync_path)
+    items = store.get('items') if isinstance(store.get('items'), dict) else {}
+    targets = []
+    for key, rec in items.items():
+        if not isinstance(rec, dict):
+            continue
+        if only_tg_id is not None and int(rec.get('tg_id') or 0) != int(only_tg_id):
+            continue
+        if only_playlist_id and str(rec.get('playlist_id') or '').strip() != str(only_playlist_id).strip():
+            continue
+        targets.append((key, dict(rec)))
 
-        summary = {'checked': 0, 'updated': 0, 'total_added': 0, 'errors': 0, 'details': []}
-        for key, rec in targets:
-            summary['checked'] += 1
+    if not targets:
+        with _integration_lock(lock_root, wait_seconds=lock_wait_seconds) as acquired:
+            if not acquired:
+                logger.info('integration.lock 已被其他任务占用，跳过本轮订阅歌单同步')
+                return {
+                    'checked': 0,
+                    'updated': 0,
+                    'total_added': 0,
+                    'errors': 0,
+                    'skipped': True,
+                    'reason': 'busy',
+                    'details': [],
+                }
+        return {'checked': 0, 'updated': 0, 'total_added': 0, 'errors': 0, 'details': []}
+
+    try:
+        supports_prefetch = 'prefetched_playlist' in inspect.signature(_sync_single_subscription).parameters
+    except (TypeError, ValueError):
+        supports_prefetch = False
+
+    summary = {'checked': 0, 'updated': 0, 'total_added': 0, 'errors': 0, 'details': []}
+    for key, rec in targets:
+        prefetched = None
+        prefetch_failed = False
+        if supports_prefetch and str(rec.get('nav_uid') or '').strip() and str(rec.get('url') or '').strip():
             try:
-                res = _sync_single_subscription(service, rec)
+                _, _, prefetched = _fetch_remote_playlist(str(rec.get('url') or '').strip())
             except Exception as err:
-                logger.warning('订阅歌单增量同步失败 %s: %s', key, err)
+                logger.warning('订阅歌单远端拉取失败 %s: %s', key, err)
+                summary['checked'] += 1
                 summary['errors'] += 1
                 summary['details'].append({'key': key, 'status': 'error', 'error': str(err)[:160]})
                 continue
+            if not prefetched or not prefetched.get('tracks'):
+                prefetch_failed = True
+
+        with _integration_lock(lock_root, wait_seconds=lock_wait_seconds) as acquired:
+            if not acquired:
+                logger.info('integration.lock 已被其他任务占用，跳过本轮订阅歌单同步')
+                if summary['checked'] == 0:
+                    return {
+                        'checked': 0,
+                        'updated': 0,
+                        'total_added': 0,
+                        'errors': 0,
+                        'skipped': True,
+                        'reason': 'busy',
+                        'details': [],
+                    }
+                summary['skipped'] = True
+                summary['reason'] = 'busy'
+                return summary
+
+            with _locked_store(sync_path):
+                latest_check = _read_store_unlocked(sync_path)
+                latest_check_items = latest_check.get('items')
+                still_registered = isinstance(latest_check_items, dict) and isinstance(latest_check_items.get(key), dict)
+            if not still_registered:
+                logger.info('订阅歌单 %s 在拉取期间已被取消同步，跳过写入', key)
+                continue
+
+            summary['checked'] += 1
+            if prefetch_failed:
+                res = {'status': 'fetch_failed', 'reason': 'empty_remote', 'added': 0}
+            else:
+                try:
+                    if supports_prefetch:
+                        res = _sync_single_subscription(service, rec, prefetched_playlist=prefetched)
+                    else:
+                        res = _sync_single_subscription(service, rec)
+                except Exception as err:
+                    logger.warning('订阅歌单增量同步失败 %s: %s', key, err)
+                    summary['errors'] += 1
+                    summary['details'].append({'key': key, 'status': 'error', 'error': str(err)[:160]})
+                    continue
 
             now = time.time()
             old_nav_pl_id = str(rec.get('nav_pl_id') or '')
@@ -2373,7 +2473,7 @@ def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None, l
                         if isinstance(cur, dict) and cur.get('backfill_once'):
                             latest_items.pop(key, None)
                             _write_store_atomic_unlocked(sync_path, latest)
-        return summary
+    return summary
 
 
 def parse_stage(service, uid, url):
@@ -2617,7 +2717,7 @@ def _tracks_to_lines(tracks) -> list:
     return lines
 
 
-def apply_stage(service, uid, key, mode, skip_auto_fill=False):
+def apply_stage(service, uid, key, mode, skip_auto_fill=False, tg=None):
     """按用户选择写入。mode=overwrite 覆盖原歌单，mode=new 新建。超过 200 首分批写入避免超时。"""
     key = str(key or '')
     uid_str = str(uid)
@@ -2778,22 +2878,39 @@ def apply_stage(service, uid, key, mode, skip_auto_fill=False):
                 auto_queued = len(lines)
                 fill_url = str(latest_pending.get('url') or '').strip()
                 if fill_url and not latest_pending.get('backfill_registered'):
-                    try:
-                        register_sync_stage(
-                            service, uid, uid, fill_url,
-                            playlist_id=str(latest_pending.get('playlist_id') or ''),
-                            name=name,
-                            nav_pl_id=new_id,
-                            backfill_once=True,
-                        )
-                        with _locked_store(path):
-                            cur_store = _read_store_unlocked(path)
-                            p_item = (cur_store.get('_pending') or {}).get(skey)
-                            if isinstance(p_item, dict):
-                                p_item['backfill_registered'] = True
-                                _write_store_atomic_unlocked(path, cur_store)
-                    except Exception as err:
-                        logger.warning('登记后台自动回填失败 %s: %s', skey, err)
+                    sync_tg = tg
+                    if sync_tg is None and hasattr(service, 'db'):
+                        try:
+                            with service.db() as _db:
+                                _r = _db.execute('SELECT tg_id FROM accounts WHERE nav_id=?', (uid_str,)).fetchone()
+                                if _r:
+                                    sync_tg = _r[0]
+                        except Exception:
+                            sync_tg = None
+                    if sync_tg is None:
+                        try:
+                            sync_tg = int(uid)
+                        except (TypeError, ValueError):
+                            sync_tg = None
+                    if sync_tg is not None:
+                        try:
+                            register_sync_stage(
+                                service, sync_tg, uid, fill_url,
+                                playlist_id=str(latest_pending.get('playlist_id') or ''),
+                                name=name,
+                                nav_pl_id=new_id,
+                                backfill_once=True,
+                            )
+                            with _locked_store(path):
+                                cur_store = _read_store_unlocked(path)
+                                p_item = (cur_store.get('_pending') or {}).get(skey)
+                                if isinstance(p_item, dict):
+                                    p_item['backfill_registered'] = True
+                                    _write_store_atomic_unlocked(path, cur_store)
+                        except Exception as err:
+                            logger.warning('登记后台自动回填失败 %s: %s', skey, err)
+                    else:
+                        logger.warning('缺少有效 tg_id，跳过登记后台自动回填 %s (uid=%s)', skey, uid)
 
                 def _bg_fill(pl_name=name, track_lines=lines, store_p=path, pending_key=skey, fill_uid=uid):
                     try:
@@ -3220,7 +3337,7 @@ def handle(service, tg, data):
         return finalize_stage(service, uid, str(data.get('key', '')))
     if stage == 'apply':
         mode = 'overwrite' if str(data.get('mode')) in ('over', 'overwrite') else 'new'
-        return apply_stage(service, uid, str(data.get('key', '')), mode, skip_auto_fill=bool(data.get('skip_auto_fill')))
+        return apply_stage(service, uid, str(data.get('key', '')), mode, skip_auto_fill=bool(data.get('skip_auto_fill')), tg=tg)
     if stage == 'ingest':
         return ingest_stage(service, uid, str(data.get('key', '')))
     if stage == 'merge':

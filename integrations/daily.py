@@ -117,9 +117,10 @@ class Client:
         'getTopSongs', 'getSimilarSongs', 'getSimilarSongs2', 'getUser',
     })
 
-    def __init__(self, base, username, password):
+    def __init__(self, base, username, password, timeout=90, read_attempts=4):
         self.base, self.username, self.password = base.rstrip('/'), username, password
-        self.timeout = 90
+        self.timeout = timeout
+        self.read_attempts = max(1, int(read_attempts or 1))
 
     def call(self, method, **params):
         salt = secrets.token_hex(12)
@@ -128,7 +129,7 @@ class Client:
         data = urllib.parse.urlencode(query, doseq=True).encode()
         # Keep authentication and song selections out of HTTP access-log query strings.
         req = urllib.request.Request(self.base + '/rest/' + method + '.view', data=data)
-        attempts = 4 if method in self.READ_METHODS else 1
+        attempts = max(1, int(getattr(self, 'read_attempts', 4))) if method in self.READ_METHODS else 1
         for attempt in range(attempts):
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as response:
@@ -290,31 +291,46 @@ class LastFM:
             request = urllib.request.Request('https://ws.audioscrobbler.com/2.0/?' +
                 urllib.parse.urlencode({**query, 'api_key': self.key}),
                 headers={'User-Agent': 'MusicOps-Navidrome-Daily/0.1'})
-            try:
-                with urllib.request.urlopen(request, timeout=25) as response:
-                    data = json.load(response)
-            except urllib.error.HTTPError as exc:
-                parsed = None
+            for attempt in range(2):
                 try:
-                    raw = exc.read(1024 * 1024)
-                    if raw:
-                        body = json.loads(raw.decode('utf-8', 'replace'))
-                        if isinstance(body, dict) and 'error' in body:
-                            parsed = body
-                except Exception:
+                    with urllib.request.urlopen(request, timeout=25) as response:
+                        data = json.load(response)
+                    break
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 429:
+                        retry_after = 1.0
+                        try:
+                            hdr = exc.headers.get('Retry-After') if exc.headers else None
+                            if hdr is not None:
+                                retry_after = max(0.2, min(float(str(hdr).strip()), 5.0))
+                        except (TypeError, ValueError):
+                            retry_after = 1.0
+                        if attempt == 0:
+                            time.sleep(retry_after)
+                            continue
+                        raise RuntimeError('Last.fm API rate limited (HTTP 429)') from exc
                     parsed = None
-                if parsed is not None:
-                    data = parsed
-                elif exc.code in (403, 404, 429):
-                    data = {'_missing': True}
-                else:
+                    try:
+                        raw = exc.read(1024 * 1024)
+                        if raw:
+                            body = json.loads(raw.decode('utf-8', 'replace'))
+                            if isinstance(body, dict) and 'error' in body:
+                                parsed = body
+                    except Exception:
+                        parsed = None
+                    if parsed is not None:
+                        data = parsed
+                        break
+                    if exc.code == 404:
+                        data = {'_missing': True}
+                        break
                     raise
             err_code = data.get('error')
             try:
                 err_num = int(err_code) if err_code is not None else None
             except (ValueError, TypeError):
                 err_num = None
-            if err_num in (6, 7, 33):
+            if err_num in (6, 7):
                 data = {'_missing': True}
             elif err_code:
                 raise RuntimeError('Last.fm API unavailable')

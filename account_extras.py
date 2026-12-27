@@ -195,18 +195,42 @@ def dispatch(service, tg, action, data):
                 return {'added': res, 'kind': 'album', 'subscribe': sub}
             if op == 'add_chart':
                 region = str(data.get('region', '')).strip().lower()
+                chart_kind = str(data.get('chart_kind', 'albums')).strip().lower()
+                sub = bool(data.get('subscribe', True))
+                if region in ('netease', 'netease_hot', 'hot', '热歌榜') or chart_kind in ('netease', 'netease_hot', 'hot'):
+                    res = _call_bridge(
+                        musicops_bridge.process_netease_hot_chart,
+                        subscribe=sub,
+                        complete_album=bool(data.get('complete_album', True)),
+                        tg_id=tg,
+                        config=cfg,
+                    )
+                    if sub and res.get('playlist_id'):
+                        _call_bridge(musicops_bridge.record_sub_owner, res['playlist_id'], tg, config=cfg)
+                    return {'added': res, 'kind': 'hot_chart', 'subscribe': sub}
                 try:
                     top = int(data.get('top', 25) or 25)
                 except (TypeError, ValueError):
                     top = 25
-                sub = bool(data.get('subscribe', True))
                 res = _call_bridge(
                     musicops_bridge.process_apple_chart,
-                    region, top=top, subscribe=sub, tg_id=tg, config=cfg,
+                    region, top=top, subscribe=sub, tg_id=tg, chart_kind=chart_kind, config=cfg,
                 )
                 if sub and res.get('playlist_id'):
                     _call_bridge(musicops_bridge.record_sub_owner, res['playlist_id'], tg, config=cfg)
                 return {'added': res, 'kind': 'chart', 'subscribe': sub}
+            if op == 'add_hot_chart':
+                sub = bool(data.get('subscribe', True))
+                res = _call_bridge(
+                    musicops_bridge.process_netease_hot_chart,
+                    subscribe=sub,
+                    complete_album=bool(data.get('complete_album', True)),
+                    tg_id=tg,
+                    config=cfg,
+                )
+                if sub and res.get('playlist_id'):
+                    _call_bridge(musicops_bridge.record_sub_owner, res['playlist_id'], tg, config=cfg)
+                return {'added': res, 'kind': 'hot_chart', 'subscribe': sub}
             if op == 'check':
                 pid = str(data.get('playlist_id', '')).strip()
                 if not pid:

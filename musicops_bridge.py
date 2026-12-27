@@ -60,6 +60,7 @@ ALLOWED_MUSIC_HOSTS = (
     'music.apple.com',
     'itunes.apple.com',
     'rss.applemarketingtools.com',
+    'rss.marketingtools.apple.com',
     'open.spotify.com',
     'spotify.com',
     'spotify.link',
@@ -786,6 +787,119 @@ def fetch_apple_chart_albums(region: str, limit: int = 25):
     return out
 
 
+def _apple_album_lookup_id_from_song_url(url: str) -> str:
+    """从 Apple Music 歌曲/专辑 URL 中提取路径末尾的数字 ID（榜单歌曲 URL 通常指向所属专辑）。"""
+    raw = str(url or '').strip()
+    if not raw:
+        return ''
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        path = parsed.path or ''
+    except Exception:
+        path = raw.split('?', 1)[0]
+    m = re.search(r'/(?:album|song)/[^/]+/(\d+)(?:/|$)', path)
+    if not m:
+        m = re.search(r'/(\d{4,})(?:/|$)', path)
+    return m.group(1) if m else ''
+
+
+def _apple_itunes_lookup_collections(ids, region: str):
+    """批量调用 iTunes Lookup，返回 (外部ID->专辑ID 映射, 专辑ID->{album, artist} 信息)。"""
+    id_to_cid = {}
+    collections = {}
+    uniq = list(dict.fromkeys([str(x).strip() for x in (ids or []) if str(x).strip()]))
+    for start in range(0, len(uniq), 150):
+        chunk = uniq[start:start + 150]
+        params = urllib.parse.urlencode({
+            'id': ','.join(chunk),
+            'country': region.upper(),
+            'limit': 200,
+        })
+        url = 'https://itunes.apple.com/lookup?' + params
+        try:
+            with _safe_urlopen(
+                url,
+                headers={'User-Agent': UA},
+                timeout=20,
+                allowed_hosts=('itunes.apple.com',),
+            ) as resp:
+                data = json.loads(resp.read().decode('utf-8', 'replace'))
+        except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError, ValueError) as e:
+            raise MusicOpsError(f'Apple Music 排行榜拉取失败：{e}')
+        for row in (data.get('results') if isinstance(data, dict) else []) or []:
+            if not isinstance(row, dict):
+                continue
+            cid = str(row.get('collectionId') or '').strip()
+            if not cid:
+                continue
+            rid = str(row.get('trackId') or cid).strip()
+            if rid:
+                id_to_cid[rid] = cid
+            album = str(row.get('collectionName') or row.get('name') or '').strip()
+            artist = str(row.get('artistName') or '').strip()
+            if not album:
+                continue
+            if row.get('wrapperType') == 'collection' or cid not in collections:
+                collections[cid] = {'album': album, 'artist': artist}
+    return id_to_cid, collections
+
+
+def fetch_apple_chart_song_albums(region: str = 'us', top: int = 50):
+    """拉取 Apple Music 指定区域「热门歌曲所属专辑」榜并反查精确专辑名，按专辑 ID 去重。"""
+    region = str(region or '').strip().lower()
+    if region not in APPLE_CHART_REGIONS:
+        raise MusicOpsError('目前仅支持美区（us）与日区（jp）排行榜')
+    try:
+        top = int(top)
+    except (TypeError, ValueError):
+        top = 50
+    top = max(5, min(top, 100))
+    url = f'https://rss.marketingtools.apple.com/api/v2/{region}/music/most-played/{top}/songs.json'
+    try:
+        with _safe_urlopen(
+            url,
+            headers={'User-Agent': UA},
+            timeout=20,
+            allowed_hosts=('rss.marketingtools.apple.com',),
+        ) as resp:
+            data = json.loads(resp.read().decode('utf-8', 'replace'))
+    except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError, ValueError) as e:
+        raise MusicOpsError(f'Apple Music 排行榜拉取失败：{e}')
+    feed = data.get('feed') if isinstance(data, dict) else {}
+    results = (feed or {}).get('results') if isinstance(feed, dict) else []
+    lookup_ids = []
+    for it in (results or []):
+        if not isinstance(it, dict):
+            continue
+        raw_id = _apple_album_lookup_id_from_song_url(it.get('url'))
+        if not raw_id:
+            m = re.search(r'(\d{4,})', str(it.get('id') or ''))
+            raw_id = m.group(1) if m else ''
+        if raw_id:
+            lookup_ids.append(raw_id)
+    if not lookup_ids:
+        raise MusicOpsError('暂未获取到排行榜数据，请稍后重试')
+    id_to_cid, collections = _apple_itunes_lookup_collections(lookup_ids, region)
+    out = []
+    seen_cids = set()
+    for raw_id in lookup_ids:
+        cid = id_to_cid.get(raw_id) or raw_id
+        if cid in seen_cids:
+            continue
+        info = collections.get(cid)
+        if not info or not info.get('album'):
+            continue
+        seen_cids.add(cid)
+        out.append({
+            'position': len(out) + 1,
+            'album': info['album'],
+            'artist': info.get('artist', ''),
+        })
+    if not out:
+        raise MusicOpsError('暂未获取到排行榜数据，请稍后重试')
+    return out
+
+
 _MB_MIN_INTERVAL = 1.0
 _MB_CACHE_TTL = 300.0
 _MB_CACHE_MAX = 256
@@ -1241,9 +1355,10 @@ def list_subscriptions():
             'last_result': alb.get('last_result', '已入库/追踪中'),
         })
     for chart in _load_chart_subs():
+        ckind = _normalize_chart_kind(chart.get('chart_kind') or ('songs' if str(chart.get('id') or '').endswith('-songs') else 'albums'))
         rows.append({
             'playlist_id': chart.get('id', ''),
-            'name': f'Apple Music {apple_chart_region_label(chart.get("region", ""))} 排行榜 Top {chart.get("top") or 25}',
+            'name': _apple_chart_name(str(chart.get('region') or ''), ckind, int(chart.get('top') or 25)),
             'artist_id': '',
             'platform': 'apple_chart',
             'interval_hours': chart.get('interval_hours', 24),
@@ -2433,20 +2548,92 @@ def process_album(
     }
 
 
-def process_apple_chart(region: str, top: int = 25, subscribe: bool = True, tg_id: int = 0) -> dict:
-    """订阅/单次入库 Apple Music 美/日区热门专辑排行榜（按榜单名次整批入队）。"""
+def _normalize_chart_kind(chart_kind: str) -> str:
+    kind = str(chart_kind or 'albums').strip().lower()
+    if kind in ('songs', 'song', '歌曲', '热歌'):
+        return 'songs'
+    if kind in ('albums', 'album', '专辑', '热门专辑', ''):
+        return 'albums'
+    raise MusicOpsError('不支持的排行榜类型')
+
+
+def _apple_chart_name(region: str, chart_kind: str, count: int, suffix: str = '') -> str:
+    label = apple_chart_region_label(region)
+    base = '热门歌曲所属专辑' if chart_kind == 'songs' else '排行榜'
+    return f'Apple Music {label} {base}{suffix} Top {count}'
+
+
+def _try_native_apple_song_chart_sub(region: str, top: int, tg_id: int = 0):
+    """优先委托 MusicOps 原生 Apple 歌曲所属专辑榜周期订阅；上游不支持时返回 None 走本地回退。"""
+    try:
+        res = _v1(
+            '/v1/subscriptions/apple-music-charts',
+            {
+                'region': region,
+                'chart_kind': 'songs',
+                'top': top,
+                'interval_hours': 24,
+            },
+            timeout=30,
+        )
+    except MusicOpsError as e:
+        logger.warning('MusicOps 原生歌曲所属专辑榜订阅不可用，回退本地订阅: %s', e)
+        return None
+    if not isinstance(res, dict):
+        return None
+    sub = res.get('subscription') if isinstance(res.get('subscription'), dict) else {}
+    pid = str(
+        res.get('playlist_id') or res.get('id')
+        or sub.get('playlist_id') or sub.get('id') or ''
+    ).strip()
+    if pid and tg_id:
+        record_sub_owner(pid, tg_id)
+    name = str(
+        res.get('name') or sub.get('name')
+        or _apple_chart_name(region, 'songs', top)
+    )
+    try:
+        queued = int(res.get('queued') or res.get('track_count') or res.get('count') or top)
+    except (TypeError, ValueError):
+        queued = top
+    return {
+        'playlist_id': pid,
+        'name': name,
+        'queued': queued,
+        'subscribed': True,
+        'chart_kind': 'songs',
+        'native': True,
+    }
+
+
+def process_apple_chart(
+    region: str,
+    top: int = 25,
+    subscribe: bool = True,
+    tg_id: int = 0,
+    chart_kind: str = 'albums',
+) -> dict:
+    """订阅/单次入库 Apple Music 美/日区热门专辑或热门歌曲所属专辑排行榜。"""
     region = str(region or '').strip().lower()
     if region not in APPLE_CHART_REGIONS:
         raise MusicOpsError('目前仅支持美区（us）与日区（jp）排行榜')
+    kind = _normalize_chart_kind(chart_kind)
     try:
         top = int(top)
     except (TypeError, ValueError):
-        top = 25
+        top = 50 if kind == 'songs' else 25
     top = max(5, min(top, 100))
+    if kind == 'songs' and subscribe:
+        native = _try_native_apple_song_chart_sub(region, top, tg_id=tg_id)
+        if native is not None:
+            return native
     label = apple_chart_region_label(region)
-    albums = fetch_apple_chart_albums(region, top)
+    if kind == 'songs':
+        albums = fetch_apple_chart_song_albums(region, top)
+    else:
+        albums = fetch_apple_chart_albums(region, top)
     lines = [f"{a['artist']} - {a['album']}" for a in albums]
-    name = f'Apple Music {label} 排行榜 Top {len(lines)}'
+    name = _apple_chart_name(region, kind, len(lines))
     saved = _save_and_enqueue_lines(
         name, lines, 'applemusic-chart',
         subscribe=False, interval_hours=24, tg_id=tg_id,
@@ -2454,19 +2641,21 @@ def process_apple_chart(region: str, top: int = 25, subscribe: bool = True, tg_i
     pid = str((saved.get('playlist_id') if isinstance(saved, dict) else saved) or '')
     sub_id = ''
     if subscribe:
-        sub_id = f'applechart-{region}'
+        sub_id = f'applechart-{region}-songs' if kind == 'songs' else f'applechart-{region}'
         seen = [f"{a['artist']} - {a['album']}".lower() for a in albums]
 
         def _add_chart_sub(rows):
             for r in rows:
                 if r.get('id') == sub_id:
                     r['top'] = max(int(r.get('top') or 0), top)
+                    r['chart_kind'] = kind
                     r['seen'] = list(dict.fromkeys(list(r.get('seen') or []) + seen))[-500:]
                     r['last_result'] = f'已入库 Top {len(lines)} 张专辑'
                     return rows
             rows.append({
                 'id': sub_id,
                 'region': region,
+                'chart_kind': kind,
                 'top': top,
                 'interval_hours': 24,
                 'paused': False,
@@ -2483,7 +2672,20 @@ def process_apple_chart(region: str, top: int = 25, subscribe: bool = True, tg_i
         'name': name,
         'queued': len(lines),
         'subscribed': bool(subscribe),
+        'chart_kind': kind,
     }
+
+
+def process_netease_hot_chart(subscribe: bool = True, complete_album: bool = True, tg_id: int = 0) -> dict:
+    """订阅/入库网易云音乐热歌榜（歌单 3778678），按 24h 周期检查。"""
+    return process_playlist(
+        'https://music.163.com/playlist?id=3778678',
+        subscribe=subscribe,
+        platform='netease',
+        interval_hours=24,
+        complete_album=complete_album,
+        tg_id=tg_id,
+    )
 
 
 def check_subscription(playlist_id: str):
@@ -2554,9 +2756,13 @@ def check_subscription(playlist_id: str):
         target = next((r for r in rows if r.get('id') == pid), None)
         if not target:
             raise MusicOpsError('未找到该排行榜订阅')
-        region = str(target.get('region') or pid[len('applechart-'):])
+        region = str(target.get('region') or pid[len('applechart-'):].split('-')[0])
         top = int(target.get('top') or 25)
-        albums = fetch_apple_chart_albums(region, top)
+        ckind = _normalize_chart_kind(target.get('chart_kind') or ('songs' if pid.endswith('-songs') else 'albums'))
+        if ckind == 'songs':
+            albums = fetch_apple_chart_song_albums(region, top)
+        else:
+            albums = fetch_apple_chart_albums(region, top)
         keys = {f"{a['artist']} - {a['album']}".lower() for a in albums}
         seen = set(target.get('seen') or [])
         new_lines = [
@@ -2566,7 +2772,7 @@ def check_subscription(playlist_id: str):
         added_n = 0
         if new_lines:
             _save_and_enqueue_lines(
-                f'Apple Music {apple_chart_region_label(region)} 排行榜 Top {len(albums)}',
+                _apple_chart_name(region, ckind, len(albums)),
                 new_lines, 'applemusic-chart',
                 subscribe=False, interval_hours=24,
             )

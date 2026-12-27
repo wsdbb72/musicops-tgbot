@@ -3359,11 +3359,18 @@ class AccountUI:
                     )
                     if reg.get('ok'):
                         self.send(uid, '🔄 已开启自动同步：后续新增及补齐的曲目会自动加入你的 Navidrome & Plex 私有歌单。')
+        elif action == 'sub:charts':
+            self.send(uid, '<b>🏆 排行榜订阅</b>\n点击即可订阅并入库（Apple Music 美/日区、网易云热歌榜）：', keyboard=self._sub_chart_keyboard())
         elif action.startswith('sub:chart:'):
             parts = action.split(':')
-            region = parts[2] if len(parts) > 2 else 'us'
-            sub = True if len(parts) <= 3 else (parts[3] != 'once')
-            self.do_sub_chart_flow(uid, region, subscribe=sub)
+            target = parts[2] if len(parts) > 2 else 'us'
+            extras = parts[3:]
+            sub = 'once' not in extras
+            if target in ('netease', 'hot', '热歌榜'):
+                self.do_sub_chart_flow(uid, 'netease', subscribe=sub)
+            else:
+                raw = target + (' songs' if 'songs' in extras else '')
+                self.do_sub_chart_flow(uid, raw, subscribe=sub)
         elif action=='sub:direct_dl':
             self.start_direct_dl(uid)
         elif action.startswith('sub:qdl_pick:'):
@@ -4593,9 +4600,11 @@ class AccountUI:
         kb = [[{'text': '📡 查看全部订阅', 'callback_data': 'acct:sub:list'}]]
         self.send(uid, '\n'.join(lines), keyboard=kb)
 
-    def _parse_chart_args(self, raw):
+    def _parse_chart_request(self, raw):
         text = (raw or '').strip().lower()
-        region = ''
+        if any(k in text for k in ('netease', '网易云', '网易', '热歌榜', '3778678')):
+            return 'netease', '', 0
+        chart_kind = 'songs' if any(k in text for k in ('songs', 'song', '歌曲', '热歌')) else 'albums'
         if any(k in text for k in ('jp', '日', 'j-pop', 'jpop', 'japan')):
             region = 'jp'
         elif any(k in text for k in ('us', '美', 'usa', 'united')):
@@ -4604,24 +4613,76 @@ class AccountUI:
             region = 'us'
         m = re.search(r'(\d{1,3})', text)
         try:
-            top = int(m.group(1)) if m else 25
+            top = int(m.group(1)) if m else (50 if chart_kind == 'songs' else 25)
         except (TypeError, ValueError):
-            top = 25
-        return region, max(5, min(top, 100))
+            top = 50 if chart_kind == 'songs' else 25
+        return chart_kind, region, max(5, min(top, 100))
+
+    def _parse_chart_args(self, raw):
+        chart_kind, region, top = self._parse_chart_request(raw)
+        if chart_kind == 'netease':
+            return 'netease', top
+        return region, top
+
+    def _sub_chart_keyboard(self):
+        return [
+            [
+                {'text': '🏆 美区热门专辑', 'callback_data': 'acct:sub:chart:us'},
+                {'text': '🏆 日区热门专辑', 'callback_data': 'acct:sub:chart:jp'},
+            ],
+            [
+                {'text': '🎵 美区热歌专辑', 'callback_data': 'acct:sub:chart:us:songs'},
+                {'text': '🎵 日区热歌专辑', 'callback_data': 'acct:sub:chart:jp:songs'},
+            ],
+            [
+                {'text': '🔥 网易云热歌榜', 'callback_data': 'acct:sub:chart:netease'},
+            ],
+        ]
 
     def do_sub_chart_flow(self, uid, raw='', subscribe=True):
-        region, top = self._parse_chart_args(raw)
-        label = '美区' if region == 'us' else '日区'
+        chart_kind, region, top = self._parse_chart_request(raw)
         mode_txt = '订阅并入库' if subscribe else '单次入库'
-        self.send(uid, f'🏆 正在获取 Apple Music {label}热门专辑榜…')
-        res = self.client.call(uid, 'musicops_sub', op='add_chart', region=region, top=top, subscribe=subscribe)
+        if chart_kind == 'netease':
+            self.send(uid, '🔥 正在获取网易云音乐热歌榜…')
+            res = self.client.call(
+                uid, 'musicops_sub', op='add_chart',
+                region='netease', subscribe=subscribe, complete_album=True,
+            )
+            if not res.get('ok'):
+                return self.error(uid, res)
+            added = res.get('added') or {}
+            qty = int(added.get('track_count') or added.get('queued') or 0)
+            lines = [
+                '✅ <b>已提交网易云音乐热歌榜</b>',
+                (f'数量：{qty} 首（{mode_txt}）' if qty else f'已提交（{mode_txt}）'),
+            ]
+            pid = added.get('playlist_id') or ''
+            if pid and self._is_admin(uid):
+                lines.append(f'订阅 ID：<code>{self.esc(pid)}</code>')
+            lines.append('已提交入库，完成后会自动加入订阅。')
+            kb = [[{'text': '📡 查看订阅', 'callback_data': 'acct:sub:list'}]]
+            self.send(uid, '\n'.join(lines), keyboard=kb)
+            return
+        label = '美区' if region == 'us' else '日区'
+        is_songs = chart_kind == 'songs'
+        self.send(uid, f'🏆 正在获取 Apple Music {label}热门{"歌曲所属专辑" if is_songs else "专辑"}榜…')
+        res = self.client.call(
+            uid, 'musicops_sub', op='add_chart',
+            region=region, top=top, subscribe=subscribe, chart_kind=chart_kind,
+        )
         if not res.get('ok'):
             return self.error(uid, res)
         added = res.get('added') or {}
-        lines = [
-            f'✅ <b>已提交 Apple Music {label}排行榜专辑</b>',
-            f'数量：Top {int(added.get("queued") or top)} 张（{mode_txt}）',
-        ]
+        if is_songs:
+            lines = [
+                f'✅ <b>已提交 Apple Music {label}热门歌曲所属专辑榜</b>',
+                f'数量：Top {int(added.get("queued") or top)} 张专辑（{mode_txt}）',
+            ]
+        else:
+            lines = [
+                f'✅ <b>已提交 Apple Music {label}排行榜专辑</b>',
+                f'数量：Top {int(added.get("queued") or top)} 张（{mode_txt}）',
+            ]
         pid = added.get('playlist_id') or ''
         if pid and self._is_admin(uid):
             lines.append(f'订阅 ID：<code>{self.esc(pid)}</code>')
@@ -4776,8 +4837,16 @@ class AccountUI:
                 {'text': '⬇️ 无损直下', 'callback_data': 'acct:sub:direct_dl'},
             ],
             [
-                {'text': '🏆 Apple 美区榜', 'callback_data': 'acct:sub:chart:us'},
-                {'text': '🏆 Apple 日区榜', 'callback_data': 'acct:sub:chart:jp'},
+                {'text': '🏆 美区热门专辑', 'callback_data': 'acct:sub:chart:us'},
+                {'text': '🏆 日区热门专辑', 'callback_data': 'acct:sub:chart:jp'},
+            ],
+            [
+                {'text': '🎵 美区热歌专辑', 'callback_data': 'acct:sub:chart:us:songs'},
+                {'text': '🎵 日区热歌专辑', 'callback_data': 'acct:sub:chart:jp:songs'},
+            ],
+            [
+                {'text': '🔥 网易云热歌榜', 'callback_data': 'acct:sub:chart:netease'},
+                {'text': '🏆 更多排行榜', 'callback_data': 'acct:sub:charts'},
             ],
             [
                 {'text': f'📋 管理{scope_txt} ({len(items)})', 'callback_data': 'acct:sub:manage'},

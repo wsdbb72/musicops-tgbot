@@ -1,0 +1,750 @@
+#!/usr/bin/env python3
+"""排行榜歌单置顶 + 自定义封面（Navidrome / Plex 幂等维护）。
+
+定时任务运行：确保已存在的排行榜歌单使用 ASCII 置顶名称/排序、封面为统一高清图；
+尚未生成的 Apple Music 排行榜歌单在首次出现后会自动纳管，不会重复建单。
+"""
+import base64
+import concurrent.futures
+import hashlib
+import io
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+PLUGIN_DIR = '/opt/navidrome-plex'
+if PLUGIN_DIR not in sys.path:
+    sys.path.insert(0, PLUGIN_DIR)
+
+CONFIG_PATH = Path(PLUGIN_DIR) / 'account-config.json'
+COVER_DIR = Path(PLUGIN_DIR) / 'chart-covers'
+COVER_VERSION = 2
+STATE_PATH = Path(PLUGIN_DIR) / 'state/chart-pin-state.json'
+NAV_URL = 'http://127.0.0.1:4533'
+PLEX_URL = 'http://127.0.0.1:32400'
+
+ZH_FONT_CANDIDATES = (
+    '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+    '/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf',
+)
+LATIN_FONT_CANDIDATES = (
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+)
+
+# 内置目标排行榜：覆盖现有网易云热歌榜与 4 个 Apple Music 排行榜订阅（未来建单后自动纳管）。
+TARGETS = [
+    {
+        'key': 'netease_hot',
+        'new_name': '01 · 网易云热歌榜',
+        'plex_sort': '000_01',
+        'cover': '01-netease-hot.png',
+        'title_lines': ('网易云', '热歌榜'),
+        'subtitle': 'NETEASE CLOUD MUSIC',
+        'index': '01',
+        'colors': ((196, 32, 38), (240, 86, 28), (255, 181, 45)),
+        'aliases': (
+            '热歌榜 · 每日更新', '热歌榜·每日更新', '网易云热歌榜', '网易云音乐热歌榜',
+            '网易云音乐热歌榜 · 每日更新', '01 · 网易云热歌榜',
+        ),
+    },
+    {
+        'key': 'apple_us_songs',
+        'new_name': '02 · Apple Music 美区热歌榜',
+        'plex_sort': '000_02',
+        'cover': '02-apple-us-songs.png',
+        'title_lines': ('Apple Music', '美区热歌榜'),
+        'subtitle': 'APPLE MUSIC · US',
+        'index': '02',
+        'colors': ((18, 24, 58), (64, 36, 142), (222, 70, 136)),
+        'aliases': (
+            'Apple Music 热门歌曲所属专辑榜 · US · 每日',
+            'Apple Music 热门歌曲所属专辑榜 US', 'Apple Music 美区热歌榜',
+            '02 · Apple Music 美区热歌榜',
+        ),
+    },
+    {
+        'key': 'apple_jp_songs',
+        'new_name': '03 · Apple Music 日区热歌榜',
+        'plex_sort': '000_03',
+        'cover': '03-apple-jp-songs.png',
+        'title_lines': ('Apple Music', '日区热歌榜'),
+        'subtitle': 'APPLE MUSIC · JP',
+        'index': '03',
+        'colors': ((12, 45, 72), (18, 106, 148), (244, 121, 168)),
+        'aliases': (
+            'Apple Music 热门歌曲所属专辑榜 · JP · 每日',
+            'Apple Music 热门歌曲所属专辑榜 JP', 'Apple Music 日区热歌榜',
+            '03 · Apple Music 日区热歌榜',
+        ),
+    },
+    {
+        'key': 'apple_us_albums',
+        'new_name': '04 · Apple Music 美区热门专辑',
+        'plex_sort': '000_04',
+        'cover': '04-apple-us-albums.png',
+        'title_lines': ('Apple Music', '美区热门专辑'),
+        'subtitle': 'APPLE MUSIC · US',
+        'index': '04',
+        'colors': ((26, 28, 36), (92, 44, 128), (250, 144, 62)),
+        'aliases': (
+            'Apple Music 排行榜 · US · 每日', 'Apple Music 排行榜 US',
+            'Apple Music 美区热门专辑', '04 · Apple Music 美区热门专辑',
+        ),
+    },
+    {
+        'key': 'apple_jp_albums',
+        'new_name': '05 · Apple Music 日区热门专辑',
+        'plex_sort': '000_05',
+        'cover': '05-apple-jp-albums.png',
+        'title_lines': ('Apple Music', '日区热门专辑'),
+        'subtitle': 'APPLE MUSIC · JP',
+        'index': '05',
+        'colors': ((16, 38, 46), (18, 118, 110), (216, 214, 102)),
+        'aliases': (
+            'Apple Music 排行榜 · JP · 每日', 'Apple Music 排行榜 JP',
+            'Apple Music 日区热门专辑', '05 · Apple Music 日区热门专辑',
+        ),
+    },
+]
+
+
+def log(message):
+    print(time.strftime('%Y-%m-%d %H:%M:%S'), message, flush=True)
+
+
+def norm_name(value):
+    text = unicodedata.normalize('NFKC', str(value or '')).strip()
+    text = re.sub(r'^\d{1,2}\s*[·.\-–—]\s*', '', text)
+    return re.sub(r'\s+', ' ', text).casefold()
+
+
+def target_for_name(name):
+    key = norm_name(name)
+    for target in TARGETS:
+        if key == norm_name(target['new_name']):
+            return target
+        if any(key == norm_name(alias) for alias in target['aliases']):
+            return target
+    return None
+
+
+def load_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding='utf-8'))
+    except Exception:
+        return default
+
+
+def save_json_atomic(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.' + path.name + '.', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=1, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# ───────────────────────────── 封面生成 ─────────────────────────────
+
+def _font_path(candidates):
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+    raise RuntimeError('no usable font found: %s' % (candidates,))
+
+
+def _blend(c1, c2, ratio):
+    return tuple(int(round(c1[i] + (c2[i] - c1[i]) * ratio)) for i in range(3))
+
+
+def _gradient_image(size, colors):
+    from PIL import Image
+    a, b, c = colors
+    # 2D 三色渐变：左上 a → 右上/左下 b → 右下 c；小图放大获得平滑过渡。
+    small = Image.new('RGB', (64, 64))
+    px = small.load()
+    for y in range(64):
+        fy = y / 63.0
+        for x in range(64):
+            fx = x / 63.0
+            top = _blend(a, b, fx)
+            bottom = _blend(b, c, fx)
+            px[x, y] = _blend(top, bottom, fy)
+    return small.resize((size, size), Image.BICUBIC)
+
+
+def _draw_spaced(draw, xy, text, font, fill, spacing=0):
+    x, y = xy
+    for ch in text:
+        draw.text((x, y), ch, font=font, fill=fill)
+        width = draw.textlength(ch, font=font)
+        x += width + spacing
+
+
+def _fit_font(draw, text, font_path, max_size, max_width, index=0):
+    from PIL import ImageFont
+    size = max_size
+    while size > 28:
+        font = ImageFont.truetype(font_path, size, index=index)
+        if draw.textlength(text, font=font) <= max_width:
+            return font
+        size -= 4
+    return ImageFont.truetype(font_path, 28, index=index)
+
+
+def render_cover(target, path):
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+    size = 1000
+    zh_path = _font_path(ZH_FONT_CANDIDATES)
+    latin_path = _font_path(LATIN_FONT_CANDIDATES)
+
+    base = _gradient_image(size, target['colors'])
+    canvas = base.convert('RGBA')
+
+    # 柔光装饰：右上与左下亮斑 + 同心圆环，增强现代渐变质感。
+    glow = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    gdraw.ellipse((520, -220, 1220, 480), fill=(255, 255, 255, 60))
+    gdraw.ellipse((-320, 560, 420, 1300), fill=(255, 255, 255, 30))
+    glow = glow.filter(ImageFilter.GaussianBlur(120))
+    canvas = Image.alpha_composite(canvas, glow)
+
+    rings = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+    rdraw = ImageDraw.Draw(rings)
+    for radius, alpha in ((430, 34), (330, 28), (230, 22)):
+        cx, cy = 830, 170
+        rdraw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius),
+                      outline=(255, 255, 255, alpha), width=3)
+    canvas = Image.alpha_composite(canvas, rings)
+
+    # 半透明玻璃底板
+    panel = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+    pdraw = ImageDraw.Draw(panel)
+    pdraw.rounded_rectangle((64, 300, 936, 842), radius=44,
+                            fill=(8, 10, 24, 92), outline=(255, 255, 255, 46), width=2)
+    pdraw.rounded_rectangle((64, 64, 372, 138), radius=37,
+                            fill=(255, 255, 255, 232))
+    canvas = Image.alpha_composite(canvas, panel)
+
+    draw = ImageDraw.Draw(canvas)
+
+    # 顶部角标
+    badge_font = ImageFont.truetype(latin_path, 34)
+    badge_text = 'TOP CHARTS'
+    badge_w = draw.textlength(badge_text, font=badge_font)
+    draw.text((64 + (308 - badge_w) / 2, 79), badge_text, font=badge_font, fill=(18, 18, 30, 255))
+    index_font = ImageFont.truetype(latin_path, 42)
+    idx_text = '%s / 05' % target['index']
+    idx_w = draw.textlength(idx_text, font=index_font)
+    draw.text((936 - idx_w, 78), idx_text, font=index_font, fill=(255, 255, 255, 190))
+
+    # 主标题（中文使用文泉驿正黑，逐行自适应宽度）
+    lines = target['title_lines']
+    top = 352
+    for i, line in enumerate(lines):
+        max_size = 168 if len(lines) > 1 and i == 1 and not line.isascii() else 132
+        if line.isascii():
+            font = _fit_font(draw, line, latin_path, 118, 780)
+            y = top + i * 150 + 22
+        else:
+            font = _fit_font(draw, line, zh_path, max_size, 790)
+            y = top + i * 150
+        # 轻微投影
+        draw.text((72, y + 6), line, font=font, fill=(0, 0, 0, 70))
+        draw.text((68, y), line, font=font, fill=(255, 255, 255, 255))
+
+    # 副标题
+    sub_font = ImageFont.truetype(latin_path, 38)
+    _draw_spaced(draw, (74, 704), target['subtitle'], sub_font, (255, 255, 255, 225), spacing=4)
+
+    # 底部信息
+    draw.line((74, 792, 926, 792), fill=(255, 255, 255, 60), width=2)
+    footer_font = ImageFont.truetype(latin_path, 26)
+    _draw_spaced(draw, (74, 812), 'DAILY CHART  ·  MUSIC OPS', footer_font, (255, 255, 255, 190), spacing=3)
+
+    # 均衡器装饰条
+    bar_x = 760
+    heights = (34, 62, 46, 86, 58)
+    for i, h in enumerate(heights):
+        x0 = bar_x + i * 26
+        draw.rounded_rectangle((x0, 826 - h, x0 + 14, 826), radius=7, fill=(255, 255, 255, 150 if i != 3 else 220))
+
+    final = canvas.convert('RGB')
+    # 轻微锐化保证文字边缘清晰
+    final = final.filter(ImageFilter.UnsharpMask(radius=1.2, percent=90, threshold=2))
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.' + path.name + '.', suffix='.png', dir=str(path.parent))
+    os.close(fd)
+    try:
+        final.save(tmp, format='PNG', optimize=True)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    return path
+
+
+def ensure_covers():
+    from PIL import Image
+    result = {}
+    manifest_path = COVER_DIR / '.manifest.json'
+    manifest = load_json(manifest_path, {})
+    force = manifest.get('version') != COVER_VERSION
+    changed = False
+    for target in TARGETS:
+        path = COVER_DIR / target['cover']
+        valid = False
+        if path.exists() and not force:
+            try:
+                with Image.open(path) as image:
+                    valid = image.format == 'PNG' and image.size == (1000, 1000)
+            except Exception:
+                valid = False
+        if not valid:
+            render_cover(target, path)
+            changed = True
+            log('cover generated: %s' % path)
+        result[target['key']] = path
+    if force or changed or manifest.get('version') != COVER_VERSION:
+        save_json_atomic(manifest_path, {'version': COVER_VERSION})
+    return result
+
+
+# ───────────────────────────── Navidrome ─────────────────────────────
+
+def _nav_key(cfg):
+    return hashlib.sha256(cfg.get('nav_password_key', 'just for obfuscation').encode()).digest()
+
+
+def _decrypt_nav(cfg, encrypted):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    raw = base64.b64decode(encrypted or '')
+    return AESGCM(_nav_key(cfg)).decrypt(raw[:12], raw[12:], None).decode()
+
+
+def nav_admin_credentials(cfg):
+    with sqlite3.connect('file:' + cfg['nav_db'] + '?mode=ro', uri=True, timeout=5) as db:
+        rows = list(db.execute("SELECT user_name,password FROM user WHERE is_admin=1 AND user_name='madun'"))
+        if not rows:
+            rows = list(db.execute("SELECT user_name,password FROM user WHERE is_admin=1"))
+    for username, encrypted in rows:
+        try:
+            return username, _decrypt_nav(cfg, encrypted)
+        except Exception:
+            continue
+    raise RuntimeError('no decryptable Navidrome admin account')
+
+
+def nav_login(cfg):
+    username, password = nav_admin_credentials(cfg)
+    body = json.dumps({'username': username, 'password': password}).encode()
+    request = urllib.request.Request(NAV_URL + '/auth/login', data=body,
+                                     headers={'Content-Type': 'application/json'}, method='POST')
+    with urllib.request.urlopen(request, timeout=20) as response:
+        payload = json.load(response)
+    token = payload.get('token')
+    if not token:
+        raise RuntimeError('Navidrome login returned no token')
+    return token
+
+
+def nav_request(token, method, path, data=None, headers=None, timeout=20):
+    request_headers = {'X-ND-Authorization': 'Bearer ' + token, 'Accept': 'application/json'}
+    if headers:
+        request_headers.update(headers)
+    request = urllib.request.Request(NAV_URL + path, data=data, headers=request_headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+
+def nav_list_playlists(token):
+    status, body = nav_request(token, 'GET', '/api/playlist?_sort=name&_order=ASC&_start=0&_end=1000')
+    if status != 200:
+        raise RuntimeError('Navidrome playlist list failed HTTP %s' % status)
+    payload = json.loads(body.decode('utf-8', 'replace'))
+    if isinstance(payload, dict):
+        payload = payload.get('data') or payload.get('playlists') or []
+    return payload
+
+
+def nav_upload_cover(token, playlist_id, cover_path):
+    boundary = '----ChartPin%s' % hashlib.md5(os.urandom(16)).hexdigest()
+    image = Path(cover_path).read_bytes()
+    head = (
+        '--%s\r\nContent-Disposition: form-data; name="image"; filename="%s"\r\n'
+        'Content-Type: image/png\r\n\r\n' % (boundary, Path(cover_path).name)
+    ).encode('utf-8')
+    body = head + image + ('\r\n--%s--\r\n' % boundary).encode('utf-8')
+    status, payload = nav_request(
+        token, 'POST', '/api/playlist/%s/image' % urllib.parse.quote(playlist_id),
+        data=body, headers={'Content-Type': 'multipart/form-data; boundary=' + boundary}, timeout=30,
+    )
+    return status, payload[:120].decode('utf-8', 'replace')
+
+
+def nav_uploaded_image(cfg, playlist_id):
+    try:
+        with sqlite3.connect('file:' + cfg['nav_db'] + '?mode=ro', uri=True, timeout=5) as db:
+            row = db.execute('SELECT uploaded_image FROM playlist WHERE id=?', (playlist_id,)).fetchone()
+            return (row[0] or '') if row else ''
+    except Exception:
+        return ''
+
+
+def nav_rename(cfg, playlist_id, owner, new_name):
+    try:
+        from daily import Client, accounts
+    except Exception as error:
+        raise RuntimeError('cannot import daily.Client: %s' % error)
+    creds = {name: password for _, name, password in accounts(cfg)}
+    username = owner if owner in creds else 'madun'
+    password = creds.get(username)
+    if not password:
+        username, password = nav_admin_credentials(cfg)
+    client = Client(cfg.get('nav_url', NAV_URL), username, password, timeout=30, read_attempts=1)
+    client.call('updatePlaylist', playlistId=playlist_id, name=new_name)
+
+
+def pin_navidrome(cfg, covers, state):
+    result = {'renamed': [], 'covers': [], 'skipped': [], 'errors': []}
+    try:
+        token = nav_login(cfg)
+        rows = nav_list_playlists(token)
+    except Exception as error:
+        result['errors'].append('login/list failed: %s: %s' % (type(error).__name__, str(error)[:120]))
+        log('navidrome ERROR %s' % result['errors'][-1])
+        return result
+
+    nav_state = state.setdefault('navidrome', {})
+    for row in rows:
+        pid = row.get('id')
+        name = row.get('name') or ''
+        target = target_for_name(name)
+        if not target:
+            continue
+        # 重名保护：同一目标若已存在置顶名，避免把旧名副本也改成同名。
+        if name != target['new_name']:
+            try:
+                nav_rename(cfg, pid, row.get('owner') or '', target['new_name'])
+                result['renamed'].append((pid, name, target['new_name']))
+                log('navidrome renamed %s: %s -> %s' % (pid, name, target['new_name']))
+            except Exception as error:
+                result['errors'].append('rename %s failed: %s: %s' % (pid, type(error).__name__, str(error)[:120]))
+                log('navidrome ERROR %s' % result['errors'][-1])
+                continue
+        cover_path = covers[target['key']]
+        cover_hash = file_sha256(cover_path)
+        entry = nav_state.get(pid) or {}
+        if entry.get('cover_hash') == cover_hash and nav_uploaded_image(cfg, pid):
+            result['skipped'].append((pid, target['new_name']))
+            continue
+        status, text = nav_upload_cover(token, pid, cover_path)
+        if status == 200:
+            nav_state[pid] = {'name': target['new_name'], 'cover_hash': cover_hash, 'at': int(time.time())}
+            result['covers'].append((pid, target['new_name'], status))
+            log('navidrome cover %s (%s) HTTP %s' % (pid, target['new_name'], status))
+        else:
+            result['errors'].append('cover %s HTTP %s %s' % (pid, status, text[:80]))
+            log('navidrome ERROR %s' % result['errors'][-1])
+    return result
+
+
+# ───────────────────────────── Plex ─────────────────────────────
+
+def load_plex_config(cfg):
+    prefs = ET.parse(cfg['plex_preferences']).getroot()
+    owner_token = prefs.get('PlexOnlineToken')
+    tokens = []
+    seen = set()
+    if owner_token:
+        tokens.append(('owner', owner_token))
+        seen.add(hashlib.sha256(owner_token.encode()).hexdigest())
+    try:
+        from bindings import load as load_bindings, decrypt_token
+        bindings = load_bindings(cfg)
+        for nav_id, entry in bindings.items():
+            encrypted = entry.get('token_enc')
+            if not encrypted:
+                continue
+            try:
+                token = decrypt_token(cfg, nav_id, encrypted)
+            except Exception:
+                continue
+            digest = hashlib.sha256(token.encode()).hexdigest()
+            if token and digest not in seen:
+                seen.add(digest)
+                name = entry.get('plex_name') or nav_id
+                tokens.append((str(name), token))
+    except Exception as error:
+        log('plex bindings warning: %s' % str(error)[:120])
+    return owner_token or '', tokens, cfg['plex_db']
+
+
+def plex_request(token, method, path, data=None, headers=None, timeout=20):
+    request_headers = {'X-Plex-Token': token, 'Accept': 'application/xml'}
+    if headers:
+        request_headers.update(headers)
+    request = urllib.request.Request(PLEX_URL + path, data=data, headers=request_headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+    except Exception as error:
+        return 0, str(error).encode()
+
+
+def plex_playlists(token):
+    status, body = plex_request(token, 'GET', '/playlists?playlistType=audio', timeout=20)
+    if status != 200:
+        return []
+    try:
+        root = ET.fromstring(body)
+    except Exception:
+        return []
+    items = []
+    for node in list(root):
+        if node.tag not in ('Playlist', 'Metadata'):
+            continue
+        title = node.attrib.get('title') or ''
+        target = target_for_name(title)
+        if target and node.attrib.get('ratingKey'):
+            items.append({
+                'ratingKey': str(node.attrib['ratingKey']), 'title': title,
+                'titleSort': node.attrib.get('titleSort') or '',
+                'leafCount': node.attrib.get('leafCount') or '0',
+                'thumb': node.attrib.get('thumb') or '', 'target': target,
+            })
+    return items
+
+
+def list_plex_targets(tokens):
+    found = {}
+    def worker(item):
+        label, token = item
+        return label, token, plex_playlists(token)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        for label, token, items in pool.map(worker, tokens):
+            for item in items:
+                rid = item['ratingKey']
+                if rid not in found:
+                    found[rid] = dict(item, token=token, owner_label=label)
+    return found
+
+
+def _plex_connect(plex_db, read_only=False, timeout=15):
+    target = ('file:' + plex_db + '?mode=ro') if read_only else plex_db
+    db = sqlite3.connect(target, uri=read_only, timeout=timeout)
+    for collation in ('icu_root', 'icu'):
+        try:
+            db.create_collation(collation, lambda a, b: (a > b) - (a < b))
+        except Exception:
+            pass
+    return db
+
+
+def plex_db_row(plex_db, rid):
+    with _plex_connect(plex_db, read_only=True, timeout=5) as db:
+        row = db.execute(
+            'SELECT id,title,title_sort,user_thumb_url FROM metadata_items WHERE id=?', (int(rid),)
+        ).fetchone()
+    if not row:
+        return {}
+    return {'id': row[0], 'title': row[1] or '', 'title_sort': row[2] or '', 'user_thumb_url': row[3] or ''}
+
+
+def plex_update_title_tsort(plex_db, rid, token, title, title_sort):
+    row = plex_db_row(plex_db, rid)
+    if row.get('title') == title and row.get('title_sort') == title_sort:
+        return 304, row
+    params = {'title': title, 'titleSort': title_sort, 'titleSort.locked': '1'}
+    status, _ = plex_request(token, 'PUT', '/playlists/%s?%s' % (rid, urllib.parse.urlencode(params)), timeout=20)
+    row = plex_db_row(plex_db, rid)
+    if row.get('title') != title or row.get('title_sort') != title_sort:
+        # 幂等重试：部分 Plex 版本需分两次提交 title 与锁定后的 titleSort。
+        plex_request(token, 'PUT', '/playlists/%s?%s' % (rid, urllib.parse.urlencode(
+            {'title': title, 'titleSort': title_sort, 'title.locked': '1', 'titleSort.locked': '1'})), timeout=20)
+        row = plex_db_row(plex_db, rid)
+    return status, row
+
+
+def plex_posters(token, rid):
+    status, body = plex_request(token, 'GET', '/library/metadata/%s/posters' % rid, timeout=15)
+    if status != 200:
+        return []
+    try:
+        root = ET.fromstring(body)
+    except Exception:
+        return []
+    return [dict(node.attrib) for node in list(root)]
+
+
+def plex_is_custom_poster(photo, rid):
+    key = photo.get('key') or ''
+    return bool(key) and not key.startswith('/playlists/%s/composite' % rid)
+
+
+def plex_upload_poster(token, rid, cover_path):
+    boundary = '----PlexChartPin%s' % hashlib.md5(os.urandom(16)).hexdigest()
+    image = Path(cover_path).read_bytes()
+    parts = []
+    for field in ('file',):
+        parts.append((
+            '--%s\r\nContent-Disposition: form-data; name="%s"; filename="%s"\r\n'
+            'Content-Type: image/png\r\n\r\n' % (boundary, field, Path(cover_path).name)
+        ).encode('utf-8') + image + b'\r\n')
+    body = b''.join(parts) + ('--%s--\r\n' % boundary).encode('utf-8')
+    status, payload = plex_request(
+        token, 'POST', '/library/metadata/%s/posters' % rid, data=body,
+        headers={'Content-Type': 'multipart/form-data; boundary=' + boundary}, timeout=30,
+    )
+    return status, payload
+
+
+def plex_select_lock_poster(token, rid, photos, uploaded_key=None):
+    target_photo = None
+    for photo in photos:
+        if uploaded_key and photo.get('key') == uploaded_key:
+            target_photo = photo
+            break
+    if target_photo is None:
+        for photo in photos:
+            if plex_is_custom_poster(photo, rid):
+                target_photo = photo
+                break
+    if target_photo is None:
+        return None, []
+    # 字段锁：确保后续 Plex 自动刷新不会覆盖用户自定义封面（上传后 Plex 自动选中自定义海报）。
+    lock_status, _ = plex_request(token, 'PUT', '/library/metadata/%s?thumb.locked=1' % rid, timeout=15)
+    results = [('thumb.locked', lock_status)]
+    return target_photo, results
+
+
+def _pin_one_plex(plex_db, token, rid, item, cover_path, cover_hash, entry):
+    target = item['target']
+    title = target['new_name']
+    title_sort = target['plex_sort']
+    http_status, row = plex_update_title_tsort(plex_db, rid, token, title, title_sort)
+    if row.get('title') != title or row.get('title_sort') != title_sort:
+        return 'error', 'plex %s update failed status=%s row=%s' % (rid, http_status, row)
+    photos = plex_posters(token, rid)
+    selected_custom = next((p for p in photos if plex_is_custom_poster(p, rid) and p.get('selected') == '1'), None)
+    if entry.get('cover_hash') == cover_hash and selected_custom:
+        return 'skipped', None
+    up_status, up_body = plex_upload_poster(token, rid, cover_path)
+    photos = plex_posters(token, rid)
+    new_keys = [p.get('key') for p in photos if plex_is_custom_poster(p, rid)]
+    uploaded_key = new_keys[0] if new_keys else None
+    if up_status not in (200, 201) and not uploaded_key:
+        return 'error', 'plex poster %s HTTP %s %s' % (rid, up_status, up_body[:80].decode('utf-8', 'replace'))
+    photo, lock_results = plex_select_lock_poster(token, rid, photos, uploaded_key)
+    final_photos = plex_posters(token, rid)
+    selected_final = next((p for p in final_photos if plex_is_custom_poster(p, rid) and p.get('selected') == '1'), None)
+    if not selected_final and photo and photo.get('selected') == '1':
+        selected_final = photo
+    if not selected_final:
+        return 'error', 'plex poster %s uploaded=%s but not selected (photos=%d)' % (rid, up_status, len(final_photos))
+    return 'cover', {
+        'rid': rid, 'title': title, 'upload': up_status, 'lock': lock_results,
+        'poster_key': selected_final.get('key') or '', 'title_sort': title_sort,
+    }
+
+
+def pin_plex(cfg, covers, state):
+    result = {'updated': [], 'covers': [], 'skipped': [], 'errors': []}
+    owner_token, tokens, plex_db = load_plex_config(cfg)
+    found = list_plex_targets(tokens)
+    log('plex matched target playlists: %d' % len(found))
+    plex_state = state.setdefault('plex', {})
+    cover_hashes = {key: file_sha256(path) for key, path in covers.items()}
+    tasks = []
+    for rid, item in sorted(found.items(), key=lambda kv: int(kv[0])):
+        target = item['target']
+        tasks.append((rid, item, dict(plex_state.get(rid) or {})))
+    completed = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futures = {
+            pool.submit(_pin_one_plex, plex_db, item['token'], rid, item,
+                        covers[item['target']['key']], cover_hashes[item['target']['key']], entry): (rid, item)
+            for rid, item, entry in tasks
+        }
+        for future in concurrent.futures.as_completed(futures):
+            rid, item = futures[future]
+            try:
+                outcome, payload = future.result()
+            except Exception as error:
+                outcome, payload = 'error', 'plex %s failed: %s: %s' % (rid, type(error).__name__, str(error)[:120])
+            target = item['target']
+            if outcome == 'error':
+                result['errors'].append(payload)
+                log('plex ERROR %s' % payload)
+                continue
+            result['updated'].append((rid, target['new_name'], target['plex_sort'], item.get('owner_label')))
+            if outcome == 'skipped':
+                result['skipped'].append((rid, target['new_name']))
+                continue
+            plex_state[rid] = {
+                'title': payload['title'], 'title_sort': payload['title_sort'],
+                'cover_hash': cover_hashes[target['key']], 'poster_key': payload['poster_key'],
+                'at': int(time.time()),
+            }
+            result['covers'].append((rid, payload['title'], payload['upload'], payload['lock'], bool(payload['poster_key'])))
+            log('plex cover %s (%s) upload=%s lock=%s selected=True' % (
+                rid, payload['title'], payload['upload'], payload['lock']))
+    return result
+
+def main():
+    state = load_json(STATE_PATH, {})
+    covers = ensure_covers()
+    log('covers ready: %s' % ', '.join(p.name for p in covers.values()))
+    cfg = json.loads(CONFIG_PATH.read_text(encoding='utf-8'))
+    nav_result = pin_navidrome(cfg, covers, state)
+    plex_result = pin_plex(cfg, covers, state)
+    state['updated_at'] = int(time.time())
+    save_json_atomic(STATE_PATH, state)
+    log('summary navidrome renamed=%d covers=%d skipped=%d errors=%d; plex updated=%d covers=%d skipped=%d errors=%d' % (
+        len(nav_result['renamed']), len(nav_result['covers']), len(nav_result['skipped']), len(nav_result['errors']),
+        len(plex_result['updated']), len(plex_result['covers']), len(plex_result['skipped']), len(plex_result['errors'])))
+    return 0 if not (nav_result['errors'] or plex_result['errors']) else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

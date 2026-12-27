@@ -3645,6 +3645,32 @@ def get_netease_cookie_status():
     return _v1('/v1/settings/streaming/netease/status', timeout=15)
 
 
+def save_netease_cookie(cookie_json: str):
+    """保存 MusicOps 网易云音乐 Cookie，并立即回查登录验证结果（昵称 / VIP / logged_in）。"""
+    cookie_text = str(cookie_json or '').strip()
+    saved = _v1(
+        '/v1/settings/streaming/netease',
+        {'cookie_json': cookie_text},
+        method='POST',
+        timeout=20,
+    )
+    saved_body = dict(saved) if isinstance(saved, dict) else {'ok': True}
+    if saved_body.get('ok') is False:
+        return saved_body
+    saved_body.setdefault('saved', True)
+    try:
+        status = get_netease_cookie_status()
+    except Exception:
+        status = None
+    if isinstance(status, dict):
+        merged = dict(saved_body)
+        merged.update(status)
+        merged.setdefault('ok', True)
+        merged.setdefault('saved', saved_body.get('saved', True))
+        return merged
+    return saved_body
+
+
 def start_netease_qr_login():
     """发起 MusicOps 网易云本机扫码登录，返回 key 与 qr_url。"""
     return _v1('/v1/settings/streaming/netease/qr/start', {}, method='POST', timeout=15)

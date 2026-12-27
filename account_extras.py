@@ -13,7 +13,7 @@ from playlist_import import load_catalog_map_cached
 
 
 LOG = logging.getLogger('account_extras')
-ACTIONS = {'radio', 'find', 'track_links', 'request_event', 'sync_status', 'sync_resolve', 'health', 'my_stats', 'lastfm', 'playlist_import', 'musicops_sub', 'admin_users'}
+ACTIONS = {'radio', 'find', 'track_links', 'request_event', 'sync_status', 'sync_resolve', 'health', 'my_stats', 'lastfm', 'playlist_import', 'musicops_sub', 'admin_users', 'netease_recovered'}
 
 
 def _parse_tg_ids(raw):
@@ -79,6 +79,14 @@ def _call_bridge(fn, *args, config=None, **kwargs):
 def dispatch(service, tg, action, data):
     from account_service import AccountError
     cfg = service.config
+    if action == 'netease_recovered':
+        if int(tg) not in _admin_ids(service):
+            raise AccountError('forbidden', '仅管理员可用。')
+        try:
+            Activity(cfg).recovered('netease-cookie', '网易云音乐登录 Cookie 已更新并恢复正常。', notify=False)
+        except Exception as error:
+            return {'ok': False, 'recovered': False, 'message': str(error)[:120]}
+        return {'ok': True, 'recovered': True}
     if action == 'lastfm':
         from lastfm_bridge import Bridge, APIError
         status = service.status(tg, validate=False)

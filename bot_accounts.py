@@ -981,10 +981,11 @@ class AccountUI:
     _NCM_POLL_INTERVAL = 2.5
     _NCM_POLL_TIMEOUT = 180.0
 
-    def __init__(self, send, tg, bot_username, legacy_help, state=None, client=None):
+    def __init__(self, send, tg, bot_username, legacy_help, state=None, client=None, activity=None):
         self.send, self.tg, self.bot_username = send, tg, bot_username
         self.legacy_help = legacy_help
         self.state, self.client = state or State(), client or Client()
+        self.activity = activity
         self.passwords = {}  # RAM only; never saved in State or logs.
         self._password_expires = {}  # uid -> expires_at timestamp
         self._sub_check_lock = threading.Lock()
@@ -2098,12 +2099,25 @@ class AccountUI:
 
     # ── 网易云音乐管理员扫码登录（/ncm_auth） ────────────────────────────
     _NCM_BUTTONS = [
-        [{'text': '📱 扫码登录网易云', 'callback_data': 'acct:ncmauth:start'}],
+        [
+            {'text': '📱 扫码登录网易云', 'callback_data': 'acct:ncmauth:start'},
+            {'text': '📋 粘贴 Cookie 导入', 'callback_data': 'acct:ncmauth:cookie'},
+        ],
         [
             {'text': '📊 重新检测', 'callback_data': 'acct:ncmauth:status'},
             {'text': '❌ 取消', 'callback_data': 'acct:ncmauth:cancel'},
         ],
     ]
+    _NCM_REJECT_BUTTONS = [[
+        {'text': '🔄 重新扫码', 'callback_data': 'acct:ncmauth:start'},
+        {'text': '📋 粘贴 Cookie 更新', 'callback_data': 'acct:ncmauth:cookie'},
+    ]]
+    _NCM_COOKIE_STEP = 'ncm_cookie'
+    _NCM_REJECT_KEYWORDS = (
+        '请切换其他登录方式', '切换其他登录方式', '升级新版本',
+        '风控', '拒绝', '失效',
+        'rejected', 'risk control', 'risk_control', 'forbidden', 'blocked',
+    )
 
     def _ncm_bridge(self):
         return self._am_bridge()
@@ -2116,6 +2130,185 @@ class AccountUI:
         if notify:
             self.send(uid, '✅ 已取消网易云扫码登录。')
         return ev is not None
+
+    @classmethod
+    def _ncm_is_rejection_text(cls, text):
+        low = str(text or '').lower()
+        if not low:
+            return False
+        return any(word in low for word in cls._NCM_REJECT_KEYWORDS)
+
+    def _ncm_poll_reason(self, res):
+        val = self._ncm_extract_field(res, 'message', 'error', 'reason', 'detail', 'description', 'msg')
+        if isinstance(val, (dict, list)):
+            return ''
+        return str(val or '').strip()
+
+    def _ncm_send_rejected(self, uid, reason=''):
+        reason_txt = ''
+        if reason:
+            reason_txt = self._am_reason(reason, fallback='') if isinstance(reason, dict) else self._am_reason(reason, fallback='')
+        lines = ['❌ 网易云扫码登录被风控/明确拒绝，已停止轮询。']
+        if reason_txt:
+            lines.append('原因：' + self.esc(reason_txt))
+        lines.append('请点击下方按钮重新扫码，或直接粘贴 Cookie 更新登录态。')
+        self.send(uid, '\n'.join(lines), keyboard=self._NCM_REJECT_BUTTONS)
+
+    def _ncm_reject_keyboard(self):
+        return [[dict(btn) for btn in row] for row in self._NCM_REJECT_BUTTONS]
+
+    def _ncm_has_cookie_flow(self, uid):
+        flow = self.state.get('flow:' + str(uid), allow_expired=True)
+        return isinstance(flow, dict) and flow.get('step') == self._NCM_COOKIE_STEP
+
+    def _ncm_cookie_flow(self, uid):
+        flow = self.state.get('flow:' + str(uid), allow_expired=True)
+        if isinstance(flow, dict) and flow.get('step') == self._NCM_COOKIE_STEP:
+            return flow
+        return None
+
+    def _ncm_clear_cookie_flow(self, uid):
+        if self._ncm_has_cookie_flow(uid):
+            self.clear(uid, tombstone=False)
+
+    def _ncm_begin_cookie_input(self, uid):
+        self._ncm_cancel_poll(uid, notify=False)
+        self._am_abort_flow(uid, call_cancel=True)
+        self._clear_merge_session(uid)
+        self.clear(uid, tombstone=False)
+        self.flow(uid, self._NCM_COOKIE_STEP)
+        self.send(
+            uid,
+            '📋 <b>粘贴 Cookie 更新网易云</b>\n'
+            '请直接发送 Cookie-Editor 导出的网易云 Cookie JSON 文本，或上传 .json / .txt 文件。\n'
+            '收到后我会立即删除含 Cookie 的消息，仅用于保存到 MusicOps，绝不记录或回显内容。\n\n'
+            '/cancel 可取消。',
+            keyboard=[[{'text': '❌ 取消', 'callback_data': 'acct:ncmauth:cancel'}]],
+        )
+
+    @staticmethod
+    def _ncm_normalize_cookie_payload(text):
+        raw = str(text or '').lstrip('\ufeff').strip()
+        if not raw:
+            raise ValueError('Cookie 内容为空')
+        candidate = raw
+        # 兼容 Cookie-Editor 可能带上的站点标签前缀，如 "music.163.com: [...]"
+        m = re.match(r'^[A-Za-z0-9_.\-]+\s*:\s*(\[.*\])\s*$', raw, re.S)
+        if m:
+            candidate = m.group(1)
+        try:
+            parsed = json.loads(candidate)
+        except Exception:
+            raise ValueError('Cookie 需为 Cookie-Editor 导出的 JSON 数组') from None
+        if isinstance(parsed, dict) and isinstance(parsed.get('cookies'), list):
+            parsed = parsed['cookies']
+            candidate = json.dumps(parsed, ensure_ascii=False)
+        if not isinstance(parsed, list) or not parsed:
+            raise ValueError('Cookie JSON 不能为空，请重新导出完整 Cookie')
+        for item in parsed:
+            if not isinstance(item, dict) or not str(item.get('name') or '').strip():
+                raise ValueError('Cookie JSON 条目格式不正确')
+        return candidate.strip()
+
+    @staticmethod
+    def _ncm_redact(text, cookie_text=''):
+        out = str(text or '')
+        secret = str(cookie_text or '').strip()
+        if not out or not secret:
+            return out
+        out = out.replace(secret, '***')
+        for m in re.finditer(r'"value"\s*:\s*"([^"]{4,})"', secret):
+            val = m.group(1)
+            if val:
+                out = out.replace(val, '***')
+        return out
+
+    def _ncm_mark_recovered(self, uid):
+        act = getattr(self, 'activity', None)
+        if act is None:
+            try:
+                from activity import Activity as _Activity
+            except Exception:
+                try:
+                    from integrations.activity import Activity as _Activity
+                except Exception:
+                    _Activity = None
+            if _Activity is not None:
+                state_dir = os.environ.get('STATE_DIR', '').strip() or '/opt/navidrome-plex/state'
+                try:
+                    if Path(state_dir).is_dir():
+                        act = _Activity({'state_dir': state_dir})
+                except Exception:
+                    act = None
+        if act is not None:
+            try:
+                act.recovered('netease-cookie', '网易云音乐登录 Cookie 已更新并恢复正常。', notify=False)
+            except Exception:
+                pass
+        # 容器内无宿主 state_dir 时，交由账号服务进程清理宿主 activity.sqlite 告警状态
+        try:
+            self.client.call(uid, 'netease_recovered')
+        except Exception:
+            pass
+
+    def _handle_ncm_cookie_message(self, uid, msg, entered, raw, doc=None):
+        # 先立即撤回管理员含 Cookie 的消息，再解析与保存；全程不记录/回显 Cookie 内容。
+        self._delete_sensitive_message(uid, msg)
+        if doc:
+            name = str(doc.get('file_name') or doc.get('name') or '').lower()
+            if not name.endswith(('.json', '.txt')):
+                self.send(uid, '仅支持上传 .json 或 .txt 格式的 Cookie 文件，请重新上传，或 /cancel 取消。')
+                return True
+            try:
+                content = self._am_read_document_text(msg, doc)
+            except Exception as exc:
+                LOG.warning('读取网易云 Cookie 文件失败 uid=%s: %s', uid, type(exc).__name__)
+                self.send(uid, '❌ 读取 Cookie 文件失败：' + self.esc(self._am_reason(exc)))
+                return True
+            cookie_text = str(content or '').lstrip('\ufeff').strip()
+        else:
+            if raw.startswith('/'):
+                self.send(uid, '请直接粘贴 Cookie-Editor 导出的 JSON 文本，或发送 /cancel 取消。')
+                return True
+            cookie_text = str(entered or raw or '').lstrip('\ufeff').strip()
+        try:
+            cookie_json = self._ncm_normalize_cookie_payload(cookie_text)
+        except ValueError as exc:
+            self.send(uid, '❌ ' + self.esc(str(exc)) + '\n请重新粘贴 Cookie-Editor 导出的 JSON 数组，或 /cancel 取消。')
+            return True
+        self.clear(uid, tombstone=False)
+        try:
+            res = self._ncm_bridge().save_netease_cookie(cookie_json)
+        except Exception as exc:
+            reason = self._ncm_redact(self._am_reason(exc), cookie_json)
+            LOG.warning('保存网易云 Cookie 失败 uid=%s: %s', uid, type(exc).__name__)
+            self.send(uid, '❌ 网易云 Cookie 保存失败：' + self.esc(reason), keyboard=self._ncm_reject_keyboard())
+            return True
+        if isinstance(res, dict) and res.get('ok') is False:
+            reason = self._ncm_redact(self._am_reason(res), cookie_json)
+            self.send(uid, '❌ 网易云 Cookie 保存失败：' + self.esc(reason), keyboard=self._ncm_reject_keyboard())
+            return True
+        logged_raw = self._ncm_extract_field(res, 'logged_in', 'loggedIn', 'valid', 'authenticated')
+        logged_in = self._am_as_bool(logged_raw)
+        nickname = str(self._ncm_extract_field(res, 'nickname', 'user_name', 'username', 'account_name') or '').strip()
+        vip_txt = self._ncm_format_vip(res)
+        reason = self._ncm_redact(str(self._ncm_extract_field(res, 'error', 'reason', 'message', 'detail') or '').strip(), cookie_json)
+        parts = [p for p in (nickname, vip_txt) if p]
+        detail = f'（{" · ".join(self.esc(p) for p in parts)}）' if parts else ''
+        if logged_in is False:
+            suffix = f'：{self.esc(reason[:160])}' if reason else ''
+            self.send(
+                uid,
+                f'❌ 网易云 Cookie 已提交，但登录验证未通过{suffix}\n请确认 Cookie 完整有效后重试。',
+                keyboard=self._ncm_reject_keyboard(),
+            )
+            return True
+        if logged_in is True:
+            self.send(uid, f'✅ 网易云 Cookie 已更新，当前状态：已登录{detail}。')
+        else:
+            self.send(uid, f'✅ 网易云 Cookie 已更新{detail}。')
+        self._ncm_mark_recovered(uid)
+        return True
 
     @staticmethod
     def _ncm_format_vip(res):
@@ -2186,7 +2379,7 @@ class AccountUI:
             lines.append('❌ 当前状态：已失效 / 未登录')
             if reason:
                 lines.append(f'原因：{self.esc(reason[:160])}')
-            lines.append('\n点击下方按钮在服务器本机生成独立扫码会话，使用手机网易云 App 扫码即可一键刷新。')
+            lines.append('\n点击下方按钮在服务器本机生成独立扫码会话，使用手机网易云 App 扫码即可一键刷新；若扫码被风控拦截，可点击「📋 粘贴 Cookie 导入」。')
         else:
             lines.append('⚠️ 当前状态：未知')
             if reason:
@@ -2281,6 +2474,11 @@ class AccountUI:
                         poll_res = self._ncm_bridge().poll_netease_qr_login(qr_key)
                         consecutive_errors = 0
                     except Exception as exc:
+                        err_text = self._am_reason(exc, fallback='')
+                        if self._ncm_is_rejection_text(err_text) or self._ncm_is_rejection_text(str(exc or '')):
+                            LOG.warning('网易云扫码登录被明确拒绝，停止轮询 uid=%s: %s', target_uid, err_text[:160])
+                            self._ncm_send_rejected(target_uid, err_text)
+                            return
                         consecutive_errors += 1
                         LOG.warning('轮询网易云扫码状态失败 uid=%s (%d): %s', target_uid, consecutive_errors, exc)
                         if consecutive_errors >= 5:
@@ -2299,6 +2497,17 @@ class AccountUI:
                         code_num = int(code_val) if code_val is not None else None
                     except (TypeError, ValueError):
                         code_num = None
+                    poll_reason = self._ncm_poll_reason(poll_res)
+                    if status_str in ('rejected', 'blocked', 'forbidden', 'denied', 'risk', 'risk_control'):
+                        LOG.warning('网易云扫码登录被明确拒绝 status=%s uid=%s: %s', status_str, target_uid, poll_reason[:160])
+                        self._ncm_send_rejected(target_uid, poll_reason or '网易云风控拒绝，请切换其他登录方式')
+                        return
+                    if status_str not in ('expired', 'timeout', 'invalid', 'cancelled', 'canceled') and any(
+                        word in poll_reason for word in ('请切换其他登录方式', '切换其他登录方式', '升级新版本', '风控', '拒绝')
+                    ):
+                        LOG.warning('网易云扫码登录轮询返回明确拒绝 uid=%s: %s', target_uid, poll_reason[:160])
+                        self._ncm_send_rejected(target_uid, poll_reason)
+                        return
                     if code_num == 802 or status_str in ('scanned', 'confirming', 'awaiting_confirm'):
                         if not scanned_notified:
                             scanned_notified = True
@@ -2337,8 +2546,16 @@ class AccountUI:
         if rest in ('start', 'qr', 'retry', 'login'):
             self._ncm_start_qr_login(uid)
             return True
+        if rest in ('cookie', 'cookie_json', 'paste', 'cookie_import'):
+            self._ncm_begin_cookie_input(uid)
+            return True
         if rest in ('cancel', 'cancel_all'):
-            self._ncm_cancel_poll(uid, notify=True)
+            had_cookie = self._ncm_has_cookie_flow(uid)
+            if had_cookie:
+                self.clear(uid, tombstone=False)
+            self._ncm_cancel_poll(uid, notify=not had_cookie)
+            if had_cookie:
+                self.send(uid, '✅ 已取消网易云 Cookie 粘贴。')
             return True
         self.send(uid, '该按钮已失效，请重新 /ncm_auth。')
         return True
@@ -2596,6 +2813,8 @@ class AccountUI:
                 self.send(uid,'仅管理员可用。');return True
             if args in ('start', 'qr', 'login'):
                 self._ncm_start_qr_login(uid)
+            elif args in ('cookie', 'paste', 'cookie_json'):
+                self._ncm_begin_cookie_input(uid)
             else:
                 self.render_ncm_auth_status(uid)
             return True
@@ -2609,7 +2828,7 @@ class AccountUI:
             return True
         if chat.get('type','private')!='private':
             if cmd in commands: self.private_link(chat_id);return True
-            if self._is_admin(uid) and self._am_has_flow(uid) and (doc or not raw.startswith('/')):
+            if self._is_admin(uid) and (self._am_has_flow(uid) or self._ncm_has_cookie_flow(uid)) and (doc or not raw.startswith('/')):
                 self._delete_sensitive_message(uid, msg)
                 self.send(chat_id or uid, '请私聊机器人操作。')
                 return True
@@ -2724,6 +2943,18 @@ class AccountUI:
                                 '\nPlex：'+('已同步' if result.get('plex_ready') else '绑定后自动同步'))
             return True
         if self._is_admin(uid):
+            cookie_flow = self._ncm_cookie_flow(uid)
+            if cookie_flow is not None:
+                try:
+                    cookie_expired = time.time() > float(cookie_flow.get('until') or 0)
+                except (TypeError, ValueError):
+                    cookie_expired = True
+                if cookie_expired:
+                    self.clear(uid, tombstone=False)
+                    self.send(uid, '本次 Cookie 粘贴已超时，请重新 /ncm_auth。')
+                    return True
+                self._handle_ncm_cookie_message(uid, msg, entered, raw, doc)
+                return True
             had_am_flow = self._am_has_flow(uid)
             am_flow = self._am_active_flow(uid) if had_am_flow else None
             if had_am_flow and not am_flow:

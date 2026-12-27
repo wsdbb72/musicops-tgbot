@@ -27,6 +27,7 @@ if PLUGIN_DIR not in sys.path:
     sys.path.insert(0, PLUGIN_DIR)
 
 CONFIG_PATH = Path(PLUGIN_DIR) / 'account-config.json'
+PRESENTED_SIGNATURE = '- Presented by MusicOps'
 COVER_DIR = Path(PLUGIN_DIR) / 'chart-covers'
 COVER_VERSION = 3
 STATE_PATH = Path(PLUGIN_DIR) / 'state/chart-pin-state.json'
@@ -131,6 +132,30 @@ def log(message):
     print(time.strftime('%Y-%m-%d %H:%M:%S'), message, flush=True)
 
 
+def apply_presented_signature(value):
+    """幂等追加歌单署名：空注释直接写入；已有其他内容换行追加；重复签名去重保留末尾 1 次。"""
+    text = str(value or '').strip()
+    if not text:
+        return PRESENTED_SIGNATURE
+    count = text.count(PRESENTED_SIGNATURE)
+    if count == 0:
+        return text + '\n' + PRESENTED_SIGNATURE
+    if count == 1:
+        return text
+    lines = [line for line in text.splitlines() if PRESENTED_SIGNATURE not in line]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    body = '\n'.join(lines).strip()
+    return (body + '\n' + PRESENTED_SIGNATURE) if body else PRESENTED_SIGNATURE
+
+
+def strip_presented_signature(value):
+    """移除误加的歌单署名行并保留原有其他注释内容（用于清理非托管歌单）。"""
+    text = str(value or '')
+    lines = [line for line in text.splitlines() if line.strip() != PRESENTED_SIGNATURE]
+    return '\n'.join(lines).strip()
+
+
 def norm_name(value):
     text = unicodedata.normalize('NFKC', str(value or '')).strip().casefold()
     text = re.sub(r'^[#!•·]+\s*', '', text)
@@ -152,6 +177,97 @@ def load_json(path, default):
         return json.loads(Path(path).read_text(encoding='utf-8'))
     except Exception:
         return default
+
+
+def _state_dir(cfg):
+    value = str((cfg or {}).get('state_dir') or '').strip()
+    return Path(value) if value else STATE_PATH.parent
+
+
+def load_managed_playlist_ids(cfg):
+    """读取 bot 导入/订阅同步/每日推荐状态，返回应带署名的 (nav_ids, plex_ids)。
+
+    仅覆盖 5 个排行榜歌单（名称匹配 TARGETS）与 bot 状态中有记录的歌单；
+    用户手动创建且无状态记录的歌单不在此集合中。
+    """
+    state_dir = _state_dir(cfg)
+    nav_ids, plex_ids = set(), set()
+
+    def read(path):
+        try:
+            return json.loads(Path(path).read_text(encoding='utf-8'))
+        except Exception:
+            return None
+
+    for path in sorted(state_dir.glob('playlist-imports*.json')):
+        if path.name.endswith('.lock'):
+            continue
+        data = read(path)
+        if not isinstance(data, dict):
+            continue
+        for uid, entries in data.items():
+            if str(uid).startswith('_') or not isinstance(entries, dict):
+                continue
+            for entry in entries.values():
+                if not isinstance(entry, dict):
+                    continue
+                for key in ('nav_id', 'nav_playlist_id'):
+                    if entry.get(key):
+                        nav_ids.add(str(entry[key]))
+                for key in ('plex_id', 'plex_playlist_id'):
+                    if entry.get(key):
+                        plex_ids.add(str(entry[key]))
+
+    data = read(state_dir / 'sub-playlist-sync.json')
+    if isinstance(data, dict):
+        items = data.get('items') if isinstance(data.get('items'), dict) else data
+        for entry in items.values():
+            if isinstance(entry, dict) and entry.get('nav_pl_id'):
+                nav_ids.add(str(entry['nav_pl_id']))
+
+    data = read(state_dir / 'daily-playlists.json')
+    if isinstance(data, dict):
+        for entry in data.values():
+            if isinstance(entry, dict):
+                if entry.get('nav_id'):
+                    nav_ids.add(str(entry['nav_id']))
+                if entry.get('plex_id'):
+                    plex_ids.add(str(entry['plex_id']))
+
+    data = read(state_dir / 'chart-pin-state.json')
+    if isinstance(data, dict):
+        for pid in (data.get('navidrome') or {}):
+            nav_ids.add(str(pid))
+    data = read(state_dir / 'apple-charts-state.json')
+    if isinstance(data, dict):
+        for entry in data.get('navidrome') or []:
+            if isinstance(entry, dict) and entry.get('playlist_id'):
+                nav_ids.add(str(entry['playlist_id']))
+
+    # library_sync 双向同步的 Plex 副本：仅当 Navidrome 端属于 bot 托管时才算托管，
+    # 避免把用户自建歌单在另一端同步出的副本误纳入。
+    for path in sorted(state_dir.glob('library-sync-*.json')):
+        data = read(path)
+        if not isinstance(data, dict):
+            continue
+        for pair in data.get('pairs') or []:
+            if not isinstance(pair, dict) or pair.get('deleted'):
+                continue
+            nav_id = str(pair.get('nav') or '')
+            plex_id = str(pair.get('plex') or '')
+            if nav_id in nav_ids and plex_id:
+                plex_ids.add(plex_id)
+    return nav_ids, plex_ids
+
+
+def nav_playlist_is_managed(row, managed_nav_ids=()):
+    pid = str((row or {}).get('id') or '')
+    return pid in {str(x) for x in managed_nav_ids} or target_for_name((row or {}).get('name') or '') is not None
+
+
+def plex_playlist_is_managed(item, managed_plex_ids=()):
+    rid = str((item or {}).get('ratingKey') or '')
+    return rid in {str(x) for x in managed_plex_ids} or target_for_name((item or {}).get('title') or '') is not None
 
 
 def save_json_atomic(path, payload):
@@ -385,6 +501,8 @@ def nav_request(token, method, path, data=None, headers=None, timeout=20):
             return response.status, response.read()
     except urllib.error.HTTPError as error:
         return error.code, error.read()
+    except Exception as error:
+        return 0, str(error).encode()
 
 
 def nav_list_playlists(token):
@@ -412,6 +530,15 @@ def nav_upload_cover(token, playlist_id, cover_path):
     return status, payload[:120].decode('utf-8', 'replace')
 
 
+def nav_update_comment(token, playlist_id, comment):
+    body = json.dumps({'comment': comment}).encode('utf-8')
+    status, payload = nav_request(
+        token, 'PUT', '/api/playlist/%s' % urllib.parse.quote(playlist_id),
+        data=body, headers={'Content-Type': 'application/json'}, timeout=20,
+    )
+    return status, payload
+
+
 def nav_uploaded_image(cfg, playlist_id):
     try:
         with sqlite3.connect('file:' + cfg['nav_db'] + '?mode=ro', uri=True, timeout=5) as db:
@@ -436,7 +563,8 @@ def nav_rename(cfg, playlist_id, owner, new_name):
 
 
 def pin_navidrome(cfg, covers, state):
-    result = {'renamed': [], 'covers': [], 'skipped': [], 'errors': []}
+    result = {'renamed': [], 'covers': [], 'comments': [], 'comments_cleaned': [],
+              'comments_skipped': 0, 'skipped': [], 'errors': []}
     try:
         token = nav_login(cfg)
         rows = nav_list_playlists(token)
@@ -444,6 +572,37 @@ def pin_navidrome(cfg, covers, state):
         result['errors'].append('login/list failed: %s: %s' % (type(error).__name__, str(error)[:120]))
         log('navidrome ERROR %s' % result['errors'][-1])
         return result
+
+    managed_nav_ids, _managed_plex_ids = load_managed_playlist_ids(cfg)
+    for row in rows:
+        pid = row.get('id')
+        if not pid:
+            continue
+        current = row.get('comment') or ''
+        if nav_playlist_is_managed(row, managed_nav_ids):
+            desired = apply_presented_signature(current)
+            action = 'comment'
+        elif PRESENTED_SIGNATURE in current:
+            desired = strip_presented_signature(current)
+            action = 'clean'
+        else:
+            result['comments_skipped'] += 1
+            continue
+        if desired == current:
+            result['comments_skipped'] += 1
+            continue
+        status, payload = nav_update_comment(token, pid, desired)
+        if status == 200:
+            if action == 'clean':
+                result['comments_cleaned'].append((pid, row.get('name') or ''))
+                log('navidrome clean comment %s (%s)' % (pid, row.get('name') or ''))
+            else:
+                result['comments'].append((pid, row.get('name') or ''))
+                log('navidrome comment %s (%s)' % (pid, row.get('name') or ''))
+        else:
+            result['errors'].append('%s %s HTTP %s %s' % (
+                action, pid, status, payload[:80].decode('utf-8', 'replace')))
+            log('navidrome ERROR %s' % result['errors'][-1])
 
     nav_state = state.setdefault('navidrome', {})
     managed_ids = None
@@ -538,7 +697,7 @@ def plex_request(token, method, path, data=None, headers=None, timeout=20):
         return 0, str(error).encode()
 
 
-def plex_playlists(token):
+def plex_all_playlists(token):
     status, body = plex_request(token, 'GET', '/playlists?playlistType=audio', timeout=20)
     if status != 200:
         return []
@@ -550,16 +709,36 @@ def plex_playlists(token):
     for node in list(root):
         if node.tag not in ('Playlist', 'Metadata'):
             continue
+        if not node.attrib.get('ratingKey'):
+            continue
         title = node.attrib.get('title') or ''
-        target = target_for_name(title)
-        if target and node.attrib.get('ratingKey'):
-            items.append({
-                'ratingKey': str(node.attrib['ratingKey']), 'title': title,
-                'titleSort': node.attrib.get('titleSort') or '',
-                'leafCount': node.attrib.get('leafCount') or '0',
-                'thumb': node.attrib.get('thumb') or '', 'target': target,
-            })
+        items.append({
+            'ratingKey': str(node.attrib['ratingKey']), 'title': title,
+            'summary': node.attrib.get('summary') or '',
+            'titleSort': node.attrib.get('titleSort') or '',
+            'leafCount': node.attrib.get('leafCount') or '0',
+            'thumb': node.attrib.get('thumb') or '',
+            'target': target_for_name(title),
+        })
     return items
+
+
+def plex_playlists(token):
+    return [item for item in plex_all_playlists(token) if item.get('target')]
+
+
+def list_plex_all(tokens):
+    found = {}
+    def worker(item):
+        label, token = item
+        return label, token, plex_all_playlists(token)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        for label, token, items in pool.map(worker, tokens):
+            for item in items:
+                rid = item['ratingKey']
+                if rid not in found:
+                    found[rid] = dict(item, token=token, owner_label=label)
+    return found
 
 
 def list_plex_targets(tokens):
@@ -574,6 +753,30 @@ def list_plex_targets(tokens):
                 if rid not in found:
                     found[rid] = dict(item, token=token, owner_label=label)
     return found
+
+
+def _update_plex_comment(item, managed=None):
+    rid = item['ratingKey']
+    current = item.get('summary') or ''
+    if managed is None:
+        managed = plex_playlist_is_managed(item)
+    if managed:
+        desired = apply_presented_signature(current)
+        if desired == current:
+            return 'skipped', None
+        params = urllib.parse.urlencode({'summary': desired, 'summary.locked': '1'})
+        outcome = 'updated'
+    else:
+        if PRESENTED_SIGNATURE not in current:
+            return 'skipped', None
+        desired = strip_presented_signature(current)
+        params = urllib.parse.urlencode({'summary': desired, 'summary.locked': '0'})
+        outcome = 'cleaned'
+    status, body = plex_request(item['token'], 'PUT', '/playlists/%s?%s' % (rid, params), timeout=20)
+    if status not in (200, 201):
+        return 'error', 'plex %s comment %s HTTP %s %s' % (
+            'managed' if managed else 'cleanup', rid, status, body[:80].decode('utf-8', 'replace'))
+    return outcome, {'rid': rid, 'title': item.get('title') or ''}
 
 
 def _plex_connect(plex_db, read_only=False, timeout=15):
@@ -695,9 +898,36 @@ def _pin_one_plex(plex_db, token, rid, item, cover_path, cover_hash, entry):
 
 
 def pin_plex(cfg, covers, state):
-    result = {'updated': [], 'covers': [], 'skipped': [], 'errors': []}
+    result = {'updated': [], 'covers': [], 'comments': [], 'comments_cleaned': [],
+              'comments_skipped': 0, 'skipped': [], 'errors': []}
     owner_token, tokens, plex_db = load_plex_config(cfg)
-    found = list_plex_targets(tokens)
+    _managed_nav_ids, managed_plex_ids = load_managed_playlist_ids(cfg)
+    all_playlists = list_plex_all(tokens)
+    log('plex all playlists: %d' % len(all_playlists))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+        futures = {
+            pool.submit(_update_plex_comment, item, plex_playlist_is_managed(item, managed_plex_ids)): item
+            for item in all_playlists.values()
+        }
+        for future in concurrent.futures.as_completed(futures):
+            item = futures[future]
+            try:
+                outcome, payload = future.result()
+            except Exception as error:
+                outcome, payload = 'error', 'plex comment %s failed: %s: %s' % (
+                    item['ratingKey'], type(error).__name__, str(error)[:120])
+            if outcome == 'error':
+                result['errors'].append(payload)
+                log('plex ERROR %s' % payload)
+            elif outcome == 'skipped':
+                result['comments_skipped'] += 1
+            elif outcome == 'cleaned':
+                result['comments_cleaned'].append((payload['rid'], payload['title']))
+                log('plex clean summary %s (%s)' % (payload['rid'], payload['title']))
+            else:
+                result['comments'].append((payload['rid'], payload['title']))
+                log('plex comment %s (%s)' % (payload['rid'], payload['title']))
+    found = {rid: item for rid, item in all_playlists.items() if item.get('target')}
     log('plex matched target playlists: %d' % len(found))
     plex_state = state.setdefault('plex', {})
     cover_hashes = {key: file_sha256(path) for key, path in covers.items()}
@@ -746,9 +976,14 @@ def main():
     plex_result = pin_plex(cfg, covers, state)
     state['updated_at'] = int(time.time())
     save_json_atomic(STATE_PATH, state)
-    log('summary navidrome renamed=%d covers=%d skipped=%d errors=%d; plex updated=%d covers=%d skipped=%d errors=%d' % (
-        len(nav_result['renamed']), len(nav_result['covers']), len(nav_result['skipped']), len(nav_result['errors']),
-        len(plex_result['updated']), len(plex_result['covers']), len(plex_result['skipped']), len(plex_result['errors'])))
+    log('summary navidrome renamed=%d covers=%d comments=%d comments_cleaned=%d comments_skipped=%d skipped=%d errors=%d; '
+        'plex updated=%d covers=%d comments=%d comments_cleaned=%d comments_skipped=%d skipped=%d errors=%d' % (
+            len(nav_result['renamed']), len(nav_result['covers']), len(nav_result['comments']),
+            len(nav_result['comments_cleaned']), nav_result['comments_skipped'],
+            len(nav_result['skipped']), len(nav_result['errors']),
+            len(plex_result['updated']), len(plex_result['covers']), len(plex_result['comments']),
+            len(plex_result['comments_cleaned']), plex_result['comments_skipped'],
+            len(plex_result['skipped']), len(plex_result['errors'])))
     return 0 if not (nav_result['errors'] or plex_result['errors']) else 1
 
 

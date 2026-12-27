@@ -653,6 +653,15 @@ def _write_playlist_for_user(config, state_path, user_id, username, client, song
         save_state(state_path, state)
         comment = '[MusicOps Daily] ' + day + '；Last.fm 相似歌曲；' + (
             '依据本人的播放与收藏记录' if personalized else '使用公开推荐与本地曲库冷启动')
+        try:
+            from pin_chart_playlists import apply_presented_signature
+        except Exception:
+            import sys
+            _here = os.path.dirname(os.path.abspath(__file__))
+            if _here not in sys.path:
+                sys.path.insert(0, _here)
+            from pin_chart_playlists import apply_presented_signature
+        comment = apply_presented_signature(comment)
         client.call('updatePlaylist', playlistId=playlist_id, public='false', comment=comment, name=name)
         verified = client.call('getPlaylist', id=playlist_id)['playlist']
         if verified.get('public') or verified.get('owner') != username:

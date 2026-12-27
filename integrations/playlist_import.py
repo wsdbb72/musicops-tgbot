@@ -1958,6 +1958,33 @@ def _is_explicit_playlist_missing(err) -> bool:
     return bool(re.search(r'["\']?code["\']?\s*[=:]\s*70\b', msg)) or bool(re.search(r'\bcode=70\b', msg, re.I))
 
 
+def _apply_presented_signature(value):
+    try:
+        from pin_chart_playlists import apply_presented_signature
+    except Exception:
+        import sys
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        from pin_chart_playlists import apply_presented_signature
+    return apply_presented_signature(value)
+
+
+def _ensure_nav_playlist_signature(client, playlist_id, existing_comment=None):
+    """写入/更新歌单后补齐统一署名；existing_comment 为 None 时读取当前歌单注释。"""
+    if not playlist_id:
+        return
+    try:
+        if existing_comment is None:
+            pl = (client.call('getPlaylist', id=playlist_id) or {}).get('playlist') or {}
+            existing_comment = pl.get('comment') or ''
+        desired = _apply_presented_signature(existing_comment)
+        if desired != (existing_comment or ''):
+            client.call('updatePlaylist', playlistId=playlist_id, comment=desired)
+    except Exception as err:
+        logger.warning('歌单署名更新失败 %s: %s', playlist_id, str(err)[:120])
+
+
 def _load_nav_playlist_via_db(service, uid, nav_pl_id='', name=''):
     """若本机可只读访问 nav_db，直接读取私有歌单与严格保序的曲目序列，避免大歌单 getPlaylist HTTP 超时。"""
     nav_db = (getattr(service, 'config', None) or {}).get('nav_db')
@@ -1999,6 +2026,13 @@ def _load_nav_playlist_via_db(service, uid, nav_pl_id='', name=''):
             if not pl_row:
                 return {'found': False, 'playlist': None, 'reason': miss_reason}
             pid, pname, pub, _, _ = pl_row
+            comment = ''
+            try:
+                crow = db.execute('SELECT comment FROM playlist WHERE id = ?', (str(pid),)).fetchone()
+                if crow:
+                    comment = str(crow[0] or '')
+            except Exception:
+                comment = ''
             track_rows = db.execute(
                 'SELECT m.id, m.title, m.artist, m.album, m.duration, m.missing '
                 'FROM playlist_tracks pt '
@@ -2016,6 +2050,7 @@ def _load_nav_playlist_via_db(service, uid, nav_pl_id='', name=''):
                 'playlist': {
                     'id': str(pid),
                     'name': str(pname or ''),
+                    'comment': comment,
                     'public': bool(pub),
                     'songCount': total_tracks,
                     'entry': [
@@ -2056,6 +2091,7 @@ def _sync_single_subscription(service, record, prefetched_playlist=None):
     existing_entries = []
     playlist_exists = False
     allow_name_lookup = False
+    pl_obj = None
 
     def _validate_pl(pl_obj):
         if not pl_obj or not pl_obj.get('id'):
@@ -2141,6 +2177,10 @@ def _sync_single_subscription(service, record, prefetched_playlist=None):
                             existing_entries = pl_obj.get('entry') or []
                             playlist_exists = True
                             break
+
+    base_comment = None
+    if playlist_exists and isinstance(pl_obj, dict) and 'comment' in pl_obj:
+        base_comment = pl_obj.get('comment') or ''
 
     existing_ids = [str(x.get('id')) for x in existing_entries if x.get('id')]
     existing_id_set = set(existing_ids)
@@ -2236,6 +2276,7 @@ def _sync_single_subscription(service, record, prefetched_playlist=None):
     reordered = False
 
     # 4. 写入 Navidrome 私有歌单：纯尾部追加用 updatePlaylist，中间插入或乱序时用 createPlaylist(playlistId=...) 原地保序重写。
+    comment_sent = False
     if desired_ids and order_changed:
         is_pure_tail_append = (
             playlist_exists
@@ -2272,12 +2313,26 @@ def _sync_single_subscription(service, record, prefetched_playlist=None):
                 if rewrite_existing_id:
                     _restore_playlist_after_failure(client, rewrite_existing_id, pl_name, existing_ids)
                 raise
+            comment_sent = False
             try:
-                client.call('updatePlaylist', playlistId=nav_pl_id, public='false')
+                update_kwargs = {'playlistId': nav_pl_id, 'public': 'false'}
+                if base_comment is not None:
+                    desired_comment = _apply_presented_signature(base_comment)
+                    if desired_comment != base_comment:
+                        update_kwargs['comment'] = desired_comment
+                        comment_sent = True
+                elif not playlist_exists:
+                    update_kwargs['comment'] = _apply_presented_signature('')
+                    comment_sent = True
+                client.call('updatePlaylist', **update_kwargs)
             except Exception:
                 pass
             playlist_exists = True
 
+    if nav_pl_id and not comment_sent and base_comment is not None:
+        desired_comment = _apply_presented_signature(base_comment)
+        if desired_comment != base_comment:
+            _ensure_nav_playlist_signature(client, nav_pl_id, base_comment)
     final_nav_count = len(desired_ids) if order_changed else len(existing_ids)
     missing_after = sum(1 for sid in ordered_slots if not sid)
     return {
@@ -2327,6 +2382,7 @@ def _restore_playlist_after_failure(client, playlist_id, name, original_ids):
             chunk = list(original_ids[offset:offset + WRITE_BATCH_SIZE])
             if chunk:
                 client.call('updatePlaylist', playlistId=playlist_id, songIdToAdd=chunk)
+        _ensure_nav_playlist_signature(client, playlist_id)
         return True
     except Exception as err:
         logger.warning('歌单重写失败后恢复原曲目失败 %s: %s', playlist_id, err)
@@ -2802,6 +2858,7 @@ def apply_stage(service, uid, key, mode, skip_auto_fill=False, tg=None):
     first_chunk = songs[:WRITE_BATCH_SIZE]
     args = {'name': name, 'songId': first_chunk, 'public': 'false'}
     playlist_id = previous.get('nav_id') if mode == 'overwrite' else None
+    existing_pl = None
     original_entries = []
     original_name = name
     if playlist_id:
@@ -2890,6 +2947,8 @@ def apply_stage(service, uid, key, mode, skip_auto_fill=False, tg=None):
         client.call('updatePlaylist', playlistId=new_id, public='false')
     except Exception:
         pass
+    existing_comment = (existing_pl.get('comment') or '') if isinstance(existing_pl, dict) else ''
+    _ensure_nav_playlist_signature(client, new_id, existing_comment)
     actual = client.call('getPlaylist', id=new_id).get('playlist') or {}
     entries = [x.get('id') for x in (actual.get('entry') or [])]
 
@@ -3364,6 +3423,7 @@ def merge_playlists_stage(service, uid, target_name, sources, target_playlist_id
         total_count = len(ordered_new_ids)
         final_name = target_name
 
+    _ensure_nav_playlist_signature(client, playlist_id)
     plex_synced, plex_sync_status = _maybe_sync_merged_playlist_to_plex(service, uid, playlist_id, final_name)
     missing_urls = [
         item.get('source') for item in source_results

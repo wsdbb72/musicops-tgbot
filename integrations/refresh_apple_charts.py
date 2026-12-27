@@ -348,12 +348,26 @@ def update_navidrome_charts(cfg, payloads, client):
         log('navidrome list ERROR %s: %s' % (type(error).__name__, str(error)[:120]))
         return results
     existing = {}
+    existing_rows = {}
     for row in rows:
         if row.get('owner') != OWNER:
             continue
         chart = chart_for_playlist_name(row.get('name') or '')
         if chart:
             existing.setdefault(chart['key'], []).append(row['id'])
+            existing_rows[row['id']] = row
+    from pin_chart_playlists import apply_presented_signature
+
+    def ensure_comment(pid, current_comment, force=False):
+        if not pid:
+            return
+        desired = apply_presented_signature(current_comment)
+        if not force and desired == current_comment:
+            return
+        try:
+            client.call('updatePlaylist', playlistId=pid, comment=desired)
+        except Exception as error:
+            log('navidrome comment ERROR %s: %s' % (pid, str(error)[:120]))
     for chart in CHARTS:
         payload = payloads.get(chart['key']) or {}
         if payload.get('error'):
@@ -364,6 +378,7 @@ def update_navidrome_charts(cfg, payloads, client):
         pids = existing.get(chart['key']) or []
         pid = pids[0] if pids else None
         if pid and not nav_ids:
+            ensure_comment(pid, (existing_rows.get(pid) or {}).get('comment') or '')
             results.append({'key': chart['key'], 'name': chart['name'], 'action': 'kept_empty_guard',
                             'playlist_id': pid, 'count': 0})
             log('navidrome %-28s kept (0 matched, keep existing)' % chart['name'])
@@ -394,6 +409,8 @@ def update_navidrome_charts(cfg, payloads, client):
                                 'error': '%s: %s' % (type(error).__name__, str(error)[:120]), 'count': len(nav_ids)})
                 log('navidrome %s ERROR %s' % (chart['name'], results[-1]['error']))
                 continue
+        current_comment = (existing_rows.get(pid) or {}).get('comment') or ''
+        ensure_comment(pid, current_comment, force=(action != 'unchanged'))
         results.append({'key': chart['key'], 'name': chart['name'], 'action': action,
                         'playlist_id': pid, 'count': len(nav_ids)})
         log('navidrome %-28s %-9s id=%s tracks=%d' % (chart['name'], action, pid, len(nav_ids)))
@@ -432,6 +449,16 @@ def plex_playlist_item_ids(token, rid):
     return [str(node.attrib.get('ratingKey')) for node in list(root) if node.attrib.get('ratingKey')]
 
 
+def set_plex_playlist_summary(token, rid):
+    """新建 Plex 歌单时默认写入统一署名并锁定 summary，防止被重置。"""
+    from pin_chart_playlists import apply_presented_signature
+    params = urllib.parse.urlencode({
+        'summary': apply_presented_signature(''), 'summary.locked': '1'})
+    status, body = plex_request(token, 'PUT', '/playlists/%s?%s' % (rid, params))
+    if status not in (200, 201):
+        log('plex summary %s HTTP %s %s' % (rid, status, body[:80].decode('utf-8', 'replace')))
+
+
 def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, items):
     """为一个 Plex 账号创建/更新 4 个 Apple 榜单歌单，返回 (created, updated, unchanged, errors)。"""
     counts = {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': []}
@@ -467,6 +494,14 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
                 if status not in (200, 201):
                     counts['errors'].append('%s %s: empty playlist create HTTP %s' % (label, chart['plex_name'], status))
                     continue
+                try:
+                    empty_root = ET.fromstring(body) if body.strip() else None
+                    for child in list(empty_root or []):
+                        if child.attrib.get('ratingKey'):
+                            set_plex_playlist_summary(token, child.attrib['ratingKey'])
+                            break
+                except Exception:
+                    pass
                 counts['created'] += 1
                 continue
             def uri(batch):
@@ -498,6 +533,7 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
                     counts['errors'].append('%s %s: append HTTP %s %s' % (
                         label, chart['plex_name'], put_status, put_body[:80].decode('utf-8', 'replace')))
                     break
+            set_plex_playlist_summary(token, new_id)
             if old_ids:
                 counts['updated'] += 1
             else:

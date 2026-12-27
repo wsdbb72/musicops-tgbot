@@ -1,7 +1,7 @@
 """Private daily playlists using each user's own local listening history and Last.fm."""
 import base64
 import collections
-from contextlib import closing
+from contextlib import closing, contextmanager
 import datetime as dt
 import hashlib
 import json
@@ -542,13 +542,137 @@ def save_state(path, state):
                 pass
 
 
+_LOCK_STATE_GUARD = threading.Lock()
+_LOCK_STATE = {}
+
+
+def _thread_lock_for(path):
+    key = str(Path(path).resolve())
+    with _LOCK_STATE_GUARD:
+        lock = _LOCK_STATE.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LOCK_STATE[key] = lock
+        return lock
+
+
+@contextmanager
+def _integration_lock(state_dir, wait_seconds=0.0):
+    """短时获取 integration.lock，仅包裹真正写入 Navidrome 歌单与状态文件的阶段。"""
+    lock_dir = Path(state_dir)
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / 'integration.lock'
+    lock_fp = open(lock_path, 'a', encoding='utf-8')
+    acquired = False
+    fcntl = None
+    try:
+        try:
+            from job_lock import acquire as _job_acquire
+        except ImportError:
+            _job_acquire = None
+        try:
+            import fcntl as _fcntl
+            fcntl = _fcntl
+        except ImportError:
+            fcntl = None
+        if _job_acquire is not None:
+            acquired = bool(_job_acquire(lock_fp, wait_seconds))
+            yield acquired
+            return
+        if fcntl is not None:
+            deadline = time.monotonic() + max(0.0, float(wait_seconds or 0.0))
+            while True:
+                try:
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.1)
+            yield acquired
+            return
+        rlock = _thread_lock_for(lock_path)
+        wait = max(0.0, float(wait_seconds or 0.0))
+        if wait > 0:
+            acquired = bool(rlock.acquire(timeout=wait))
+        else:
+            acquired = bool(rlock.acquire(blocking=False))
+        if acquired:
+            try:
+                yield True
+            finally:
+                rlock.release()
+        else:
+            yield False
+    finally:
+        if acquired and fcntl is not None:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        try:
+            lock_fp.close()
+        except Exception:
+            pass
+
+
 def recommendation_day(now=None):
     zone = dt.timezone(dt.timedelta(hours=8))
     now = now.astimezone(zone) if now is not None else dt.datetime.now(zone)
     return (now.date() - dt.timedelta(days=1) if now.hour < 6 else now.date()).isoformat()
 
 
-def run(config, force=False, user_filter=None):
+def _write_playlist_for_user(config, state_path, user_id, username, client, songs,
+                             personalized, day, previous, lock_wait_seconds):
+    with _integration_lock(config['state_dir'], wait_seconds=lock_wait_seconds) as acquired:
+        if not acquired:
+            LOG.warning('integration.lock busy; scheduled daily update will retry.')
+            raise RuntimeError('Integration job is busy; scheduled daily update will retry.')
+        state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
+        previous = state.get(user_id, previous)
+        owned = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
+        existing = next((p for p in owned if p.get('id') == previous.get('nav_id')
+                         and p.get('owner') == username), None)
+        name = '每日推荐 · ' + username
+        if existing is None:
+            # Recover managed playlists after interrupted state writes; do not adopt unrelated lists.
+            existing = next((p for p in owned if p.get('owner') == username and
+                p.get('name') in (name, '每日推荐 · Last.fm') and (p.get('comment') or '').startswith('[MusicOps Daily]')), None)
+        args = {'songId': [song['id'] for song in songs]}
+        if existing:
+            client.call('updatePlaylist', playlistId=existing['id'], public='false')
+            args['playlistId'] = existing['id']
+        else:
+            args['name'] = name
+        result = client.call('createPlaylist', **args)['playlist']
+        playlist_id = result['id']
+        # Journal the returned ID before follow-up calls so a retry updates this list.
+        pending = {**previous, 'nav_id': playlist_id, 'needs_regeneration': True}
+        state[user_id] = pending
+        save_state(state_path, state)
+        comment = '[MusicOps Daily] ' + day + '；Last.fm 相似歌曲；' + (
+            '依据本人的播放与收藏记录' if personalized else '使用公开推荐与本地曲库冷启动')
+        client.call('updatePlaylist', playlistId=playlist_id, public='false', comment=comment, name=name)
+        verified = client.call('getPlaylist', id=playlist_id)['playlist']
+        if verified.get('public') or verified.get('owner') != username:
+            raise RuntimeError('Private playlist verification failed')
+        record = {'date': day, 'nav_id': playlist_id, 'song_ids': [s['id'] for s in songs],
+                  'name': name,
+                  'personalized': personalized, 'count': len(songs),
+                  'plex': 'pending_user_binding'}
+        if previous.get('plex_id'):
+            record['plex_id'] = previous['plex_id']
+            record['plex_date'] = None
+        if previous.get('plex_pending_delete'):
+            record['plex_pending_delete'] = list(previous['plex_pending_delete'])
+        state[user_id] = record
+        save_state(state_path, state)
+        return {'user_id': user_id, 'status': 'updated', 'count': len(songs),
+                'personalized': personalized, 'private': True}
+
+
+def run(config, force=False, user_filter=None, lock_wait_seconds=0.0):
     day = recommendation_day()
     if not config.get('nav_db') or _media_db_signature(config.get('nav_db')) is None:
         report = {'date': day, 'results': []}
@@ -570,6 +694,7 @@ def run(config, force=False, user_filter=None):
             continue
         client = Client(config.get('nav_url', 'http://127.0.0.1:4533'), username, password)
         try:
+            # 耗时只读查询、Last.fm 外部请求与曲库匹配全部在 integration.lock 之外完成。
             seeds, history, personalized = seeds_for(config, user_id, day)
             # 先按用户 Navidrome 音乐库权限过滤；绑定 Plex 时再与 Plex 投影集合取交集。
             allowed_ids = _allowed_media_ids(config, user_id)
@@ -622,59 +747,27 @@ def run(config, force=False, user_filter=None):
                 # Retain the last good playlist on network failure or insufficient matches.
                 results.append({'user_id': user_id, 'status': 'no_matches_preserved_previous'})
                 continue
-            owned = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
-            existing = next((p for p in owned if p.get('id') == previous.get('nav_id')
-                             and p.get('owner') == username), None)
-            name = '每日推荐 · ' + username
-            if existing is None:
-                # Recover managed playlists after interrupted state writes; do not adopt unrelated lists.
-                existing = next((p for p in owned if p.get('owner') == username and
-                    p.get('name') in (name, '每日推荐 · Last.fm') and (p.get('comment') or '').startswith('[MusicOps Daily]')), None)
-            args = {'songId': [song['id'] for song in songs]}
-            if existing:
-                client.call('updatePlaylist', playlistId=existing['id'], public='false')
-                args['playlistId'] = existing['id']
-            else:
-                args['name'] = name
-            result = client.call('createPlaylist', **args)['playlist']
-            playlist_id = result['id']
-            # Journal the returned ID before follow-up calls so a retry updates this list.
-            pending = {**previous, 'nav_id': playlist_id, 'needs_regeneration': True}
-            state[user_id] = pending
-            save_state(path, state)
-            comment = '[MusicOps Daily] ' + day + '；Last.fm 相似歌曲；' + (
-                '依据本人的播放与收藏记录' if personalized else '使用公开推荐与本地曲库冷启动')
-            client.call('updatePlaylist', playlistId=playlist_id, public='false', comment=comment, name=name)
-            verified = client.call('getPlaylist', id=playlist_id)['playlist']
-            if verified.get('public') or verified.get('owner') != username:
-                raise RuntimeError('Private playlist verification failed')
-            record = {'date': day, 'nav_id': playlist_id, 'song_ids': [s['id'] for s in songs],
-                      'name': name,
-                      'personalized': personalized, 'count': len(songs),
-                      'plex': 'pending_user_binding'}
-            if previous.get('plex_id'):
-                record['plex_id'] = previous['plex_id']
-                record['plex_date'] = None
-            if previous.get('plex_pending_delete'):
-                record['plex_pending_delete'] = list(previous['plex_pending_delete'])
-            state[user_id] = record
-            save_state(path, state)
-            results.append({'user_id': user_id, 'status': 'updated', 'count': len(songs),
-                            'personalized': personalized, 'private': True})
+            results.append(_write_playlist_for_user(
+                config, path, user_id, username, client, songs, personalized, day, previous, lock_wait_seconds
+            ))
         except Exception as error:
             results.append({'user_id': user_id, 'status': 'failed', 'error': type(error).__name__})
     report = {'date': day, 'results': results}
-    save_state(Path(config['state_dir']) / 'daily-last-run.json', report)
+    with _integration_lock(config['state_dir'], wait_seconds=lock_wait_seconds) as acquired:
+        if acquired:
+            save_state(Path(config['state_dir']) / 'daily-last-run.json', report)
+        else:
+            LOG.warning('integration.lock busy; skip writing daily-last-run.json')
     print(json.dumps(report), flush=True)
     return report
 
 
-def run_current(config, force=False, user_filter=None):
+def run_current(config, force=False, user_filter=None, lock_wait_seconds=0.0):
     # A maintenance run started before 06:00 must not swallow the calendar trigger
     # while the oneshot is still active. Catch the date rollover before releasing its lock.
-    report = run(config, force, user_filter)
+    report = run(config, force, user_filter, lock_wait_seconds)
     if report['date'] != recommendation_day():
-        report = run(config, False, user_filter)
+        report = run(config, False, user_filter, lock_wait_seconds)
     return report
 
 
@@ -687,10 +780,5 @@ if __name__ == '__main__':
     parser.add_argument('--lock-wait-seconds', type=float, default=0)
     args = parser.parse_args()
     config = json.loads(Path(args.config).read_text(encoding='utf-8'))
-    lockfile = open(Path(config['state_dir']) / 'integration.lock', 'a', encoding='utf-8')
-    from job_lock import acquire
-    if not acquire(lockfile, args.lock_wait_seconds):
-        print('Integration job is busy; scheduled daily update will retry.')
-        raise SystemExit(1)
-    report = run_current(config, args.force, args.user)
+    report = run_current(config, args.force, args.user, args.lock_wait_seconds)
     raise SystemExit(1 if any(r['status'] == 'failed' for r in report['results']) else 0)

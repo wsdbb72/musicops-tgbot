@@ -281,7 +281,7 @@ def test_issue3_2_sync_subscribed_acquires_integration_lock(tmp_path, monkeypatc
     assert res['reason'] == 'busy'
 
     rc = playlist_import._cli_main(['--sync-subscribed', str(cfg_path)])
-    assert rc == 1
+    assert rc == 0
 
 
 # ---------------------------------------------------------------------------

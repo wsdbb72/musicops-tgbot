@@ -3480,7 +3480,8 @@ def _cli_main(argv=None):
     )
     print(json.dumps(result, ensure_ascii=False))
     if result.get('skipped') and result.get('reason') == 'busy':
-        return 1
+        # 与 navidrome-plex-sync / library-sync 一致：锁忙属于优雅跳过，等下一轮定时即可。
+        return 1 if int(result.get('errors') or 0) > 0 else 0
     return 0
 
 

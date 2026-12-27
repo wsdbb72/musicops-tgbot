@@ -536,6 +536,50 @@ def _with_scheme(u: str) -> str:
     return u
 
 
+def _normalize_netease_playlist_url(raw_url: str) -> str:
+    """将网易云各种形态的歌单链接（含 #/、m/、my/m/music/playlist、/playlist/<id>、参数乱序等）规范化为标准 https://music.163.com/playlist?id=<id>。"""
+    raw = (raw_url or '').strip()
+    if not raw:
+        return raw_url
+    url = _with_scheme(extract_url(raw))
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return raw_url
+    host = (parsed.hostname or '').lower().rstrip('.')
+    if not _host_matches(host, ('music.163.com',)):
+        return raw_url
+    parts = [parsed]
+    if parsed.fragment:
+        frag = parsed.fragment
+        if not frag.startswith('/'):
+            frag = '/' + frag
+        parts.append(urllib.parse.urlparse(frag))
+    for part in parts:
+        path = (part.path or '').lower().strip()
+        qs = urllib.parse.parse_qs(part.query or '')
+        m_path = re.search(r'(?:^|/)playlist/(\d{1,18})(?:/|$)', path)
+        if m_path:
+            return f'https://music.163.com/playlist?id={m_path.group(1)}'
+        if (
+            re.search(r'(?:^|/)(?:playlist|discover/toplist)(?:/|$)', path)
+            or re.search(r'(?:^|/)my/m(?:/music)?/playlist(?:/|$)', path)
+        ):
+            for val in (qs.get('id') or []):
+                cand = str(val).strip()
+                if re.fullmatch(r'\d{1,18}', cand):
+                    return f'https://music.163.com/playlist?id={cand}'
+    for part in parts:
+        path = (part.path or '').lower().strip()
+        qs = urllib.parse.parse_qs(part.query or '')
+        if re.search(r'(?:^|/)my/m/?$', path):
+            for val in (qs.get('id') or []):
+                cand = str(val).strip()
+                if re.fullmatch(r'\d{1,18}', cand):
+                    return f'https://music.163.com/playlist?id={cand}'
+    return raw_url
+
+
 def _extract_netease_artist_id(raw: str) -> str:
     """从网易云歌手链接或纯数字 ID 中提取规范化歌手 ID；非歌手链接返回空串。"""
     text = (raw or '').strip()
@@ -1677,6 +1721,8 @@ def process_playlist(
         raise MusicOpsError('请提供歌单链接或 ID')
     expanded = expand_short_url(raw)
     plat = platform or detect_platform(expanded)
+    if plat == 'netease':
+        expanded = _normalize_netease_playlist_url(expanded)
     if plat == 'unknown':
         raise MusicOpsError('暂不支持该音乐平台链接，请检查链接或显式指定平台')
     if plat == 'deezer':
@@ -2537,7 +2583,7 @@ def check_subscription(playlist_id: str):
 
         _update_json_file(CHART_SUBS_FILE, list, _update_chart)
         return {'ok': True, 'queued': added_n}
-    return _v1('/v1/subscriptions/check', {'playlist_id': pid}, timeout=120)
+    return _v1('/v1/subscriptions/check', {'playlist_id': pid}, timeout=180)
 
 
 def _normalize_owner_ids(val) -> list:
@@ -3592,6 +3638,26 @@ def qobuz_direct_search(query: str, limit: int = 6) -> list:
     path = '/v1/qobuz/search?' + urllib.parse.urlencode({'q': q, 'limit': str(limit)})
     body = _v1(path, timeout=25)
     return list((body or {}).get('items') or [])
+
+
+def get_netease_cookie_status():
+    """查询 MusicOps 网易云音乐登录/Cookie 当前状态。"""
+    return _v1('/v1/settings/streaming/netease/status', timeout=15)
+
+
+def start_netease_qr_login():
+    """发起 MusicOps 网易云本机扫码登录，返回 key 与 qr_url。"""
+    return _v1('/v1/settings/streaming/netease/qr/start', {}, method='POST', timeout=15)
+
+
+def poll_netease_qr_login(key):
+    """轮询 MusicOps 网易云扫码登录状态。"""
+    return _v1(
+        '/v1/settings/streaming/netease/qr/poll',
+        {'key': str(key or '').strip()},
+        method='POST',
+        timeout=15,
+    )
 
 
 def get_apple_music_wrapper_status():

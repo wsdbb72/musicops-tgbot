@@ -329,6 +329,15 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
             {'text': '🔐 刷新 Apple Music 授权（2FA）', 'callback_data': 'acct:amauth:refresh'},
         ]]
 
+    @staticmethod
+    def netease_alert_buttons(key, text):
+        combined = (str(key or '') + ' ' + str(text or '')).lower()
+        if 'netease-cookie' in combined or '/ncm_auth' in combined:
+            return [[
+                {'text': '📱 扫码刷新网易云登录', 'callback_data': 'acct:ncmauth:start'},
+            ]]
+        return None
+
     def queue(self, key, chat, text, keyboard=None):
         kb_json = json.dumps(keyboard, ensure_ascii=False) if keyboard else None
         self._write(lambda db: db.execute(
@@ -397,7 +406,7 @@ CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY,value TEXT);
             delivery = 'alert:' + key + ':' + str(int(incident * 1000)) + ':' + str(int(now))
             chat_id = self.admin_chat()
             if chat_id:
-                keyboard = self.apple_music_alert_buttons(key, text)
+                keyboard = self.apple_music_alert_buttons(key, text) or self.netease_alert_buttons(key, text)
                 kb_json = json.dumps(keyboard, ensure_ascii=False) if keyboard else None
                 db.execute(
                     "INSERT OR IGNORE INTO deliveries(id,chat,text,state,created,updated,keyboard) VALUES(?,?,?,'pending',?,?,?)",

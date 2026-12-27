@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36'
 NETEASE_RE = re.compile(
-    r'(?:[a-z0-9-]+\.)?music\.163\.com/(?:(?:#|m)/)*(?:playlist|my/m(?:/music/playlist)?|discover/toplist)[^#\s]*?[?&]id=(\d{3,})',
+    r'(?:[a-z0-9-]+\.)?music\.163\.com/(?:(?:#|m)/)*(?:playlist|my/m(?:/music)?/playlist|my/m|discover/toplist)(?:[^#/\s]*?[?&]id=|/)(\d{3,})',
     re.I,
 )
 NETEASE_SHORT_RE = re.compile(r'163cn\.tv/([A-Za-z0-9]+)')
@@ -432,14 +432,54 @@ def resolve_short(url):
         return u
 
 
+def _extract_netease_playlist_id(url: str) -> str:
+    raw = (url or '').strip()
+    if not raw:
+        return ''
+    match = NETEASE_RE.search(raw)
+    if match:
+        return match.group(1)
+    candidate = raw
+    if not re.match(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://', candidate) and re.match(r'^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?=[/?#:]|$)', candidate):
+        candidate = 'https://' + candidate
+    try:
+        parsed = urllib.parse.urlparse(candidate)
+    except Exception:
+        return ''
+    host = (parsed.hostname or '').lower().rstrip('.')
+    if not _host_matches(host, ('music.163.com',)):
+        return ''
+    parts = [parsed]
+    if parsed.fragment:
+        frag = parsed.fragment
+        if not frag.startswith('/'):
+            frag = '/' + frag
+        parts.append(urllib.parse.urlparse(frag))
+    for part in parts:
+        path = (part.path or '').lower().strip()
+        qs = urllib.parse.parse_qs(part.query or '')
+        m_path = re.search(r'(?:^|/)playlist/(\d{3,})(?:/|$)', path)
+        if m_path:
+            return m_path.group(1)
+        if (
+            re.search(r'(?:^|/)(?:playlist|discover/toplist)(?:/|$)', path)
+            or re.search(r'(?:^|/)my/m(?:/music)?/playlist(?:/|$)', path)
+            or re.search(r'(?:^|/)my/m/?$', path)
+        ):
+            for val in (qs.get('id') or []):
+                cand = str(val).strip()
+                if re.fullmatch(r'\d{3,}', cand):
+                    return cand
+    return ''
+
+
 def fetch_netease(url):
-    match = NETEASE_RE.search(url)
-    if not match:
+    playlist_id = _extract_netease_playlist_id(url)
+    if not playlist_id:
         expanded = resolve_short(url)
-        match = NETEASE_RE.search(expanded)
-    if not match:
+        playlist_id = _extract_netease_playlist_id(expanded)
+    if not playlist_id:
         raise AccountError('invalid_link', '这个网易云链接没有解析出歌单 id。请在网页版或 App 分享歌单链接。')
-    playlist_id = match.group(1)
     headers = {'Referer': 'https://music.163.com', 'User-Agent': UA}
     data = http_json(
         'https://music.163.com/api/v6/playlist/detail?id=%s' % playlist_id,
@@ -477,8 +517,8 @@ def fetch_netease(url):
     ids = [str(x.get('id')) for x in (playlist.get('trackIds') or []) if x.get('id')]
     missing = [i for i in ids if i not in known]
     failed_chunks = 0
-    for start in range(0, len(missing), 200):
-        chunk = missing[start:start + 200]
+
+    def _fetch_chunk(chunk_idx, chunk):
         payload = json.dumps([{'id': int(i)} for i in chunk if i.isdigit()])
         try:
             detail = http_json(
@@ -486,16 +526,36 @@ def fetch_netease(url):
                 headers=headers,
             )
         except Exception as e:
-            failed_chunks += 1
-            logger.warning('网易云歌单 %s 第 %d 批详情拉取失败: %s', playlist_id, start // 200 + 1, e)
-            continue
+            logger.warning('网易云歌单 %s 第 %d 批详情拉取失败: %s', playlist_id, chunk_idx, e)
+            return False, []
         songs = detail.get('songs') or []
         if not songs and chunk:
-            failed_chunks += 1
-            continue
+            return False, []
+        parsed = []
         for song in songs:
             item = parse_track(song)
             if item and item['id']:
+                parsed.append(item)
+        return True, parsed
+
+    chunks = [(start // 200 + 1, missing[start:start + 200]) for start in range(0, len(missing), 200)]
+    if len(missing) > 200:
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix='ncm-detail') as pool:
+            futures = [pool.submit(_fetch_chunk, chunk_idx, chunk) for chunk_idx, chunk in chunks]
+            for fut in futures:
+                ok, items = fut.result()
+                if not ok:
+                    failed_chunks += 1
+                    continue
+                for item in items:
+                    known[item['id']] = item
+    else:
+        for chunk_idx, chunk in chunks:
+            ok, items = _fetch_chunk(chunk_idx, chunk)
+            if not ok:
+                failed_chunks += 1
+                continue
+            for item in items:
                 known[item['id']] = item
 
     tracks = [known[i] for i in ids if i in known] or list(known.values())

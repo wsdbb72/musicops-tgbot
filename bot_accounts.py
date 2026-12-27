@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import html
+import io
 import json
 import logging
 import os
@@ -9,8 +10,10 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import struct
 import threading
 import time
+import zlib
 import requests
 
 LOG = logging.getLogger('bot-accounts')
@@ -208,9 +211,31 @@ def tg_api(method, token=None, timeout=30, **params):
             timeout = 5
     max_attempts = getattr(mb, 'TG_MAX_ATTEMPTS', 3)
     retryable = getattr(mb, 'TG_RETRYABLE_STATUS', frozenset({429, 500, 502, 503, 504}))
+    photo_bytes = None
+    photo_filename = 'qr.png'
+    form_data = None
+    if method == 'sendPhoto' and isinstance(params.get('photo'), (bytes, bytearray, memoryview)):
+        photo_bytes = bytes(params.pop('photo'))
+        photo_filename = str(params.pop('filename', None) or 'qr.png')
+        form_data = {}
+        for k, v in params.items():
+            if v is None:
+                continue
+            if isinstance(v, (dict, list)):
+                form_data[k] = json.dumps(v, ensure_ascii=False)
+            else:
+                form_data[k] = str(v)
     for attempt in range(max_attempts):
         try:
-            resp = requests.post(url, json=params, timeout=timeout)
+            if photo_bytes is not None:
+                resp = requests.post(
+                    url,
+                    data=form_data,
+                    files={'photo': (photo_filename, photo_bytes, 'image/png')},
+                    timeout=timeout,
+                )
+            else:
+                resp = requests.post(url, json=params, timeout=timeout)
         except Exception as exc:
             if _tg_is_retryable_exc(exc) and attempt + 1 < max_attempts:
                 delay = mb._tg_retry_delay(attempt)
@@ -519,11 +544,442 @@ def parse_merge_command(args_text, now=None):
     return {'mode': 'merge', 'name': default_name, 'sources': tokens}
 
 
+# ── 内置纯 Python 零外部依赖 QR Code PNG 生成器（ISO/IEC 18004, Version 1–10 Byte Mode）──
+_QR_GF_EXP = [0] * 512
+_QR_GF_LOG = [0] * 256
+_qr_x = 1
+for _qr_i in range(255):
+    _QR_GF_EXP[_qr_i] = _qr_x
+    _QR_GF_LOG[_qr_x] = _qr_i
+    _qr_x <<= 1
+    if _qr_x & 0x100:
+        _qr_x ^= 0x11D
+for _qr_i in range(255, 512):
+    _QR_GF_EXP[_qr_i] = _QR_GF_EXP[_qr_i - 255]
+
+# (ec_per_block, g1_blocks, g1_data_cw, g2_blocks, g2_data_cw)
+_QR_SPEC_M = {
+    1: (10, 1, 16, 0, 0),
+    2: (16, 1, 28, 0, 0),
+    3: (26, 1, 44, 0, 0),
+    4: (18, 2, 32, 0, 0),
+    5: (24, 2, 43, 0, 0),
+    6: (16, 4, 27, 0, 0),
+    7: (18, 4, 31, 0, 0),
+    8: (22, 2, 38, 2, 39),
+    9: (22, 3, 36, 2, 37),
+    10: (26, 4, 43, 1, 44),
+}
+_QR_SPEC_L = {
+    1: (7, 1, 19, 0, 0),
+    2: (10, 1, 34, 0, 0),
+    3: (15, 1, 55, 0, 0),
+    4: (20, 1, 80, 0, 0),
+    5: (26, 1, 108, 0, 0),
+    6: (18, 2, 68, 0, 0),
+    7: (20, 2, 78, 0, 0),
+    8: (24, 2, 97, 0, 0),
+    9: (30, 2, 116, 0, 0),
+    10: (18, 2, 68, 2, 69),
+}
+_QR_ALIGN_POS = {
+    1: (),
+    2: (6, 18),
+    3: (6, 22),
+    4: (6, 26),
+    5: (6, 30),
+    6: (6, 34),
+    7: (6, 22, 38),
+    8: (6, 24, 42),
+    9: (6, 26, 46),
+    10: (6, 28, 50),
+}
+_QR_REMAINDER_BITS = {1: 0, 2: 7, 3: 7, 4: 7, 5: 7, 6: 7, 7: 0, 8: 0, 9: 0, 10: 0}
+
+
+def _qr_rs_encode(data, ec_count):
+    poly = [1]
+    for i in range(ec_count):
+        nxt = [0] * (len(poly) + 1)
+        for j, coeff in enumerate(poly):
+            nxt[j] ^= coeff
+            if coeff:
+                nxt[j + 1] ^= _QR_GF_EXP[_QR_GF_LOG[coeff] + i]
+        poly = nxt
+    rem = list(data) + [0] * ec_count
+    for i in range(len(data)):
+        coef = rem[i]
+        if coef:
+            log_c = _QR_GF_LOG[coef]
+            for j in range(1, len(poly)):
+                if poly[j]:
+                    rem[i + j] ^= _QR_GF_EXP[log_c + _QR_GF_LOG[poly[j]]]
+    return rem[len(data):]
+
+
+def _qr_format_bits(ecc_level, mask):
+    ecc_bits = 0b01 if ecc_level == 'L' else 0b00
+    data = (ecc_bits << 3) | (mask & 0b111)
+    rem = data << 10
+    for i in range(14, 9, -1):
+        if (rem >> i) & 1:
+            rem ^= 0x537 << (i - 10)
+    return ((data << 10) | rem) ^ 0x5412
+
+
+def _qr_version_bits(version):
+    rem = version << 12
+    for i in range(17, 11, -1):
+        if (rem >> i) & 1:
+            rem ^= 0x1F25 << (i - 12)
+    return (version << 12) | rem
+
+
+def _qr_penalty(grid):
+    n = len(grid)
+    score = 0
+    # Rule 1: 5+ consecutive same-colored modules in row/col
+    for r in range(n):
+        run_c = 1
+        for c in range(1, n):
+            if grid[r][c] == grid[r][c - 1]:
+                run_c += 1
+            else:
+                if run_c >= 5:
+                    score += 3 + (run_c - 5)
+                run_c = 1
+        if run_c >= 5:
+            score += 3 + (run_c - 5)
+    for c in range(n):
+        run_r = 1
+        for r in range(1, n):
+            if grid[r][c] == grid[r - 1][c]:
+                run_r += 1
+            else:
+                if run_r >= 5:
+                    score += 3 + (run_r - 5)
+                run_r = 1
+        if run_r >= 5:
+            score += 3 + (run_r - 5)
+    # Rule 2: 2x2 same-colored blocks
+    for r in range(n - 1):
+        row0 = grid[r]
+        row1 = grid[r + 1]
+        for c in range(n - 1):
+            v = row0[c]
+            if v == row0[c + 1] == row1[c] == row1[c + 1]:
+                score += 3
+    # Rule 3: finder-like 1:1:3:1:1 patterns with 4-module white margin
+    pat1 = (True, False, True, True, True, False, True, False, False, False, False)
+    pat2 = (False, False, False, False, True, False, True, True, True, False, True)
+    for r in range(n):
+        row = grid[r]
+        for c in range(n - 10):
+            seg = tuple(row[c:c + 11])
+            if seg == pat1 or seg == pat2:
+                score += 40
+    for c in range(n):
+        col = [grid[r][c] for r in range(n)]
+        for r in range(n - 10):
+            seg = tuple(col[r:r + 11])
+            if seg == pat1 or seg == pat2:
+                score += 40
+    # Rule 4: dark module ratio deviation from 50%
+    dark = sum(1 for row in grid for cell in row if cell)
+    total = n * n
+    pct = (dark * 100) // total
+    k = min(abs(pct - 50) // 5, abs((pct + 1) - 50) // 5)
+    score += k * 10
+    return score
+
+
+def _qr_encode_matrix(payload: bytes):
+    """纯 Python ISO/IEC 18004 QR Code 矩阵编码（Version 1–10, Byte Mode, ECC M/L）。"""
+    if not isinstance(payload, (bytes, bytearray)):
+        payload = str(payload or '').encode('utf-8')
+    data = bytes(payload)
+    chosen = None
+    for ecc_level, table in (('M', _QR_SPEC_M), ('L', _QR_SPEC_L)):
+        for ver in range(1, 11):
+            ec_cw, g1_b, g1_d, g2_b, g2_d = table[ver]
+            total_data_cw = g1_b * g1_d + g2_b * g2_d
+            cc_bits = 8 if ver <= 9 else 16
+            if 4 + cc_bits + len(data) * 8 <= total_data_cw * 8:
+                chosen = (ver, ecc_level, ec_cw, g1_b, g1_d, g2_b, g2_d, total_data_cw, cc_bits)
+                break
+        if chosen is not None:
+            break
+    if chosen is None:
+        raise ValueError(f'QR payload too long ({len(data)} bytes)')
+    ver, ecc_level, ec_cw, g1_b, g1_d, g2_b, g2_d, total_data_cw, cc_bits = chosen
+
+    # 1. Encode Byte Mode bitstream
+    bits = []
+    def _push(val, width):
+        for sh in range(width - 1, -1, -1):
+            bits.append((val >> sh) & 1)
+
+    _push(0b0100, 4)
+    _push(len(data), cc_bits)
+    for b in data:
+        _push(b, 8)
+    cap_bits = total_data_cw * 8
+    term = min(4, cap_bits - len(bits))
+    _push(0, term)
+    while len(bits) % 8 != 0:
+        bits.append(0)
+    codewords = []
+    for i in range(0, len(bits), 8):
+        v = 0
+        for b in bits[i:i + 8]:
+            v = (v << 1) | b
+        codewords.append(v)
+    pad_seq = (0xEC, 0x11)
+    pad_idx = 0
+    while len(codewords) < total_data_cw:
+        codewords.append(pad_seq[pad_idx & 1])
+        pad_idx += 1
+
+    # 2. Split into RS blocks & interleave
+    data_blocks = []
+    ec_blocks = []
+    offset = 0
+    for _ in range(g1_b):
+        blk = codewords[offset:offset + g1_d]
+        offset += g1_d
+        data_blocks.append(blk)
+        ec_blocks.append(_qr_rs_encode(blk, ec_cw))
+    for _ in range(g2_b):
+        blk = codewords[offset:offset + g2_d]
+        offset += g2_d
+        data_blocks.append(blk)
+        ec_blocks.append(_qr_rs_encode(blk, ec_cw))
+    final_cw = []
+    max_d = max(len(b) for b in data_blocks)
+    for i in range(max_d):
+        for blk in data_blocks:
+            if i < len(blk):
+                final_cw.append(blk[i])
+    for i in range(ec_cw):
+        for blk in ec_blocks:
+            final_cw.append(blk[i])
+
+    stream_bits = []
+    for cw in final_cw:
+        for sh in range(7, -1, -1):
+            stream_bits.append((cw >> sh) & 1)
+    stream_bits.extend([0] * _QR_REMAINDER_BITS[ver])
+
+    # 3. Build function patterns
+    size = 17 + 4 * ver
+    grid = [[False] * size for _ in range(size)]
+    is_func = [[False] * size for _ in range(size)]
+
+    def _set_func(r, c, dark):
+        if 0 <= r < size and 0 <= c < size:
+            grid[r][c] = bool(dark)
+            is_func[r][c] = True
+
+    def _place_finder(r0, c0):
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = r0 + dr, c0 + dc
+                if 0 <= r < size and 0 <= c < size:
+                    in_outer = 0 <= dr <= 6 and 0 <= dc <= 6
+                    on_border = in_outer and (dr in (0, 6) or dc in (0, 6))
+                    in_center = 2 <= dr <= 4 and 2 <= dc <= 4
+                    _set_func(r, c, on_border or in_center)
+
+    _place_finder(0, 0)
+    _place_finder(0, size - 7)
+    _place_finder(size - 7, 0)
+
+    # Alignment patterns
+    centers = _QR_ALIGN_POS[ver]
+    for ar in centers:
+        for ac in centers:
+            if (ar < 9 and ac < 9) or (ar < 9 and ac > size - 10) or (ar > size - 10 and ac < 9):
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    dark = max(abs(dr), abs(dc)) != 1
+                    _set_func(ar + dr, ac + dc, dark)
+
+    # Timing patterns
+    for i in range(8, size - 8):
+        dark = (i % 2 == 0)
+        if not is_func[6][i]:
+            _set_func(6, i, dark)
+        if not is_func[i][6]:
+            _set_func(i, 6, dark)
+
+    # Dark module
+    _set_func(size - 8, 8, True)
+
+    # Reserve format info areas
+    for i in range(9):
+        if i != 6:
+            is_func[8][i] = True
+            is_func[i][8] = True
+    for i in range(8):
+        is_func[8][size - 1 - i] = True
+    for i in range(7):
+        is_func[size - 1 - i][8] = True
+
+    # Version info (v >= 7)
+    if ver >= 7:
+        vbits = _qr_version_bits(ver)
+        for i in range(18):
+            bit = bool((vbits >> i) & 1)
+            a = size - 11 + (i % 3)
+            b = i // 3
+            _set_func(a, b, bit)
+            _set_func(b, a, bit)
+
+    # 4. Place data bits in 2-column zigzag
+    bit_idx = 0
+    upward = True
+    col = size - 1
+    while col > 0:
+        if col == 6:
+            col -= 1
+        rows = range(size - 1, -1, -1) if upward else range(size)
+        for r in rows:
+            for dc in (0, -1):
+                c = col + dc
+                if not is_func[r][c]:
+                    grid[r][c] = bool(stream_bits[bit_idx]) if bit_idx < len(stream_bits) else False
+                    bit_idx += 1
+        upward = not upward
+        col -= 2
+
+    # 5. Evaluate all 8 masks and pick lowest penalty
+    mask_fns = (
+        lambda r, c: (r + c) % 2 == 0,
+        lambda r, c: r % 2 == 0,
+        lambda r, c: c % 3 == 0,
+        lambda r, c: (r + c) % 3 == 0,
+        lambda r, c: ((r // 2) + (c // 3)) % 2 == 0,
+        lambda r, c: ((r * c) % 2 + (r * c) % 3) == 0,
+        lambda r, c: (((r * c) % 2 + (r * c) % 3) % 2) == 0,
+        lambda r, c: (((r + c) % 2 + (r * c) % 3) % 2) == 0,
+    )
+
+    def _apply_format(mat, fmt_bits):
+        # Copy 1 around top-left finder
+        coords1 = [
+            (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
+            (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
+        ]
+        # Copy 2 across bottom-left and top-right finders
+        coords2 = [
+            (size - 1, 8), (size - 2, 8), (size - 3, 8), (size - 4, 8),
+            (size - 5, 8), (size - 6, 8), (size - 7, 8),
+            (8, size - 8), (8, size - 7), (8, size - 6), (8, size - 5),
+            (8, size - 4), (8, size - 3), (8, size - 2), (8, size - 1),
+        ]
+        for idx, (r, c) in enumerate(coords1):
+            bit = bool((fmt_bits >> (14 - idx)) & 1)
+            mat[r][c] = bit
+        for idx, (r, c) in enumerate(coords2):
+            bit = bool((fmt_bits >> (14 - idx)) & 1)
+            mat[r][c] = bit
+
+    best_grid = None
+    best_score = None
+    for mask_id, fn in enumerate(mask_fns):
+        cand = [row[:] for row in grid]
+        for r in range(size):
+            for c in range(size):
+                if not is_func[r][c] and fn(r, c):
+                    cand[r][c] = not cand[r][c]
+        _apply_format(cand, _qr_format_bits(ecc_level, mask_id))
+        sc = _qr_penalty(cand)
+        if best_score is None or sc < best_score:
+            best_score = sc
+            best_grid = cand
+    return best_grid
+
+
+def _qr_matrix_to_png(matrix, scale: int = 8, border: int = 4) -> bytes:
+    """将布尔二维码矩阵渲染为标准 8-bit 灰度 PNG 字节流（零第三方依赖）。"""
+    scale = max(1, int(scale))
+    border = max(0, int(border))
+    mod_n = len(matrix)
+    img_size = (mod_n + 2 * border) * scale
+    white_row = b'\x00' + (b'\xff' * img_size)
+    raw = bytearray()
+    for _ in range(border * scale):
+        raw.extend(white_row)
+    border_px = b'\xff' * (border * scale)
+    dark_mod = b'\x00' * scale
+    light_mod = b'\xff' * scale
+    for row in matrix:
+        line = bytearray(b'\x00')
+        line.extend(border_px)
+        for cell in row:
+            line.extend(dark_mod if cell else light_mod)
+        line.extend(border_px)
+        for _ in range(scale):
+            raw.extend(line)
+    for _ in range(border * scale):
+        raw.extend(white_row)
+
+    def _chunk(ctype: bytes, cdata: bytes) -> bytes:
+        crc = zlib.crc32(ctype + cdata) & 0xFFFFFFFF
+        return struct.pack('>I', len(cdata)) + ctype + cdata + struct.pack('>I', crc)
+
+    ihdr = struct.pack('>IIBBBBB', img_size, img_size, 8, 0, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    return b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', ihdr) + _chunk(b'IDAT', idat) + _chunk(b'IEND', b'')
+
+
+def _pure_python_qr_png(text: str, scale: int = 8, border: int = 4) -> bytes:
+    matrix = _qr_encode_matrix(str(text or '').encode('utf-8'))
+    return _qr_matrix_to_png(matrix, scale=scale, border=border)
+
+
+def generate_qr_png(text: str, scale: int = 8, border: int = 4) -> bytes:
+    """本地生成 QR Code PNG 字节流（优先 qrcode/segno，不可用时回退纯 Python 实现；绝不外发任何第三方服务）。"""
+    raw = str(text or '').strip()
+    if not raw:
+        raise ValueError('empty QR payload')
+    try:
+        import segno  # type: ignore
+        buf = io.BytesIO()
+        segno.make(raw, error='m').save(buf, kind='png', scale=scale, border=border)
+        out = buf.getvalue()
+        if out.startswith(b'\x89PNG\r\n\x1a\n'):
+            return out
+    except Exception:
+        pass
+    try:
+        import qrcode  # type: ignore
+        qr = qrcode.QRCode(
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=scale,
+            border=border,
+        )
+        qr.add_data(raw)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color='black', back_color='white')
+        buf = io.BytesIO()
+        img.save(buf, format='PNG')
+        out = buf.getvalue()
+        if out.startswith(b'\x89PNG\r\n\x1a\n'):
+            return out
+    except Exception:
+        pass
+    return _pure_python_qr_png(raw, scale=scale, border=border)
+
+
 class AccountUI:
     _sync_pl_sem = threading.BoundedSemaphore(8)
     _sync_pl_lock = threading.Lock()
     _sync_pl_running = set()
     _PASSWORD_TTL = 900  # 15 分钟自动过期清理内存中的注册密码缓存
+    _NCM_POLL_INTERVAL = 2.5
+    _NCM_POLL_TIMEOUT = 180.0
 
     def __init__(self, send, tg, bot_username, legacy_help, state=None, client=None):
         self.send, self.tg, self.bot_username = send, tg, bot_username
@@ -531,6 +987,10 @@ class AccountUI:
         self.state, self.client = state or State(), client or Client()
         self.passwords = {}  # RAM only; never saved in State or logs.
         self._password_expires = {}  # uid -> expires_at timestamp
+        self._sub_check_lock = threading.Lock()
+        self._sub_check_running = set()
+        self._ncm_poll_lock = threading.Lock()
+        self._ncm_poll_tokens = {}
 
     def _prune_passwords(self):
         now = time.time()
@@ -633,7 +1093,7 @@ class AccountUI:
             if val > 0:
                 admin_ids.add(val)
         return uid_int in admin_ids
-    def buttons(self,status=None):
+    def buttons(self,status=None,is_admin=False):
         if status is not None:
             rows=[];n=status.get('navi',{});p=status.get('plex',{})
             if not n.get('bound'):
@@ -659,10 +1119,15 @@ class AccountUI:
             if n.get('bound'):unbind_row.append({'text':'🔓 解绑 Navi','callback_data':'acct:unbind_ask:navi'})
             if p.get('bound'):unbind_row.append({'text':'🔓 解绑 Plex','callback_data':'acct:unbind_ask:plex'})
             if unbind_row:rows.append(unbind_row)
+            if is_admin:
+                rows.append([{'text':'🎧 网易云登录','callback_data':'acct:ncmauth:status'}])
             return rows
-        return [[{'text':'注册 Navidrome','callback_data':'acct:signup'}, {'text':'登录 Navidrome','callback_data':'acct:navi'}],
+        rows = [[{'text':'注册 Navidrome','callback_data':'acct:signup'}, {'text':'登录 Navidrome','callback_data':'acct:navi'}],
                 [{'text':'绑定 Plex','callback_data':'acct:plex'}],
                 [{'text':'绑定状态','callback_data':'acct:status'}, {'text':'服务指南','callback_data':'acct:services'}]]
+        if is_admin:
+            rows.append([{'text':'🎧 网易云登录','callback_data':'acct:ncmauth:status'}])
+        return rows
     def private_link(self, chat_id):
         self.send(chat_id, '请私聊我完成操作。',
                   keyboard=[[{'text':'私聊机器人','url':'https://t.me/'+self.bot_username+'?start=bind'}]])
@@ -1631,6 +2096,253 @@ class AccountUI:
         self.send(uid, '该按钮已失效，请重新 /am_auth。')
         return True
 
+    # ── 网易云音乐管理员扫码登录（/ncm_auth） ────────────────────────────
+    _NCM_BUTTONS = [
+        [{'text': '📱 扫码登录网易云', 'callback_data': 'acct:ncmauth:start'}],
+        [
+            {'text': '📊 重新检测', 'callback_data': 'acct:ncmauth:status'},
+            {'text': '❌ 取消', 'callback_data': 'acct:ncmauth:cancel'},
+        ],
+    ]
+
+    def _ncm_bridge(self):
+        return self._am_bridge()
+
+    def _ncm_cancel_poll(self, uid, notify=False):
+        with self._ncm_poll_lock:
+            ev = self._ncm_poll_tokens.pop(int(uid), None)
+        if ev is not None:
+            ev.set()
+        if notify:
+            self.send(uid, '✅ 已取消网易云扫码登录。')
+        return ev is not None
+
+    @staticmethod
+    def _ncm_format_vip(res):
+        if not isinstance(res, dict):
+            return ''
+        sources = [res]
+        for nest in ('data', 'result', 'account', 'profile'):
+            val = res.get(nest)
+            if isinstance(val, dict):
+                sources.append(val)
+        vip_label = ''
+        for src in sources:
+            for key in ('vip_level', 'vip_name', 'vip_label', 'vip_type', 'vipType', 'vip'):
+                val = src.get(key)
+                if val is None or val == '':
+                    continue
+                if isinstance(val, bool):
+                    return 'VIP' if val else '非 VIP'
+                if isinstance(val, int):
+                    if val <= 0:
+                        return '非 VIP'
+                    return '黑胶 VIP' if val == 11 else f'VIP({val})'
+                text = str(val).strip()
+                if text:
+                    if text.isdigit():
+                        num = int(text)
+                        if num <= 0:
+                            return '非 VIP'
+                        return '黑胶 VIP' if num == 11 else f'VIP({num})'
+                    vip_label = text
+                    break
+            if vip_label:
+                break
+        return vip_label
+
+    @staticmethod
+    def _ncm_extract_field(res, *keys):
+        if not isinstance(res, dict):
+            return None
+        sources = [res]
+        for nest in ('data', 'result', 'account', 'profile'):
+            val = res.get(nest)
+            if isinstance(val, dict):
+                sources.append(val)
+        for src in sources:
+            for key in keys:
+                if key in src and src[key] not in (None, ''):
+                    return src[key]
+        return None
+
+    def _ncm_status_text(self, res):
+        logged_raw = self._ncm_extract_field(res, 'logged_in', 'loggedIn', 'valid', 'authenticated')
+        logged_in = self._am_as_bool(logged_raw)
+        nickname = str(self._ncm_extract_field(res, 'nickname', 'user_name', 'username', 'account_name') or '').strip()
+        vip_txt = self._ncm_format_vip(res)
+        reason = str(self._ncm_extract_field(res, 'error', 'reason', 'message') or '').strip()
+        lines = ['🎧 <b>网易云音乐登录状态</b>']
+        if logged_in is True:
+            info_parts = []
+            if nickname:
+                info_parts.append(self.esc(nickname))
+            if vip_txt:
+                info_parts.append(self.esc(vip_txt))
+            suffix = f'（{" · ".join(info_parts)}）' if info_parts else ''
+            lines.append(f'✅ 当前状态：已登录{suffix}')
+            lines.append('\n如需更换账号或刷新同机独立会话，可点击下方按钮重新扫码登录。')
+        elif logged_in is False:
+            lines.append('❌ 当前状态：已失效 / 未登录')
+            if reason:
+                lines.append(f'原因：{self.esc(reason[:160])}')
+            lines.append('\n点击下方按钮在服务器本机生成独立扫码会话，使用手机网易云 App 扫码即可一键刷新。')
+        else:
+            lines.append('⚠️ 当前状态：未知')
+            if reason:
+                lines.append(f'说明：{self.esc(reason[:160])}')
+            lines.append('\n可点击下方按钮扫码登录网易云。')
+        return '\n'.join(lines)
+
+    def render_ncm_auth_status(self, uid):
+        try:
+            res = self._ncm_bridge().get_netease_cookie_status()
+        except Exception as exc:
+            self.send(uid, '❌ 获取网易云状态失败：' + self.esc(self._am_reason(exc)), keyboard=self._NCM_BUTTONS)
+            return None
+        self.send(uid, self._ncm_status_text(res), keyboard=self._NCM_BUTTONS)
+        return res
+
+    def _ncm_start_qr_login(self, uid):
+        self._ncm_cancel_poll(uid, notify=False)
+        retry_kb = [[{'text': '🔄 重新生成二维码', 'callback_data': 'acct:ncmauth:start'}]]
+        try:
+            res = self._ncm_bridge().start_netease_qr_login()
+        except Exception as exc:
+            self.send(uid, '❌ 发起网易云扫码登录失败：' + self.esc(self._am_reason(exc)), keyboard=retry_kb)
+            return False
+        if not isinstance(res, dict) or res.get('ok') is False:
+            self.send(uid, '❌ 发起网易云扫码登录失败：' + self.esc(self._am_reason(res)), keyboard=retry_kb)
+            return False
+        key = str(self._ncm_extract_field(res, 'key', 'unikey', 'qr_key') or '').strip()
+        qr_url = str(self._ncm_extract_field(res, 'qr_url', 'qrurl', 'url') or '').strip()
+        if not key or not qr_url:
+            self.send(uid, '❌ 后端未返回有效的扫码 key 或二维码链接，请确认 MusicOps 已升级。', keyboard=retry_kb)
+            return False
+        try:
+            png_bytes = generate_qr_png(qr_url)
+        except Exception as exc:
+            self.send(uid, '❌ 本地生成二维码图片失败：' + self.esc(str(exc)), keyboard=retry_kb)
+            return False
+
+        caption = (
+            '📱 <b>网易云音乐扫码登录</b>\n'
+            '请使用手机网易云音乐 App 扫描上方二维码并确认登录（3 分钟内有效）。\n\n'
+            f'扫码链接：<code>{self.esc(qr_url)}</code>'
+        )
+        photo_kb = {'inline_keyboard': [[{'text': '❌ 取消扫码', 'callback_data': 'acct:ncmauth:cancel'}]]}
+        try:
+            tg_res = self.tg(
+                'sendPhoto',
+                chat_id=uid,
+                photo=png_bytes,
+                filename='ncm_qr.png',
+                caption=caption,
+                parse_mode='HTML',
+                reply_markup=photo_kb,
+            )
+        except Exception as exc:
+            LOG.warning('发送网易云扫码图片异常 uid=%s: %s', uid, type(exc).__name__)
+            tg_res = {'ok': False, 'description': 'sendPhoto failed'}
+        if not isinstance(tg_res, dict) or tg_res.get('ok') is not True:
+            self.send(
+                uid,
+                '⚠️ 二维码图片发送失败，请稍后重试或复制下方链接生成二维码扫码：\n'
+                f'<code>{self.esc(qr_url)}</code>',
+                keyboard=retry_kb,
+            )
+            return False
+
+        stop_ev = threading.Event()
+        with self._ncm_poll_lock:
+            prev = self._ncm_poll_tokens.get(int(uid))
+            if prev is not None:
+                prev.set()
+            self._ncm_poll_tokens[int(uid)] = stop_ev
+
+        def _poll_worker(target_uid=int(uid), qr_key=key, ev=stop_ev):
+            deadline = time.monotonic() + float(self._NCM_POLL_TIMEOUT)
+            scanned_notified = False
+            consecutive_errors = 0
+            try:
+                while not ev.is_set():
+                    if ev.wait(float(self._NCM_POLL_INTERVAL)):
+                        return
+                    if ev.is_set():
+                        return
+                    if time.monotonic() >= deadline:
+                        self.send(
+                            target_uid,
+                            '⏰ 二维码已超时失效，请重新生成二维码扫码登录。',
+                            keyboard=retry_kb,
+                        )
+                        return
+                    try:
+                        poll_res = self._ncm_bridge().poll_netease_qr_login(qr_key)
+                        consecutive_errors = 0
+                    except Exception as exc:
+                        consecutive_errors += 1
+                        LOG.warning('轮询网易云扫码状态失败 uid=%s (%d): %s', target_uid, consecutive_errors, exc)
+                        if consecutive_errors >= 5:
+                            self.send(
+                                target_uid,
+                                '❌ 轮询网易云扫码状态连续失败：' + self.esc(self._am_reason(exc)),
+                                keyboard=retry_kb,
+                            )
+                            return
+                        continue
+                    if ev.is_set():
+                        return
+                    status_str = str(self._ncm_extract_field(poll_res, 'status', 'state') or '').strip().lower()
+                    code_val = self._ncm_extract_field(poll_res, 'code', 'status_code')
+                    try:
+                        code_num = int(code_val) if code_val is not None else None
+                    except (TypeError, ValueError):
+                        code_num = None
+                    if code_num == 802 or status_str in ('scanned', 'confirming', 'awaiting_confirm'):
+                        if not scanned_notified:
+                            scanned_notified = True
+                            self.send(target_uid, '📱 已扫码，请在手机网易云 App 点击确认登录')
+                        continue
+                    if code_num == 803 or status_str in ('authorized', 'success', 'ok', 'logged_in', 'authenticated', 'confirmed'):
+                        nick = str(self._ncm_extract_field(poll_res, 'nickname', 'user_name', 'username', 'account_name') or '').strip()
+                        vip = self._ncm_format_vip(poll_res)
+                        parts = [p for p in (nick, vip) if p]
+                        who = ' / '.join(self.esc(p) for p in parts)
+                        detail = f'（{who}）' if who else ''
+                        self.send(target_uid, f'✅ 网易云登录成功{detail}，已自动保存同机独立会话至 MusicOps')
+                        return
+                    if code_num == 800 or status_str in ('expired', 'timeout', 'invalid', 'cancelled', 'canceled', 'failed'):
+                        self.send(
+                            target_uid,
+                            '⏰ 网易云登录二维码已过期，请重新生成二维码。',
+                            keyboard=retry_kb,
+                        )
+                        return
+                    # 801 / waiting / pending -> continue polling
+            finally:
+                with self._ncm_poll_lock:
+                    if self._ncm_poll_tokens.get(target_uid) is ev:
+                        self._ncm_poll_tokens.pop(target_uid, None)
+
+        threading.Thread(target=_poll_worker, daemon=True).start()
+        return True
+
+    def _handle_ncm_callback(self, uid, action, cq, chat):
+        prefix = 'ncmauth:' if action.startswith('ncmauth:') else 'ncm_auth:'
+        rest = action[len(prefix):]
+        if rest in ('status', 'check', 'refresh_status'):
+            self.render_ncm_auth_status(uid)
+            return True
+        if rest in ('start', 'qr', 'retry', 'login'):
+            self._ncm_start_qr_login(uid)
+            return True
+        if rest in ('cancel', 'cancel_all'):
+            self._ncm_cancel_poll(uid, notify=True)
+            return True
+        self.send(uid, '该按钮已失效，请重新 /ncm_auth。')
+        return True
+
     def clear(self, uid, tombstone=True):
         self._pop_password(uid)
         key = 'flow:' + str(uid)
@@ -1757,8 +2469,9 @@ class AccountUI:
         if p.get('bound'):
             flow=self.state.get('flow:'+str(chat_id))
             if flow and flow.get('step','').startswith('plex_'):self.clear(chat_id, tombstone=False)
-        if message_id:return self.tg('editMessageText',chat_id=chat_id,message_id=message_id,text='\n'.join(lines),parse_mode='HTML',reply_markup={'inline_keyboard':self.buttons(result)})
-        return self.send(chat_id, '\n'.join(lines), keyboard=self.buttons(result))
+        kb = self.buttons(result, is_admin=self._is_admin(chat_id, result))
+        if message_id:return self.tg('editMessageText',chat_id=chat_id,message_id=message_id,text='\n'.join(lines),parse_mode='HTML',reply_markup={'inline_keyboard':kb})
+        return self.send(chat_id, '\n'.join(lines), keyboard=kb)
     def render_plex(self, uid, result, message_id=None):
         def reply(text,keyboard=None):
             if message_id:return self.tg('editMessageText',chat_id=uid,message_id=message_id,text=text,parse_mode='HTML',reply_markup={'inline_keyboard':keyboard or []})
@@ -1876,6 +2589,16 @@ class AccountUI:
                     # 尚未保存加密凭据：直接进入首次绑定引导（仅采集一次账号密码，随后只需 2FA）。
                     self._am_begin_wrapper_login(uid)
             return True
+        if cmd in ('/ncm_auth','/netease_auth'):
+            if chat.get('type','private')!='private':
+                self.send(chat_id or uid,'请私聊机器人操作。');return True
+            if not self._is_admin(uid):
+                self.send(uid,'仅管理员可用。');return True
+            if args in ('start', 'qr', 'login'):
+                self._ncm_start_qr_login(uid)
+            else:
+                self.render_ncm_auth_status(uid)
+            return True
         if cmd == '/userid':
             if chat.get('type','private')!='private':
                 self.send(chat_id or uid,'请私聊机器人操作。');return True
@@ -1967,8 +2690,8 @@ class AccountUI:
                         '（/cancel 可随时取消输入）'
                     )
                 if self._is_admin(uid):
-                    text+='\n\n🔐 管理员：/am_auth（/apple_auth）· /userid'
-                self.send(uid,text,keyboard=self.buttons(status if status.get('ok') else None))
+                    text+='\n\n🔐 管理员：/am_auth（/apple_auth）· /ncm_auth · /userid'
+                self.send(uid,text,keyboard=self.buttons(status if status.get('ok') else None, is_admin=self._is_admin(uid, status if isinstance(status, dict) else None)))
             elif cmd=='/signup': self.start_navi(uid,True)
             elif cmd=='/login':
                 if args in ('navi','navidrome'):self.start_navi(uid,False)
@@ -1987,6 +2710,7 @@ class AccountUI:
                 had_am=self._am_has_flow(uid)
                 self.clear(uid);self._clear_merge_session(uid);self.client.call(uid,'cancel')
                 if had_am:self._am_abort_flow(uid, call_cancel=True)
+                self._ncm_cancel_poll(uid, notify=False)
                 self.send(uid,'✅ 已取消当前操作。')
             elif cmd=='/services':
                 result=self.client.call(uid,'services')
@@ -2202,12 +2926,14 @@ class AccountUI:
             action=data
         elif data.startswith(('amauth:','am_auth:')):
             action=data
+        elif data.startswith(('ncmauth:','ncm_auth:')):
+            action=data
         else:
             return False
         uid=(cq.get('from') or {}).get('id');chat=(cq.get('message') or {}).get('chat') or {}
         self.tg('answerCallbackQuery',callback_query_id=cq.get('id'),text='正在处理…',timeout=5)
         if not uid or chat.get('type','private')!='private':
-            if action.startswith(('amauth:','am_auth:')):
+            if action.startswith(('amauth:','am_auth:','ncmauth:','ncm_auth:')):
                 self.send(chat.get('id') or uid, '请私聊机器人操作。')
             else:
                 self.private_link(chat.get('id'))
@@ -2219,6 +2945,11 @@ class AccountUI:
                 self.send(uid, '仅管理员可用。')
                 return True
             return self._handle_am_callback(uid, action, cq, chat)
+        if action.startswith(('ncmauth:','ncm_auth:')):
+            if not self._is_admin(uid):
+                self.send(uid, '仅管理员可用。')
+                return True
+            return self._handle_ncm_callback(uid, action, cq, chat)
         if action.startswith('merge:'):
             return self._handle_merge_callback(cq, action, chat)
         if action.startswith('pl|'):
@@ -2543,18 +3274,36 @@ class AccountUI:
             if not pid:
                 self.send(uid, '⚠️ 该订阅操作按钮已过期，请刷新订阅管理列表。')
                 return True
-            self.send(uid, '⏳ 正在检查订阅并入库…')
-            res = self.client.call(uid, 'musicops_sub', op='check', playlist_id=pid)
-            if res.get('ok'):
-                checked = res.get('checked') or {}
-                detail = str(checked.get('message') or '').strip()
-                msg_txt = '✅ 检查完成，新增入库：' + str(checked.get('queued', 0)) + ' 项'
-                if detail:
-                    msg_txt += '\n详情：' + self.esc(detail[:160])
-                self.send(uid, msg_txt)
-                self._async_sync_user_sub_playlists(uid, playlist_id=pid)
-            else:
-                self.error(uid, res)
+            check_key = (int(uid), str(pid))
+            with self._sub_check_lock:
+                if check_key in self._sub_check_running:
+                    self.send(uid, '⏳ 该订阅正在后台检查中，请稍候完成后再试。')
+                    return True
+                self._sub_check_running.add(check_key)
+            self.send(uid, '🔄 正在后台检查订阅并更新新增曲目，完成后通知你…')
+
+            def _bg_check(target_uid=uid, target_pid=pid, target_name=sub_name, lock_key=check_key):
+                try:
+                    res = self.client.call(target_uid, 'musicops_sub', op='check', playlist_id=target_pid)
+                    if res.get('ok'):
+                        checked = res.get('checked') or {}
+                        detail = str(checked.get('message') or '').strip()
+                        lbl = self._sub_display_label(target_uid, target_pid, target_name)
+                        msg_txt = '✅ 检查完成：' + lbl + '，新增入库：' + str(checked.get('queued', 0)) + ' 项'
+                        if detail:
+                            msg_txt += '\n详情：' + self.esc(detail[:160])
+                        self.send(target_uid, msg_txt)
+                        self._async_sync_user_sub_playlists(target_uid, playlist_id=target_pid)
+                    else:
+                        self.error(target_uid, res)
+                except Exception as exc:
+                    LOG.warning('后台检查订阅失败 uid=%s pid=%s: %s', target_uid, target_pid, exc)
+                    self.error(target_uid, {'message': '检查订阅暂时未完成，请稍后重试。'})
+                finally:
+                    with self._sub_check_lock:
+                        self._sub_check_running.discard(lock_key)
+
+            threading.Thread(target=_bg_check, daemon=True).start()
         elif action.startswith('sub:pause:') or action.startswith('sub:resume:'):
             paused = action.startswith('sub:pause:')
             raw_ref = action.split(':', 2)[2]
@@ -2609,6 +3358,7 @@ class AccountUI:
             self.clear(uid);self._clear_merge_session(uid);self.client.call(uid,'cancel')
             if had_am:
                 self._am_abort_flow(uid, call_cancel=True)
+            self._ncm_cancel_poll(uid, notify=False)
             self.send(uid,'已取消当前操作。')
         return True
     def render_lastfm(self,uid,operation='status',message_id=None):
@@ -2668,7 +3418,11 @@ class AccountUI:
         """将歌单 URL 或纯数字歌单 ID 规范化为 playlist_import 可识别的标准 URL。"""
         link = self.playlist_link(target)
         if link:
-            return link
+            try:
+                import musicops_bridge
+                return musicops_bridge._normalize_netease_playlist_url(link)
+            except Exception:
+                return link
         raw = str(target or '').strip()
         if re.fullmatch(r'\d{4,15}', raw):
             plat = str(platform or '').strip().lower()

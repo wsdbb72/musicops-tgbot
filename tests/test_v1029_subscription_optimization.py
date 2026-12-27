@@ -108,8 +108,12 @@ def test_render_sub_manage_pagination_pause_and_delete_confirm(tmp_path):
     assert '确认取消订阅' in ask_text
     assert any(btn['callback_data'] == 'acct:sub:del:sub-0' for row in ask_kb for btn in row)
 
-    # 手动检查展示详细 message
+    # 手动检查异步执行并展示详细 message
     ui.handle_callback({'id': 'cb2', 'from': {'id': 42}, 'message': {'chat': {'id': 42, 'type': 'private'}}, 'data': 'acct:sub:check:sub-0'})
+    import time
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not any('新增 2 首并排队完成' in t for t, _ in sent):
+        time.sleep(0.01)
     assert any('新增 2 首并排队完成' in t for t, _ in sent)
 
 

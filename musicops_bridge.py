@@ -756,13 +756,13 @@ def fetch_apple_chart_albums(region: str, limit: int = 25):
     except (TypeError, ValueError):
         limit = 25
     limit = max(5, min(limit, 100))
-    url = f'https://rss.applemarketingtools.com/api/v2/{region}/music/most-played/{limit}/albums.json'
+    url = f'https://rss.marketingtools.apple.com/api/v2/{region}/music/most-played/{limit}/albums.json'
     try:
         with _safe_urlopen(
             url,
             headers={'User-Agent': UA},
             timeout=20,
-            allowed_hosts=('rss.applemarketingtools.com',),
+            allowed_hosts=('rss.marketingtools.apple.com', 'rss.applemarketingtools.com'),
         ) as resp:
             data = json.loads(resp.read().decode('utf-8', 'replace'))
     except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError, ValueError) as e:

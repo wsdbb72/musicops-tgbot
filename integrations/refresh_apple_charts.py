@@ -40,13 +40,43 @@ USER_AGENT = 'MusicOps-Charts/1.0 (+pin-chart-playlists)'
 PLEX_BATCH = 100
 
 CHARTS = [
-    {'key': 'us_songs', 'name': '02 · Apple Music 美区热歌榜', 'region': 'us', 'kind': 'songs'},
-    {'key': 'jp_songs', 'name': '03 · Apple Music 日区热歌榜', 'region': 'jp', 'kind': 'songs'},
-    {'key': 'us_albums', 'name': '04 · Apple Music 美区热门专辑', 'region': 'us', 'kind': 'albums'},
-    {'key': 'jp_albums', 'name': '05 · Apple Music 日区热门专辑', 'region': 'jp', 'kind': 'albums'},
+    {'key': 'us_songs', 'name': '# Apple Music 美区热门歌曲', 'plex_name': 'Apple Music 美区热门歌曲',
+     'region': 'us', 'kind': 'songs',
+     'aliases': ('Apple Music 美区热门歌曲', 'Apple Music 美区热歌榜',
+                 '02 · Apple Music 美区热歌榜', '02 · Apple Music 美区热门歌曲',
+                 'Apple Music 热门歌曲所属专辑榜 · US · 每日', 'Apple Music 热门歌曲所属专辑榜 US')},
+    {'key': 'jp_songs', 'name': '# Apple Music 日区热门歌曲', 'plex_name': 'Apple Music 日区热门歌曲',
+     'region': 'jp', 'kind': 'songs',
+     'aliases': ('Apple Music 日区热门歌曲', 'Apple Music 日区热歌榜',
+                 '03 · Apple Music 日区热歌榜', '03 · Apple Music 日区热门歌曲',
+                 'Apple Music 热门歌曲所属专辑榜 · JP · 每日', 'Apple Music 热门歌曲所属专辑榜 JP')},
+    {'key': 'us_albums', 'name': '# Apple Music 美区热门专辑', 'plex_name': 'Apple Music 美区热门专辑',
+     'region': 'us', 'kind': 'albums',
+     'aliases': ('Apple Music 美区热门专辑', '04 · Apple Music 美区热门专辑',
+                 'Apple Music 排行榜 · US · 每日', 'Apple Music 排行榜 US')},
+    {'key': 'jp_albums', 'name': '# Apple Music 日区热门专辑', 'plex_name': 'Apple Music 日区热门专辑',
+     'region': 'jp', 'kind': 'albums',
+     'aliases': ('Apple Music 日区热门专辑', '05 · Apple Music 日区热门专辑',
+                 'Apple Music 排行榜 · JP · 每日', 'Apple Music 排行榜 JP')},
 ]
 CHART_BY_KEY = {chart['key']: chart for chart in CHARTS}
 
+
+def playlist_key(value):
+    text = unicodedata.normalize('NFKC', str(value or '')).strip().casefold()
+    text = re.sub(r'^[#!•·]+\s*', '', text)
+    text = re.sub(r'^\d{1,2}\s*[·.\-–—]\s*', '', text)
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+def chart_for_playlist_name(name):
+    key = playlist_key(name)
+    for chart in CHARTS:
+        if key in (playlist_key(chart['name']), playlist_key(chart['plex_name'])):
+            return chart
+        if any(key == playlist_key(alias) for alias in chart['aliases']):
+            return chart
+    return None
 
 def log(message):
     print(time.strftime('%Y-%m-%d %H:%M:%S'), message, flush=True)
@@ -54,18 +84,37 @@ def log(message):
 
 # ───────────────────────────── 归一化与匹配 ─────────────────────────────
 
-def norm(value):
+def norm(value, strip_suffix=True):
     text = unicodedata.normalize('NFKC', str(value or '')).lower()
     text = re.sub(r'[\(\[\{（【].*?[\)\]\}）】]', ' ', text)
-    return re.sub(r'[^\w\u4e00-\u9fff]+', '', text)
+    if strip_suffix:
+        text = re.sub(r'\s*[-–—]\s*(single|ep)\b.*$', ' ', text)
+        text = re.sub(r'\s+(?:feat\.?|ft\.?|featuring)\s+.*$', ' ', text)
+    return re.sub(r'[^\w\u3040-\u30ff\u4e00-\u9fff]+', '', text)
 
 
 def artist_tokens(value):
     text = unicodedata.normalize('NFKC', str(value or '')).lower()
     text = re.sub(r'[\(\[（【].*?[\)\]）】]', ' ', text)
-    parts = re.split(r'\s*(?:,|&|/|、|;|\bx\b|\bfeat\.?\b|\bft\.?\b|\bwith\b|\band\b)\s*', text)
-    return {norm(part) for part in parts if norm(part)}
+    parts = re.split(
+        r'\s*(?:,|，|&|＆|/|／|、|;|；|・|×|\bx\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b|\band\b|\bvs\.?\b)\s*',
+        text,
+    )
+    return {norm(part, strip_suffix=False) for part in parts if norm(part, strip_suffix=False)}
 
+
+def _artists_match(want_tokens, have_tokens):
+    if not want_tokens or not have_tokens:
+        return True
+    if want_tokens & have_tokens:
+        return True
+    for want in want_tokens:
+        if len(want) < 3:
+            continue
+        for have in have_tokens:
+            if len(have) >= 3 and (want in have or have in want):
+                return True
+    return False
 
 def build_catalog_index(projection):
     """从 catalog-map.json 构建按标题/专辑分组的可匹配曲目列表。"""
@@ -98,7 +147,7 @@ def _song_candidates(entry, index, used_guids):
     scored = []
     for order, track in enumerate(index['by_title'].get(title_key, [])):
         have_tokens = artist_tokens(track['artist'])
-        if want_tokens and have_tokens and not (want_tokens & have_tokens):
+        if not _artists_match(want_tokens, have_tokens):
             continue
         if track['guid'] in used_guids:
             continue
@@ -130,33 +179,50 @@ def match_song_entries(entries, index):
 
 
 def match_album_entries(entries, index):
-    """按榜单排名匹配专辑榜，返回 [(entry, [track, ...]), ...]（尚未按音轨号排序）。"""
+    """按榜单排名匹配专辑榜（支持专辑名包含匹配、多歌手拆分与 Various Artists 合辑）。"""
     used_guids = set()
     matched = []
+    album_keys = list(index['by_album'].keys())
     for entry in entries:
         album_key = norm(entry.get('name'))
         artist_key = norm(entry.get('artistName'))
         want_tokens = artist_tokens(entry.get('artistName'))
-        clusters = defaultdict(list)
-        for track in index['by_album'].get(album_key, []):
-            clusters[track['artist']].append(track)
+        groups = []
+        exact = index['by_album'].get(album_key)
+        if exact:
+            groups.append((2, exact))
+        if len(album_key) >= 4:
+            for key in album_keys:
+                if key == album_key or len(key) < 4:
+                    continue
+                if album_key in key or key in album_key:
+                    groups.append((1, index['by_album'][key]))
         scored = []
-        for artist, cluster in clusters.items():
-            have_tokens = artist_tokens(artist)
-            if want_tokens and have_tokens and not (want_tokens & have_tokens):
-                continue
-            score = 3 if norm(artist) == artist_key else 0
-            if want_tokens & have_tokens:
-                score += 1
-            scored.append((score, len(cluster), cluster))
+        for exact_flag, tracks in groups:
+            if artist_key == 'variousartists':
+                # 合辑：不限制单曲艺人，保留整张专辑全部曲目作为同一候选。
+                clusters = {'': tracks}
+            else:
+                clusters = defaultdict(list)
+                for track in tracks:
+                    clusters[track['artist']].append(track)
+            for artist, cluster in clusters.items():
+                if artist_key != 'variousartists':
+                    have_tokens = artist_tokens(artist)
+                    if not _artists_match(want_tokens, have_tokens):
+                        continue
+                score = (6 if exact_flag == 2 else 2)
+                if norm(artist) == artist_key:
+                    score += 3
+                elif want_tokens and artist_tokens(artist) & want_tokens:
+                    score += 1
+                scored.append((score, len(cluster), cluster))
         if not scored:
             continue
         scored.sort(key=lambda item: (-item[0], -item[1]))
-        tracks = scored[0][2]
-        # 去掉已出现在前面榜单条目的曲目，同时避免同一条目内 guid 重复。
         album_tracks = []
         seen_local = set()
-        for track in tracks:
+        for track in scored[0][2]:
             if track['guid'] in used_guids or track['guid'] in seen_local:
                 continue
             seen_local.add(track['guid'])
@@ -166,7 +232,6 @@ def match_album_entries(entries, index):
         used_guids.update(seen_local)
         matched.append((entry, album_tracks))
     return matched
-
 
 def order_album_tracks(plex_db, albums):
     """用 Plex metadata_items 的 track index 为每张专辑内部排序；失败时保持原顺序。"""
@@ -284,8 +349,11 @@ def update_navidrome_charts(cfg, payloads, client):
         return results
     existing = {}
     for row in rows:
-        if row.get('name') in {chart['name'] for chart in CHARTS} and row.get('owner') == OWNER:
-            existing.setdefault(row['name'], []).append(row['id'])
+        if row.get('owner') != OWNER:
+            continue
+        chart = chart_for_playlist_name(row.get('name') or '')
+        if chart:
+            existing.setdefault(chart['key'], []).append(row['id'])
     for chart in CHARTS:
         payload = payloads.get(chart['key']) or {}
         if payload.get('error'):
@@ -293,7 +361,7 @@ def update_navidrome_charts(cfg, payloads, client):
                             'error': payload['error'], 'count': 0})
             continue
         nav_ids = payload.get('nav_ids') or []
-        pids = existing.get(chart['name']) or []
+        pids = existing.get(chart['key']) or []
         pid = pids[0] if pids else None
         if pid and not nav_ids:
             results.append({'key': chart['key'], 'name': chart['name'], 'action': 'kept_empty_guard',
@@ -373,12 +441,13 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
         for node in list(root):
             title = node.attrib.get('title') or ''
             rid = node.attrib.get('ratingKey')
-            if rid and title in {chart['name'] for chart in CHARTS}:
-                existing.setdefault(title, []).append(str(rid))
+            chart = chart_for_playlist_name(title)
+            if rid and chart:
+                existing.setdefault(chart['key'], []).append(str(rid))
     for chart in CHARTS:
         keys = chart_keys.get(chart['key']) or []
         try:
-            old_ids = existing.get(chart['name'], [])
+            old_ids = existing.get(chart['key'], [])
             keep = None
             if len(old_ids) == 1:
                 current = plex_playlist_item_ids(token, old_ids[0])
@@ -394,16 +463,16 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
             if not keys:
                 # 无匹配曲目时保留歌单存在性：尝试创建空歌单（Plex 允许时成功，否则记录跳过）。
                 status, body = plex_request(token, 'POST', '/playlists?type=audio&smart=0&title=' +
-                                            urllib.parse.quote(chart['name']))
+                                            urllib.parse.quote(chart['plex_name']))
                 if status not in (200, 201):
-                    counts['errors'].append('%s %s: empty playlist create HTTP %s' % (label, chart['name'], status))
+                    counts['errors'].append('%s %s: empty playlist create HTTP %s' % (label, chart['plex_name'], status))
                     continue
                 counts['created'] += 1
                 continue
             def uri(batch):
                 return ('server://' + machine + '/com.plexapp.plugins.library/library/metadata/' + ','.join(batch))
             status, body = plex_request(
-                token, 'POST', '/playlists?type=audio&smart=0&title=' + urllib.parse.quote(chart['name'])
+                token, 'POST', '/playlists?type=audio&smart=0&title=' + urllib.parse.quote(chart['plex_name'])
                 + '&uri=' + urllib.parse.quote(uri(keys[:PLEX_BATCH]), safe=''))
             new_id = None
             if status in (200, 201) and body.strip():
@@ -417,7 +486,7 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
                     new_id = None
             if not new_id:
                 counts['errors'].append('%s %s: create HTTP %s %s' % (
-                    label, chart['name'], status, body[:80].decode('utf-8', 'replace')))
+                    label, chart['plex_name'], status, body[:80].decode('utf-8', 'replace')))
                 continue
             append_ok = True
             for start in range(PLEX_BATCH, len(keys), PLEX_BATCH):
@@ -427,14 +496,14 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
                 if put_status not in (200, 201):
                     append_ok = False
                     counts['errors'].append('%s %s: append HTTP %s %s' % (
-                        label, chart['name'], put_status, put_body[:80].decode('utf-8', 'replace')))
+                        label, chart['plex_name'], put_status, put_body[:80].decode('utf-8', 'replace')))
                     break
             if old_ids:
                 counts['updated'] += 1
             else:
                 counts['created'] += 1
         except Exception as error:
-            counts['errors'].append('%s %s: %s: %s' % (label, chart['name'], type(error).__name__, str(error)[:100]))
+            counts['errors'].append('%s %s: %s: %s' % (label, chart['plex_name'], type(error).__name__, str(error)[:100]))
     return counts
 
 

@@ -88,3 +88,37 @@ def test_match_albums_by_artist_and_sort_tracks_by_plex_index(tmp_path):
     ordered = rac.order_album_tracks(str(plex_db), albums)
     assert [t['nav'] for t in ordered[0][1]] == ['n2', 'n1']
     assert [entry['name'] for entry, _ in ordered] == ['Echo (Deluxe)', 'Later Album']
+
+
+def test_v3_names_have_no_numeric_prefix_and_support_aliases():
+    import pin_chart_playlists as pin
+
+    assert pin.COVER_VERSION == 3
+    for target in pin.TARGETS:
+        assert not target['new_name'].startswith(tuple('0123456789'))
+        assert target['new_name'].startswith('# ')
+        assert not target['plex_name'].startswith(tuple('0123456789'))
+        assert target['plex_name'].isascii() is False or 'Apple Music' in target['plex_name'] or target['plex_name'] == '网易云热歌榜'
+    assert pin.target_for_name('# 网易云热歌榜')['plex_name'] == '网易云热歌榜'
+    assert pin.target_for_name('01 · 网易云热歌榜')['key'] == 'netease_hot'
+    assert pin.target_for_name('Apple Music 美区热门歌曲')['key'] == 'apple_us_songs'
+
+
+def test_normalization_suffixes_fullwidth_multiarist_and_album_containment():
+    import refresh_apple_charts as rac
+
+    assert rac.norm('Ｍｒｓ． ＧＲＥＥＮ ＡＰＰＬＥ') == 'mrsgreenapple'
+    assert rac.norm('Song (feat. Guest) - Single') == 'song'
+    assert rac.norm('Track - EP') == 'track'
+    assert rac.norm('Song feat. Someone') == 'song'
+    assert rac.artist_tokens('Ａ＆Ｂ／Ｃ') & rac.artist_tokens('B, D')
+    index = rac.build_catalog_index(_projection([
+        ('n1', '1', '曲名', '歌手A', 'Echoes (Deluxe)', 'g1'),
+        ('n2', '2', '歌二', 'Various Artists', 'Compilation', 'g2'),
+        ('n3', '3', '歌三', 'Another', 'Compilation', 'g3'),
+    ]))
+    albums = rac.match_album_entries([
+        {'name': 'Echo', 'artistName': '歌手A'},              # 专辑名包含匹配
+        {'name': 'Compilation', 'artistName': 'Various Artists'},  # 合辑整张匹配
+    ], index)
+    assert [[t['nav'] for t in tracks] for _, tracks in albums] == [['n1'], ['n2', 'n3']]

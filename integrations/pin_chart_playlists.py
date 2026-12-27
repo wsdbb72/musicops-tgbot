@@ -28,7 +28,7 @@ if PLUGIN_DIR not in sys.path:
 
 CONFIG_PATH = Path(PLUGIN_DIR) / 'account-config.json'
 COVER_DIR = Path(PLUGIN_DIR) / 'chart-covers'
-COVER_VERSION = 2
+COVER_VERSION = 3
 STATE_PATH = Path(PLUGIN_DIR) / 'state/chart-pin-state.json'
 NAV_URL = 'http://127.0.0.1:4533'
 PLEX_URL = 'http://127.0.0.1:32400'
@@ -41,103 +41,111 @@ LATIN_FONT_CANDIDATES = (
     '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
     '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
 )
+LATIN_REGULAR_CANDIDATES = (
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+)
 
 # 内置目标排行榜：覆盖现有网易云热歌榜与 4 个 Apple Music 排行榜订阅（未来建单后自动纳管）。
 TARGETS = [
     {
         'key': 'netease_hot',
-        'new_name': '01 · 网易云热歌榜',
+        'new_name': '# 网易云热歌榜',
+        'plex_name': '网易云热歌榜',
         'plex_sort': '000_01',
         'cover': '01-netease-hot.png',
-        'title_lines': ('网易云', '热歌榜'),
-        'subtitle': 'NETEASE CLOUD MUSIC',
-        'index': '01',
-        'colors': ((196, 32, 38), (240, 86, 28), (255, 181, 45)),
+        'bg': 'netease-hot.jpg',
+        'pill': 'NETEASE CLOUD',
+        'main_title': '热歌榜',
+        'subtitle': 'TOP SONGS · DAILY',
         'aliases': (
             '热歌榜 · 每日更新', '热歌榜·每日更新', '网易云热歌榜', '网易云音乐热歌榜',
-            '网易云音乐热歌榜 · 每日更新', '01 · 网易云热歌榜',
+            '网易云音乐热歌榜 · 每日更新', '01 · 网易云热歌榜', '# 网易云热歌榜',
         ),
     },
     {
         'key': 'apple_us_songs',
-        'new_name': '02 · Apple Music 美区热歌榜',
+        'new_name': '# Apple Music 美区热门歌曲',
+        'plex_name': 'Apple Music 美区热门歌曲',
         'plex_sort': '000_02',
         'cover': '02-apple-us-songs.png',
-        'title_lines': ('Apple Music', '美区热歌榜'),
-        'subtitle': 'APPLE MUSIC · US',
-        'index': '02',
-        'colors': ((18, 24, 58), (64, 36, 142), (222, 70, 136)),
+        'bg': 'apple-us-songs.jpg',
+        'pill': 'APPLE MUSIC · US',
+        'main_title': '美区热歌榜',
+        'subtitle': 'TOP SONGS · DAILY',
         'aliases': (
-            'Apple Music 热门歌曲所属专辑榜 · US · 每日',
-            'Apple Music 热门歌曲所属专辑榜 US', 'Apple Music 美区热歌榜',
-            '02 · Apple Music 美区热歌榜',
+            'Apple Music 美区热门歌曲', 'Apple Music 美区热歌榜', '02 · Apple Music 美区热歌榜',
+            'Apple Music 热门歌曲所属专辑榜 · US · 每日', 'Apple Music 热门歌曲所属专辑榜 US',
+            '02 · Apple Music 美区热门歌曲',
         ),
     },
     {
         'key': 'apple_jp_songs',
-        'new_name': '03 · Apple Music 日区热歌榜',
+        'new_name': '# Apple Music 日区热门歌曲',
+        'plex_name': 'Apple Music 日区热门歌曲',
         'plex_sort': '000_03',
         'cover': '03-apple-jp-songs.png',
-        'title_lines': ('Apple Music', '日区热歌榜'),
-        'subtitle': 'APPLE MUSIC · JP',
-        'index': '03',
-        'colors': ((12, 45, 72), (18, 106, 148), (244, 121, 168)),
+        'bg': 'apple-jp-songs.jpg',
+        'pill': 'APPLE MUSIC · JP',
+        'main_title': '日区热歌榜',
+        'subtitle': 'TOP SONGS · DAILY',
         'aliases': (
-            'Apple Music 热门歌曲所属专辑榜 · JP · 每日',
-            'Apple Music 热门歌曲所属专辑榜 JP', 'Apple Music 日区热歌榜',
-            '03 · Apple Music 日区热歌榜',
+            'Apple Music 日区热门歌曲', 'Apple Music 日区热歌榜', '03 · Apple Music 日区热歌榜',
+            'Apple Music 热门歌曲所属专辑榜 · JP · 每日', 'Apple Music 热门歌曲所属专辑榜 JP',
+            '03 · Apple Music 日区热门歌曲',
         ),
     },
     {
         'key': 'apple_us_albums',
-        'new_name': '04 · Apple Music 美区热门专辑',
+        'new_name': '# Apple Music 美区热门专辑',
+        'plex_name': 'Apple Music 美区热门专辑',
         'plex_sort': '000_04',
         'cover': '04-apple-us-albums.png',
-        'title_lines': ('Apple Music', '美区热门专辑'),
-        'subtitle': 'APPLE MUSIC · US',
-        'index': '04',
-        'colors': ((26, 28, 36), (92, 44, 128), (250, 144, 62)),
+        'bg': 'apple-us-albums.jpg',
+        'pill': 'APPLE MUSIC · US',
+        'main_title': '美区热门专辑',
+        'subtitle': 'TOP ALBUMS · DAILY',
         'aliases': (
-            'Apple Music 排行榜 · US · 每日', 'Apple Music 排行榜 US',
             'Apple Music 美区热门专辑', '04 · Apple Music 美区热门专辑',
+            'Apple Music 排行榜 · US · 每日', 'Apple Music 排行榜 US',
         ),
     },
     {
         'key': 'apple_jp_albums',
-        'new_name': '05 · Apple Music 日区热门专辑',
+        'new_name': '# Apple Music 日区热门专辑',
+        'plex_name': 'Apple Music 日区热门专辑',
         'plex_sort': '000_05',
         'cover': '05-apple-jp-albums.png',
-        'title_lines': ('Apple Music', '日区热门专辑'),
-        'subtitle': 'APPLE MUSIC · JP',
-        'index': '05',
-        'colors': ((16, 38, 46), (18, 118, 110), (216, 214, 102)),
+        'bg': 'apple-jp-albums.jpg',
+        'pill': 'APPLE MUSIC · JP',
+        'main_title': '日区热门专辑',
+        'subtitle': 'TOP ALBUMS · DAILY',
         'aliases': (
-            'Apple Music 排行榜 · JP · 每日', 'Apple Music 排行榜 JP',
             'Apple Music 日区热门专辑', '05 · Apple Music 日区热门专辑',
+            'Apple Music 排行榜 · JP · 每日', 'Apple Music 排行榜 JP',
         ),
     },
 ]
-
 
 def log(message):
     print(time.strftime('%Y-%m-%d %H:%M:%S'), message, flush=True)
 
 
 def norm_name(value):
-    text = unicodedata.normalize('NFKC', str(value or '')).strip()
+    text = unicodedata.normalize('NFKC', str(value or '')).strip().casefold()
+    text = re.sub(r'^[#!•·]+\s*', '', text)
     text = re.sub(r'^\d{1,2}\s*[·.\-–—]\s*', '', text)
-    return re.sub(r'\s+', ' ', text).casefold()
+    return re.sub(r'\s+', ' ', text).strip()
 
 
 def target_for_name(name):
     key = norm_name(name)
     for target in TARGETS:
-        if key == norm_name(target['new_name']):
+        if key in (norm_name(target['new_name']), norm_name(target['plex_name'])):
             return target
         if any(key == norm_name(alias) for alias in target['aliases']):
             return target
     return None
-
 
 def load_json(path, default):
     try:
@@ -225,83 +233,68 @@ def render_cover(target, path):
     from PIL import Image, ImageDraw, ImageFilter, ImageFont
     size = 1000
     zh_path = _font_path(ZH_FONT_CANDIDATES)
-    latin_path = _font_path(LATIN_FONT_CANDIDATES)
-
-    base = _gradient_image(size, target['colors'])
+    latin_path = _font_path(LATIN_REGULAR_CANDIDATES)
+    bg_path = COVER_DIR / 'bg' / target['bg']
+    if bg_path.exists():
+        with Image.open(bg_path) as image:
+            base = image.convert('RGB').resize((size, size), Image.LANCZOS)
+    else:
+        base = _gradient_image(size, ((18, 18, 28), (44, 32, 82), (12, 12, 20)))
     canvas = base.convert('RGBA')
 
-    # 柔光装饰：右上与左下亮斑 + 同心圆环，增强现代渐变质感。
-    glow = Image.new('RGBA', (size, size), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(glow)
-    gdraw.ellipse((520, -220, 1220, 480), fill=(255, 255, 255, 60))
-    gdraw.ellipse((-320, 560, 420, 1300), fill=(255, 255, 255, 30))
-    glow = glow.filter(ImageFilter.GaussianBlur(120))
-    canvas = Image.alpha_composite(canvas, glow)
+    # 左侧/左下角柔和深色渐变遮罩：只提升文字可读性，右侧艺术主体保持原始亮度。
+    mask = Image.new('L', (100, 100))
+    pixels = mask.load()
+    for y in range(100):
+        fy = y / 99.0
+        for x in range(100):
+            fx = x / 99.0
+            left = (max(0.0, 1.0 - fx / 0.62) ** 1.25) * 205.0
+            bottom = (max(0.0, (fy - 0.44) / 0.56) ** 1.3) * 180.0 * (max(0.0, 1.0 - fx / 0.80) ** 0.9)
+            pixels[x, y] = int(min(222, left + bottom))
+    mask = mask.resize((size, size), Image.BICUBIC)
+    shade = Image.new('RGBA', (size, size), (4, 6, 14, 255))
+    shade.putalpha(mask)
+    canvas = Image.alpha_composite(canvas, shade)
 
-    rings = Image.new('RGBA', (size, size), (0, 0, 0, 0))
-    rdraw = ImageDraw.Draw(rings)
-    for radius, alpha in ((430, 34), (330, 28), (230, 22)):
-        cx, cy = 830, 170
-        rdraw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius),
-                      outline=(255, 255, 255, alpha), width=3)
-    canvas = Image.alpha_composite(canvas, rings)
-
-    # 半透明玻璃底板
-    panel = Image.new('RGBA', (size, size), (0, 0, 0, 0))
-    pdraw = ImageDraw.Draw(panel)
-    pdraw.rounded_rectangle((64, 300, 936, 842), radius=44,
-                            fill=(8, 10, 24, 92), outline=(255, 255, 255, 46), width=2)
-    pdraw.rounded_rectangle((64, 64, 372, 138), radius=37,
-                            fill=(255, 255, 255, 232))
-    canvas = Image.alpha_composite(canvas, panel)
-
+    # 左上角毛玻璃小胶囊标签
+    pill_font = ImageFont.truetype(latin_path, 24)
+    label = target['pill']
+    label_w = sum(pill_font.getlength(ch) for ch in label) + 3 * (len(label) - 1)
+    x0, y0 = 64, 64
+    x1, y1 = int(x0 + label_w + 48), y0 + 54
+    region = canvas.crop((x0, y0, x1, y1)).filter(ImageFilter.GaussianBlur(9))
+    pill_mask = Image.new('L', (x1 - x0, y1 - y0), 0)
+    ImageDraw.Draw(pill_mask).rounded_rectangle((0, 0, x1 - x0 - 1, y1 - y0 - 1), radius=27, fill=255)
+    canvas.paste(region, (x0, y0), pill_mask)
+    glass = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glass)
+    gdraw.rounded_rectangle((x0, y0, x1, y1), radius=27, fill=(255, 255, 255, 34),
+                            outline=(255, 255, 255, 130), width=2)
+    canvas = Image.alpha_composite(canvas, glass)
     draw = ImageDraw.Draw(canvas)
+    cursor = x0 + 24
+    for ch in label:
+        draw.text((cursor, y0 + 13), ch, font=pill_font, fill=(255, 255, 255, 236))
+        cursor += pill_font.getlength(ch) + 3
 
-    # 顶部角标
-    badge_font = ImageFont.truetype(latin_path, 34)
-    badge_text = 'TOP CHARTS'
-    badge_w = draw.textlength(badge_text, font=badge_font)
-    draw.text((64 + (308 - badge_w) / 2, 79), badge_text, font=badge_font, fill=(18, 18, 30, 255))
-    index_font = ImageFont.truetype(latin_path, 42)
-    idx_text = '%s / 05' % target['index']
-    idx_w = draw.textlength(idx_text, font=index_font)
-    draw.text((936 - idx_w, 78), idx_text, font=index_font, fill=(255, 255, 255, 190))
+    # 左下角杂志风大标题（粗体/柔和投影）+ 细英文副标题，保留底部留白
+    title = target['main_title']
+    title_font = _fit_font(draw, title, zh_path, 176, 820)
+    title_bbox = draw.textbbox((0, 0), title, font=title_font, stroke_width=2)
+    title_y = 836 - title_bbox[3]
+    tx = 72
+    draw.text((tx + 4, title_y + 6), title, font=title_font, fill=(0, 0, 0, 105), stroke_width=2,
+              stroke_fill=(0, 0, 0, 105))
+    draw.text((tx, title_y), title, font=title_font, fill=(255, 255, 255, 255), stroke_width=2,
+              stroke_fill=(255, 255, 255, 255))
 
-    # 主标题（中文使用文泉驿正黑，逐行自适应宽度）
-    lines = target['title_lines']
-    top = 352
-    for i, line in enumerate(lines):
-        max_size = 168 if len(lines) > 1 and i == 1 and not line.isascii() else 132
-        if line.isascii():
-            font = _fit_font(draw, line, latin_path, 118, 780)
-            y = top + i * 150 + 22
-        else:
-            font = _fit_font(draw, line, zh_path, max_size, 790)
-            y = top + i * 150
-        # 轻微投影
-        draw.text((72, y + 6), line, font=font, fill=(0, 0, 0, 70))
-        draw.text((68, y), line, font=font, fill=(255, 255, 255, 255))
-
-    # 副标题
-    sub_font = ImageFont.truetype(latin_path, 38)
-    _draw_spaced(draw, (74, 704), target['subtitle'], sub_font, (255, 255, 255, 225), spacing=4)
-
-    # 底部信息
-    draw.line((74, 792, 926, 792), fill=(255, 255, 255, 60), width=2)
-    footer_font = ImageFont.truetype(latin_path, 26)
-    _draw_spaced(draw, (74, 812), 'DAILY CHART  ·  MUSIC OPS', footer_font, (255, 255, 255, 190), spacing=3)
-
-    # 均衡器装饰条
-    bar_x = 760
-    heights = (34, 62, 46, 86, 58)
-    for i, h in enumerate(heights):
-        x0 = bar_x + i * 26
-        draw.rounded_rectangle((x0, 826 - h, x0 + 14, 826), radius=7, fill=(255, 255, 255, 150 if i != 3 else 220))
+    sub_font = ImageFont.truetype(latin_path, 27)
+    sub_bbox = draw.textbbox((0, 0), target['subtitle'], font=sub_font)
+    sub_y = 894 - sub_bbox[3]
+    _draw_spaced(draw, (76, sub_y), target['subtitle'], sub_font, (255, 255, 255, 215), spacing=4)
 
     final = canvas.convert('RGB')
-    # 轻微锐化保证文字边缘清晰
-    final = final.filter(ImageFilter.UnsharpMask(radius=1.2, percent=90, threshold=2))
-
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix='.' + path.name + '.', suffix='.png', dir=str(path.parent))
@@ -317,7 +310,6 @@ def render_cover(target, path):
             except OSError:
                 pass
     return path
-
 
 def ensure_covers():
     from PIL import Image
@@ -454,9 +446,23 @@ def pin_navidrome(cfg, covers, state):
         return result
 
     nav_state = state.setdefault('navidrome', {})
+    managed_ids = None
+    try:
+        with sqlite3.connect('file:' + cfg['nav_db'] + '?mode=ro', uri=True, timeout=5) as db:
+            managed_ids = {r[0] for r in db.execute(
+                "SELECT p.id FROM playlist p JOIN user u ON u.id=p.owner_id "
+                "WHERE p.public=1 AND u.user_name='madun'")}
+    except Exception:
+        managed_ids = None
+    if managed_ids is not None:
+        for stale in list(nav_state):
+            if stale not in managed_ids:
+                nav_state.pop(stale, None)
     for row in rows:
         pid = row.get('id')
         name = row.get('name') or ''
+        if managed_ids is not None and pid not in managed_ids:
+            continue
         target = target_for_name(name)
         if not target:
             continue
@@ -660,7 +666,7 @@ def plex_select_lock_poster(token, rid, photos, uploaded_key=None):
 
 def _pin_one_plex(plex_db, token, rid, item, cover_path, cover_hash, entry):
     target = item['target']
-    title = target['new_name']
+    title = target['plex_name']
     title_sort = target['plex_sort']
     http_status, row = plex_update_title_tsort(plex_db, rid, token, title, title_sort)
     if row.get('title') != title or row.get('title_sort') != title_sort:
@@ -717,9 +723,9 @@ def pin_plex(cfg, covers, state):
                 result['errors'].append(payload)
                 log('plex ERROR %s' % payload)
                 continue
-            result['updated'].append((rid, target['new_name'], target['plex_sort'], item.get('owner_label')))
+            result['updated'].append((rid, target['plex_name'], target['plex_sort'], item.get('owner_label')))
             if outcome == 'skipped':
-                result['skipped'].append((rid, target['new_name']))
+                result['skipped'].append((rid, target['plex_name']))
                 continue
             plex_state[rid] = {
                 'title': payload['title'], 'title_sort': payload['title_sort'],

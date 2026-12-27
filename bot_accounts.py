@@ -349,6 +349,58 @@ def tg_poll_updates(token=None, offset=0, timeout=30, http_timeout=40,
     return {'ok': False, 'error_code': None, 'description': 'retry_exhausted', 'result': []}
 
 
+MANGA_API_BASE = 'http://127.0.0.1:9700'
+MANGA_TOKEN_FILE = '/data/manga-api-token'
+MANGA_PUBLIC_HOST = 'https://mmanga.julao.de/'
+MANGA_POLL_INTERVAL = 180
+MANGA_USERNAME_RE = re.compile(r'[A-Za-z0-9_.\-]{3,20}')
+
+
+def manga_api_call(endpoint, payload=None, timeout=25):
+    """调用宿主机受限漫画 API；失败统一返回 ok=False，不抛出到消息处理流程。"""
+    try:
+        token_path = os.environ.get('MANGA_TOKEN_FILE') or MANGA_TOKEN_FILE
+        with open(token_path, encoding='utf-8') as handle:
+            token = handle.read().strip()
+    except Exception:
+        return {'ok': False, 'message': '服务未就绪，请稍后重试。'}
+    body = dict(payload or {})
+    body['token'] = token
+    base = (os.environ.get('MANGA_API_URL') or MANGA_API_BASE).rstrip('/')
+    try:
+        resp = requests.post(base + endpoint, timeout=timeout, json=body)
+        return resp.json()
+    except Exception as exc:
+        LOG.warning('manga api %s failed: %s', endpoint, type(exc).__name__)
+        return {'ok': False, 'message': '漫画服务暂时不可用。'}
+
+
+def format_manga_status_text():
+    res = manga_api_call('/manga/status', {}, timeout=20)
+    if not res.get('ok'):
+        return '❌ ' + html.escape(str(res.get('message') or '获取状态失败'))
+    lu = res.get('last_update') or {}
+    lines = [
+        '📚 <b>sManga 漫画库状态</b>',
+        '总计：<b>%s</b> 部 · 磁盘剩余 <b>%s GB</b>' % (
+            html.escape(str(res.get('total', 0))), html.escape(str(res.get('free_gb', 0)))),
+    ]
+    if lu:
+        lines.append(
+            '上次追更：%s · 更新 <b>%s</b> 部 / <b>+%s</b> 话' % (
+                html.escape(str(lu.get('ts', '-'))),
+                html.escape(str(lu.get('volumes', 0))),
+                html.escape(str(lu.get('chapters', 0))))
+            + (('（待重试 %s）' % html.escape(str(lu.get('failed', 0)))) if lu.get('failed') else '')
+        )
+    if res.get('running'):
+        lines.append('运行中任务：' + ', '.join(html.escape(str(x)) for x in res['running']))
+    for m in (res.get('media') or []):
+        lines.append('• %s：<b>%s</b>' % (
+            html.escape(str(m.get('name', ''))), html.escape(str(m.get('count', 0)))))
+    return '\n'.join(lines)
+
+
 class State:
     CLEANUP_INTERVAL = 1800
     def __init__(self, filename=None):
@@ -992,6 +1044,8 @@ class AccountUI:
         self._sub_check_running = set()
         self._ncm_poll_lock = threading.Lock()
         self._ncm_poll_tokens = {}
+        self._manga_poll_lock = threading.Lock()
+        self._manga_last_poll = 0.0
 
     def _prune_passwords(self):
         now = time.time()
@@ -2778,12 +2832,587 @@ class AccountUI:
             self.state.remove(inflight_key)
             self.state.put(cooldown_key, '1', ttl=3)
 
+    # ── 漫画助手（/manga）：菜单、单账号限制、库内订阅与新话推送 ──
+    def _manga_public_url(self):
+        return os.environ.get('MANGA_PUBLIC_HOST') or MANGA_PUBLIC_HOST
+
+    def _manga_bindings(self, uid):
+        raw = self.state.get('manga-bindings:' + str(uid)) or []
+        if not isinstance(raw, list):
+            return []
+        out = []
+        for item in raw:
+            if isinstance(item, dict) and str(item.get('username') or '').strip():
+                out.append(item)
+        return out
+
+    def _manga_save_bindings(self, uid, bindings):
+        self.state.put('manga-bindings:' + str(uid), bindings)
+
+    def _manga_binding_summary(self, uid):
+        bindings = self._manga_bindings(uid)
+        if not bindings:
+            return '未绑定'
+        names = '、'.join('<code>%s</code>' % self.esc(b.get('username')) for b in bindings)
+        if len(bindings) > 1:
+            return '%s（%d 个）' % (names, len(bindings))
+        return names
+
+    def _manga_bound_names(self, uid):
+        return [str(b.get('username') or '').strip() for b in self._manga_bindings(uid)
+                if str(b.get('username') or '').strip()]
+
+    def _manga_limit_reached(self, uid):
+        if self._is_admin(uid):
+            return False
+        return bool(self._manga_bindings(uid))
+
+    def _manga_add_binding(self, uid, username, via='signup', role=''):
+        username = str(username or '').strip()
+        if not username:
+            return
+        bindings = self._manga_bindings(uid)
+        for item in bindings:
+            if str(item.get('username') or '').strip().lower() == username.lower():
+                item.update({'username': username, 'via': via, 'role': role,
+                             'bound_at': item.get('bound_at') or time.time()})
+                self._manga_save_bindings(uid, bindings)
+                return
+        bindings.append({'username': username, 'via': via, 'role': role, 'bound_at': time.time()})
+        self._manga_save_bindings(uid, bindings)
+
+    @staticmethod
+    def _manga_validate_username(username):
+        return bool(MANGA_USERNAME_RE.fullmatch(str(username or '').strip()))
+
+    def _manga_menu_keyboard(self):
+        return [
+            [{'text': '📝 注册漫画账号', 'callback_data': 'mg:signup'},
+             {'text': '🔗 绑定已有账号', 'callback_data': 'mg:bind'}],
+            [{'text': '🔔 订阅漫画', 'callback_data': 'mg:sub'}],
+        ]
+
+    def show_manga_menu(self, uid):
+        admin_note = '\n管理员可绑定多个账号。' if self._is_admin(uid) else ''
+        text = '📚 <b>漫画助手</b>\n当前绑定：%s%s' % (self._manga_binding_summary(uid), admin_note)
+        self.send(uid, text, keyboard=self._manga_menu_keyboard())
+
+    def show_manga_sub_menu(self, uid):
+        self.send(
+            uid,
+            '🔔 <b>漫画订阅</b>\n搜索漫画库并订阅，新话入库自动推送。',
+            keyboard=[
+                [{'text': '🔍 搜索并订阅', 'callback_data': 'mg:sub_search'}],
+                [{'text': '📋 我的订阅', 'callback_data': 'mg:sub_list'},
+                 {'text': '🗑 取消订阅', 'callback_data': 'mg:sub_cancel'}],
+                [{'text': '⬅️ 返回', 'callback_data': 'mg:menu'}],
+            ],
+        )
+
+    def _manga_start_signup(self, uid):
+        if self._manga_limit_reached(uid):
+            self.send(uid, '你已绑定漫画账号：%s。普通用户仅可绑定 1 个，不能重复注册。'
+                      % self._manga_binding_summary(uid))
+            return
+        self.flow(uid, 'manga_signup_user')
+        self.send(uid, '📝 <b>注册漫画账号</b>\n发送用户名（3–20 位字母/数字/_.-），/cancel 取消。')
+
+    def _manga_start_bind(self, uid, allow_new=False):
+        bindings = self._manga_bindings(uid)
+        if bindings and not allow_new:
+            status = self._manga_binding_summary(uid)
+            if self._is_admin(uid):
+                self.send(
+                    uid,
+                    '当前已绑定：%s。\n管理员可继续绑定其他账号。' % status,
+                    keyboard=[
+                        [{'text': '➕ 绑定其他账号', 'callback_data': 'mg:bind_new'}],
+                        [{'text': '⬅️ 返回', 'callback_data': 'mg:menu'}],
+                    ],
+                )
+            else:
+                self.send(
+                    uid,
+                    '当前已绑定：%s。\n普通用户仅可绑定 1 个，不能绑定其他账号。' % status,
+                    keyboard=[
+                        [{'text': '🔔 订阅漫画', 'callback_data': 'mg:sub'}],
+                        [{'text': '⬅️ 返回', 'callback_data': 'mg:menu'}],
+                    ],
+                )
+            return
+        self.flow(uid, 'manga_bind_user')
+        self.send(uid, '🔗 <b>绑定已有漫画账号</b>\n发送已有用户名（3–20 位字母/数字/_.-），/cancel 取消。')
+
+    def _manga_submit_signup(self, uid, username, password):
+        username = str(username or '').strip()
+        if self._manga_limit_reached(uid):
+            self.send(uid, '你已绑定漫画账号：%s。普通用户仅可绑定 1 个，不能重复注册。'
+                      % self._manga_binding_summary(uid))
+            return False
+        if not self._manga_validate_username(username):
+            self.send(uid, '用户名需为 3–20 位字母、数字、_、- 或 .。')
+            return False
+        res = manga_api_call('/manga/user', {'username': username, 'password': password}, timeout=30)
+        if not res.get('ok'):
+            self.send(uid, '❌ ' + self.esc(res.get('message') or '创建失败'))
+            return False
+        self._manga_add_binding(uid, username, via='signup', role='user')
+        lines = ['✅ 已注册并绑定漫画账号：<code>%s</code>' % self.esc(username)]
+        public = self._manga_public_url()
+        if public:
+            lines.append('登录：<code>%s</code>' % self.esc(public))
+        self.send(uid, '\n'.join(lines), keyboard=[[
+            {'text': '🔔 订阅漫画', 'callback_data': 'mg:sub'},
+            {'text': '⬅️ 菜单', 'callback_data': 'mg:menu'},
+        ]])
+        return True
+
+    def _manga_submit_bind(self, uid, username, password):
+        username = str(username or '').strip()
+        if self._manga_limit_reached(uid):
+            self.send(uid, '你已绑定漫画账号：%s。普通用户仅可绑定 1 个，不能绑定其他账号。'
+                      % self._manga_binding_summary(uid))
+            return False
+        if not self._manga_validate_username(username):
+            self.send(uid, '用户名需为 3–20 位字母、数字、_、- 或 .。')
+            return False
+        res = manga_api_call('/manga/bind', {'username': username, 'password': password}, timeout=25)
+        if not res.get('ok'):
+            self.send(uid, '❌ ' + self.esc(res.get('message') or '绑定失败'))
+            return False
+        actual = str(res.get('username') or username)
+        role = str(res.get('role') or 'user')
+        self._manga_add_binding(uid, actual, via='bind', role=role)
+        lines = ['✅ 已绑定漫画账号：<code>%s</code>' % self.esc(actual)]
+        public = self._manga_public_url()
+        if public:
+            lines.append('登录：<code>%s</code>' % self.esc(public))
+        self.send(uid, '\n'.join(lines), keyboard=[[
+            {'text': '🔔 订阅漫画', 'callback_data': 'mg:sub'},
+            {'text': '⬅️ 菜单', 'callback_data': 'mg:menu'},
+        ]])
+        return True
+
+    def _manga_show_status(self, uid):
+        self.send(uid, format_manga_status_text())
+
+    def _manga_trigger_update(self, uid):
+        if not self.state.claim_once('mg:update:global', ttl=300):
+            self.send(uid, '⏳ 追更任务 5 分钟内已触发过，请稍后再试。')
+            return
+        res = manga_api_call('/manga/update', {}, timeout=15)
+        if res.get('ok'):
+            self.send(uid, self.esc(res.get('message') or '已触发'))
+        else:
+            self.send(uid, '❌ ' + self.esc(res.get('message') or '触发失败'))
+
+    def _manga_add_target(self, uid, target):
+        res = manga_api_call('/manga/add', {'target': target}, timeout=20)
+        self.send(uid, ('✅ ' if res.get('ok') else '❌ ') + self.esc(res.get('message') or ''))
+
+    def _manga_mdex_search(self, uid, query):
+        self.send(uid, '🔍 正在 MangaDex 搜索 <b>%s</b>…' % self.esc(query))
+        res = manga_api_call('/manga/search', {'query': query}, timeout=25)
+        if not res.get('ok'):
+            self.send(uid, '❌ ' + self.esc(res.get('message') or '搜索失败'))
+            return
+        items = res.get('items') or []
+        if not items:
+            self.send(uid, '未在 MangaDex 找到相关漫画，请换关键词重试。')
+            return
+        lines = ['📚 <b>搜索结果（点选即可后台下载入库并纳入追更）：</b>']
+        rows = []
+        for idx, it in enumerate(items, 1):
+            title = str(it.get('title') or '')
+            yr = ' (%s)' % self.esc(it['year']) if it.get('year') else ''
+            au = ' · %s' % self.esc(it['author']) if it.get('author') else ''
+            st = self.esc(str(it.get('status') or ''))
+            lines.append('%d. <b>%s</b>%s%s [%s]' % (idx, self.esc(title), yr, au, st))
+            rows.append([{'text': '📥 #%d 入库《%s》' % (idx, title[:18]),
+                          'callback_data': 'mg:add:%s' % it['id']}])
+        self.send(uid, '\n'.join(lines), keyboard=rows)
+
+    def _manga_subs(self, uid):
+        raw = self.state.get('manga-subs:' + str(uid)) or []
+        out = []
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    mid = int(item.get('manga_id'))
+                except (TypeError, ValueError):
+                    continue
+                if mid <= 0:
+                    continue
+                try:
+                    last_id = int(item.get('last_chapter_id') or 0)
+                except (TypeError, ValueError):
+                    last_id = 0
+                try:
+                    last_count = int(item.get('last_count') or 0)
+                except (TypeError, ValueError):
+                    last_count = 0
+                clean = {
+                    'manga_id': mid,
+                    'name': str(item.get('name') or '').strip(),
+                    'last_chapter_id': last_id,
+                    'last_count': last_count,
+                }
+                if item.get('subscribed_at'):
+                    clean['subscribed_at'] = item.get('subscribed_at')
+                out.append(clean)
+        return out
+
+    def _manga_save_subs(self, uid, subs):
+        self.state.put('manga-subs:' + str(uid), subs)
+
+    def _manga_search_library(self, uid, query):
+        query = str(query or '').strip()
+        if not query:
+            self.send(uid, '请输入漫画名称关键词。')
+            return
+        self.send(uid, '🔍 正在搜索漫画库：<b>%s</b>…' % self.esc(query))
+        res = manga_api_call('/manga/library/search', {'query': query}, timeout=20)
+        if not res.get('ok'):
+            self.send(uid, '❌ ' + self.esc(res.get('message') or '搜索失败'))
+            return
+        items = res.get('items') or []
+        if not items:
+            self.send(uid, '未在漫画库找到相关漫画，请换关键词重试。')
+            return
+        subs = self._manga_subs(uid)
+        sub_ids = {int(s['manga_id']) for s in subs}
+        lines = ['📚 <b>搜索结果（点选即可订阅更新推送）：</b>']
+        cands = {}
+        rows = []
+        for idx, it in enumerate(items, 1):
+            try:
+                mid = int(it.get('mangaId') or it.get('manga_id') or 0)
+            except (TypeError, ValueError):
+                continue
+            if mid <= 0:
+                continue
+            name = str(it.get('mangaName') or it.get('manga_name') or '').strip() or '未命名'
+            author = str(it.get('author') or '').strip()
+            try:
+                count = int(it.get('chapterCount') or it.get('chapter_count') or 0)
+            except (TypeError, ValueError):
+                count = 0
+            try:
+                latest_id = int(it.get('latestChapterId') or it.get('latest_chapter_id') or 0)
+            except (TypeError, ValueError):
+                latest_id = 0
+            latest_name = str(it.get('latestChapterName') or it.get('latest_chapter_name') or '').strip()
+            latest_num = str(it.get('latestChapterNumber') or it.get('latest_chapter_number') or '').strip()
+            meta = ['%d 话' % count]
+            if latest_name:
+                meta.append('最新：' + latest_name)
+            elif latest_num:
+                meta.append('最新：第%s话' % latest_num)
+            if author:
+                meta.append(author[:20])
+            lines.append('%d. <b>%s</b> · %s' % (idx, self.esc(name), self.esc(' · '.join(meta))))
+            cands[str(mid)] = {
+                'manga_id': mid,
+                'name': name,
+                'last_chapter_id': latest_id,
+                'last_count': count,
+            }
+            label = ('已订阅 ' if mid in sub_ids else '🔔 订阅 ') + '《%s》' % name[:22]
+            rows.append([{'text': label[:60], 'callback_data': 'mg:sub_pick:%d' % mid}])
+        self.state.put('manga-cands:' + str(uid), cands, ttl=1800)
+        rows.append([{'text': '⬅️ 返回订阅菜单', 'callback_data': 'mg:sub'}])
+        self.send(uid, '\n'.join(lines), keyboard=rows)
+
+    def _manga_pick_subscription(self, uid, manga_id):
+        try:
+            mid = int(manga_id)
+        except (TypeError, ValueError):
+            self.send(uid, '⚠️ 该搜索结果已失效，请重新搜索。')
+            return
+        cands = self.state.get('manga-cands:' + str(uid)) or {}
+        cand = cands.get(str(mid)) if isinstance(cands, dict) else None
+        if mid <= 0 or not isinstance(cand, dict):
+            self.send(uid, '⚠️ 该搜索结果已过期，请重新搜索。')
+            return
+        name = str(cand.get('name') or '').strip() or '未命名'
+        subs = self._manga_subs(uid)
+        for item in subs:
+            if item['manga_id'] == mid:
+                self.send(uid, '已订阅《%s》，有新话时会自动推送。' % self.esc(name))
+                return
+        try:
+            last_id = int(cand.get('last_chapter_id') or 0)
+        except (TypeError, ValueError):
+            last_id = 0
+        try:
+            last_count = int(cand.get('last_count') or 0)
+        except (TypeError, ValueError):
+            last_count = 0
+        subs.append({
+            'manga_id': mid,
+            'name': name,
+            'last_chapter_id': last_id,
+            'last_count': last_count,
+            'subscribed_at': time.time(),
+        })
+        self._manga_save_subs(uid, subs)
+        self.send(
+            uid,
+            '✅ 已订阅《%s》，有新话时会自动推送。' % self.esc(name),
+            keyboard=[[
+                {'text': '📋 我的订阅', 'callback_data': 'mg:sub_list'},
+                {'text': '⬅️ 返回', 'callback_data': 'mg:sub'},
+            ]],
+        )
+
+    def _manga_render_subs(self, uid):
+        subs = self._manga_subs(uid)
+        if not subs:
+            self.send(uid, '📭 暂无漫画订阅。', keyboard=[
+                [{'text': '🔍 搜索并订阅', 'callback_data': 'mg:sub_search'}],
+                [{'text': '⬅️ 返回', 'callback_data': 'mg:sub'}],
+            ])
+            return
+        lines = ['📋 <b>我的漫画订阅</b>（%d）' % len(subs)]
+        for idx, item in enumerate(subs, 1):
+            lines.append('%d. 《%s》' % (idx, self.esc(item.get('name') or '未命名')))
+        self.send(uid, '\n'.join(lines), keyboard=[
+            [{'text': '🗑 取消订阅', 'callback_data': 'mg:sub_cancel'}],
+            [{'text': '⬅️ 返回', 'callback_data': 'mg:sub'}],
+        ])
+
+    def _manga_render_cancel_menu(self, uid):
+        subs = self._manga_subs(uid)
+        if not subs:
+            self.send(uid, '📭 暂无漫画订阅。', keyboard=[
+                [{'text': '🔍 搜索并订阅', 'callback_data': 'mg:sub_search'}],
+                [{'text': '⬅️ 返回', 'callback_data': 'mg:sub'}],
+            ])
+            return
+        rows = []
+        for item in subs:
+            label = '🗑 取消《%s》' % (item.get('name') or '未命名')[:24]
+            rows.append([{'text': label[:60], 'callback_data': 'mg:sub_del:%d' % item['manga_id']}])
+        rows.append([{'text': '⬅️ 返回', 'callback_data': 'mg:sub'}])
+        self.send(uid, '选择要取消的漫画订阅：', keyboard=rows)
+
+    def _manga_remove_subscription(self, uid, manga_id):
+        try:
+            mid = int(manga_id)
+        except (TypeError, ValueError):
+            self.send(uid, '⚠️ 无效的订阅。')
+            return
+        subs = self._manga_subs(uid)
+        removed = [item for item in subs if item['manga_id'] == mid]
+        remain = [item for item in subs if item['manga_id'] != mid]
+        if not removed:
+            self.send(uid, '未找到该订阅，可能已取消。')
+            return
+        self._manga_save_subs(uid, remain)
+        self.send(uid, '🗑 已取消订阅《%s》。' % self.esc(removed[0].get('name') or str(mid)), keyboard=[
+            [{'text': '📋 我的订阅', 'callback_data': 'mg:sub_list'},
+             {'text': '⬅️ 返回', 'callback_data': 'mg:sub'}],
+        ])
+
+    def _handle_manga_command(self, uid, raw_args):
+        raw_args = str(raw_args or '').strip()
+        if not raw_args:
+            self.show_manga_menu(uid)
+            return
+        parts = raw_args.split()
+        sub = parts[0].lower()
+        if sub in ('status', '状态'):
+            self._manga_show_status(uid)
+            return
+        if sub in ('update', '追更', '刷新'):
+            self._manga_trigger_update(uid)
+            return
+        if sub in ('add', '入库', '下载') and len(parts) >= 2:
+            self._manga_add_target(uid, ' '.join(parts[1:]))
+            return
+        if sub in ('search', '搜', '搜索') and len(parts) >= 2:
+            self._manga_mdex_search(uid, ' '.join(parts[1:]).strip())
+            return
+        if len(parts) == 1 and 'mangadex.org/title/' in raw_args:
+            self._manga_add_target(uid, raw_args)
+            return
+        if sub in ('sub', '订阅'):
+            if len(parts) >= 2:
+                self._manga_search_library(uid, ' '.join(parts[1:]))
+            else:
+                self.show_manga_sub_menu(uid)
+            return
+        if sub in ('bind', '绑定') and len(parts) >= 3:
+            self._manga_submit_bind(uid, parts[1], ' '.join(parts[2:]))
+            return
+        if len(parts) == 2:
+            self._manga_submit_signup(uid, parts[0], parts[1])
+            return
+        self.show_manga_menu(uid)
+
+    def _handle_manga_callback(self, uid, action, cq, chat):
+        if action in ('mg:menu', 'mg:home'):
+            self.show_manga_menu(uid)
+            return True
+        if action == 'mg:signup':
+            self._manga_start_signup(uid)
+            return True
+        if action == 'mg:bind':
+            self._manga_start_bind(uid)
+            return True
+        if action == 'mg:bind_new':
+            if not self._is_admin(uid):
+                self.send(uid, '普通用户仅可绑定 1 个漫画账号。')
+                return True
+            self._manga_start_bind(uid, allow_new=True)
+            return True
+        if action == 'mg:sub':
+            self.show_manga_sub_menu(uid)
+            return True
+        if action == 'mg:sub_search':
+            self.flow(uid, 'manga_sub_search')
+            self.send(uid, '🔍 发送漫画名称关键词，/cancel 取消。')
+            return True
+        if action == 'mg:sub_list':
+            self._manga_render_subs(uid)
+            return True
+        if action == 'mg:sub_cancel':
+            self._manga_render_cancel_menu(uid)
+            return True
+        if action.startswith('mg:sub_pick:'):
+            self._manga_pick_subscription(uid, action.split(':', 2)[2])
+            return True
+        if action.startswith('mg:sub_del:'):
+            self._manga_remove_subscription(uid, action.split(':', 2)[2])
+            return True
+        if action == 'mg:status':
+            self._manga_show_status(uid)
+            return True
+        if action == 'mg:update':
+            self._manga_trigger_update(uid)
+            return True
+        if action == 'mg:account_help':
+            self.send(uid, '用法：/manga 打开菜单。注册：用户名 3–20 位（字母/数字/_.-），密码 6 位以上。')
+            return True
+        if action.startswith('mg:add:'):
+            target = action[7:].strip()
+            if not target:
+                self.send(uid, '❌ 无效的漫画 ID。')
+                return True
+            if not self.state.claim_once('mg:add:%s:%s' % (uid, target), ttl=30):
+                self.send(uid, '⏳ 该漫画刚才已提交入库，请勿重复点击。')
+                return True
+            self._manga_add_target(uid, target)
+            return True
+        self.send(uid, '无效操作或旧按钮已失效。')
+        return True
+
+    def poll_manga_updates(self, force=False):
+        if not self._manga_poll_lock.acquire(blocking=False):
+            return
+        try:
+            keys = self.state.keys('manga-subs:')
+            if not keys:
+                return
+            if not force:
+                try:
+                    interval = float(os.environ.get('MANGA_POLL_INTERVAL', str(MANGA_POLL_INTERVAL)) or MANGA_POLL_INTERVAL)
+                except (TypeError, ValueError):
+                    interval = MANGA_POLL_INTERVAL
+                now = time.monotonic()
+                if self._manga_last_poll and now - self._manga_last_poll < interval:
+                    return
+            self._manga_last_poll = time.monotonic()
+            subs_by_uid = {}
+            for key in keys:
+                raw_uid = key.split(':', 1)[1] if ':' in key else ''
+                try:
+                    uid = int(raw_uid)
+                except (TypeError, ValueError):
+                    uid = raw_uid
+                subs = self._manga_subs(uid)
+                if subs:
+                    subs_by_uid[uid] = subs
+            if not subs_by_uid:
+                return
+            manga_ids = sorted({item['manga_id'] for subs in subs_by_uid.values() for item in subs})
+            res = manga_api_call('/manga/library/check', {'mangaIds': manga_ids}, timeout=20)
+            if not res.get('ok'):
+                return
+            items = {}
+            for item in (res.get('items') or []):
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    mid = int(item.get('mangaId') or item.get('manga_id') or 0)
+                except (TypeError, ValueError):
+                    continue
+                if mid > 0:
+                    items[mid] = item
+            for uid, subs in subs_by_uid.items():
+                changed = False
+                for item in subs:
+                    current = items.get(item['manga_id'])
+                    if not current:
+                        continue
+                    try:
+                        cur_latest = int(current.get('latestChapterId') or current.get('latest_chapter_id') or 0)
+                    except (TypeError, ValueError):
+                        cur_latest = 0
+                    try:
+                        cur_count = int(current.get('chapterCount') or current.get('chapter_count') or 0)
+                    except (TypeError, ValueError):
+                        cur_count = 0
+                    last_latest = int(item.get('last_chapter_id') or 0)
+                    last_count = int(item.get('last_count') or 0)
+                    if not (cur_latest > last_latest or cur_count > last_count):
+                        continue
+                    delta = cur_count - last_count if cur_count > last_count else 1
+                    if delta <= 0:
+                        delta = 1
+                    latest_name = str(current.get('latestChapterName') or current.get('latest_chapter_name') or '').strip()
+                    latest_num = str(current.get('latestChapterNumber') or current.get('latest_chapter_number') or '').strip()
+                    detail = latest_name or (('第%s话' % latest_num) if latest_num else '')
+                    text = '📚 <b>《%s》</b>更新了 %d 话' % (self.esc(item.get('name') or '未命名'), delta)
+                    if detail:
+                        text += '\n最新：%s' % self.esc(detail)
+                    sent = self.send(uid, text, keyboard=[
+                        [{'text': '📋 我的订阅', 'callback_data': 'mg:sub_list'}],
+                    ])
+                    if sent is None:
+                        ok = True
+                    elif isinstance(sent, dict):
+                        ok = bool(sent.get('ok', True))
+                    else:
+                        ok = True
+                    if ok:
+                        item['last_chapter_id'] = cur_latest
+                        item['last_count'] = cur_count
+                        changed = True
+                if changed:
+                    self._manga_save_subs(uid, subs)
+        except Exception as exc:
+            LOG.warning('poll_manga_updates failed: %s', type(exc).__name__)
+        finally:
+            self._manga_poll_lock.release()
+
     def handle_message(self,msg):
         entered=msg.get('text') or '';raw=entered.strip();uid=(msg.get('from') or {}).get('id');chat=msg.get('chat') or {};chat_id=chat.get('id')
         doc=self._extract_document(msg)
         if not uid or (not raw and not doc):return False
         cmd=raw.split(None,1)[0].split('@')[0].lower() if raw.startswith('/') else ''
         args=raw.split(None,1)[1].strip().lower() if len(raw.split(None,1))>1 else ''
+        if cmd in ('/manga','/漫画'):
+            if chat.get('type','private')!='private':
+                self.send(chat_id or uid,'请私聊机器人操作。');return True
+            existing_flow = self.state.get('flow:'+str(uid), allow_expired=True)
+            if isinstance(existing_flow, dict) and str(existing_flow.get('step') or '').startswith('manga_'):
+                self.clear(uid, tombstone=False)
+            raw_args = raw.split(None,1)[1].strip() if len(raw.split(None,1))>1 else ''
+            self._handle_manga_command(uid, raw_args)
+            return True
         commands={'/signup','/login','/unbind','/解绑','/sub','/subscribe','/订阅','/download','/status','/bindstatus','/cancel','/services','/daily','/start','/help','/menu','/find','/sync','/health','/stats','/lastfm','/import','/歌单','/merge','/合并','/token','/apikey'}
         if cmd in ('/token','/apikey'):
             if chat.get('type','private')!='private':
@@ -2888,6 +3517,7 @@ class AccountUI:
                         '• /song 歌手,歌名：点歌 · /queue：队列\n'
                         '• /daily：每日推荐 · /sync：双端同步 · /stats：统计\n'
                         '• /lastfm · /token · /services · /status · /unbind\n'
+                        '• /manga：漫画账号绑定与订阅推送\n'
                         '（电台直播仅支持 Navidrome 端）'
                     )
                     if self.legacy_help:
@@ -3013,9 +3643,14 @@ class AccountUI:
                 self.start_import(uid,url);return True
             return False
         step=flow['step']
-        if step.endswith('password') or step in ('signup_confirm', 'signup_submitting', 'login_submitting'):self.tg('deleteMessage',chat_id=uid,message_id=msg.get('message_id'))
+        if step.endswith('password') or step in ('signup_confirm', 'signup_submitting', 'login_submitting', 'manga_signup_pass', 'manga_bind_pass'):self.tg('deleteMessage',chat_id=uid,message_id=msg.get('message_id'))
         if time.time()>flow['until']:
-            self.clear(uid, tombstone=False);self.send(uid,'本次输入步骤已超时，请 /signup 或 /login 重新开始。刚才的内容没有作为点歌提交。');return True
+            self.clear(uid, tombstone=False)
+            if str(step).startswith('manga_'):
+                self.send(uid,'本次漫画操作已超时，请重新 /manga。')
+            else:
+                self.send(uid,'本次输入步骤已超时，请 /signup 或 /login 重新开始。刚才的内容没有作为点歌提交。')
+            return True
         if step in ('signup_submitting', 'login_submitting'):
             self.send(uid, '⏳ 正在处理上一次请求，请稍候；完成后会自动返回结果，请勿重复提交。');return True
         if not raw and doc:
@@ -3138,6 +3773,27 @@ class AccountUI:
                 keyboard=kb,
             )
             return True
+        elif step=='manga_signup_user':
+            if not self._manga_validate_username(raw):
+                self.send(uid,'用户名需为 3–20 位字母、数字、_、- 或 .。');return True
+            self.flow(uid,'manga_signup_pass',username=raw)
+            self.send(uid,'请输入密码（6–64 位，发送后自动撤回）。')
+        elif step=='manga_signup_pass':
+            username = str(flow.get('username') or '').strip()
+            self.clear(uid, tombstone=False)
+            self._manga_submit_signup(uid, username, raw)
+        elif step=='manga_bind_user':
+            if not self._manga_validate_username(raw):
+                self.send(uid,'用户名需为 3–20 位字母、数字、_、- 或 .。');return True
+            self.flow(uid,'manga_bind_pass',username=raw)
+            self.send(uid,'请输入密码（发送后自动撤回）。')
+        elif step=='manga_bind_pass':
+            username = str(flow.get('username') or '').strip()
+            self.clear(uid, tombstone=False)
+            self._manga_submit_bind(uid, username, raw)
+        elif step=='manga_sub_search':
+            self.clear(uid, tombstone=False)
+            self._manga_search_library(uid, raw)
         elif step=='plex_email':
             result=self.client.call(uid,'plex_start',email=raw)
             if result.get('ok'):self.render_plex(uid,result)
@@ -3155,6 +3811,8 @@ class AccountUI:
             action=data
         elif data.startswith('merge:'):
             action=data
+        elif data.startswith('mg:'):
+            action=data
         elif data.startswith(('amauth:','am_auth:')):
             action=data
         elif data.startswith(('ncmauth:','ncm_auth:')):
@@ -3171,6 +3829,8 @@ class AccountUI:
             return True
         if action in ('token', 'token:rotate', 'token:revoke'):
             return self.handle_token_callback(uid, 'acct:' + action, cq.get('message'))
+        if action.startswith('mg:'):
+            return self._handle_manga_callback(uid, action, cq, chat)
         if action.startswith(('amauth:','am_auth:')):
             if not self._is_admin(uid):
                 self.send(uid, '仅管理员可用。')
@@ -4201,6 +4861,10 @@ class AccountUI:
                 [{'text':'保留两个版本','callback_data':prefix+'both'+suffix}],
                 [{'text':'以 Navi 为准','callback_data':prefix+'nav'+suffix},{'text':'以 Plex 为准','callback_data':prefix+'plex'+suffix}]])
     def poll_events(self):
+        try:
+            self.poll_manga_updates()
+        except Exception as exc:
+            LOG.warning('manga subscription poll deferred: %s', type(exc).__name__)
         result=self.client.call(1,'events')
         if not result.get('ok'):return
         for event in result.get('events',[]):

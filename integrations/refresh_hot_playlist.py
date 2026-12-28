@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -61,10 +62,44 @@ def load_projection(config):
         return {}
 
 
-def match_hot_tracks(tracks, projection, client=None):
-    """用共享 catalog-map 做归一化匹配（标题/歌手/日文/括号/专辑/时长），未命中再回退 search3。"""
+def _load_nav_db_projection(nav_db):
+    """只读加载 Navidrome 最新入库曲目，补齐 catalog-map 尚未刷新的新歌。"""
+    if not nav_db or not Path(nav_db).exists():
+        return {}
+    try:
+        import sqlite3
+        db = sqlite3.connect('file:' + str(nav_db) + '?mode=ro', uri=True, timeout=5)
+        try:
+            rows = db.execute(
+                'SELECT id,title,artist,album,album_artist,compilation,duration '
+                'FROM media_file WHERE missing=0').fetchall()
+        finally:
+            db.close()
+    except Exception:
+        return {}
+    projection = {'nav_tracks': {}, 'items': {}}
+    for row in rows:
+        sid, title, artist, album, album_artist, compilation, duration = row
+        if not title:
+            continue
+        artist_name = artist or album_artist or ''
+        key = 'nav:' + str(sid)
+        projection['nav_tracks'][str(sid)] = key
+        projection['items'][key] = {
+            'title': title, 'artist': artist_name, 'album': album or '',
+            'duration': duration or 0, 'guid': 'nav:' + str(sid),
+            'compilation': compilation or 0,
+        }
+    return projection
+
+
+def match_hot_tracks(tracks, projection, client=None, nav_db=None):
+    """用共享 catalog-map 做归一化匹配（标题/歌手/日文/括号/专辑/时长）；
+    仅当 catalog-map 缺失/为空时回退 search3，避免慢盘全表扫描或每首打爆 Navidrome。"""
     rac = _rac_module()
-    index = rac.build_catalog_index(projection or {})
+    projection = projection or {}
+    index = rac.build_catalog_index(projection)
+    has_catalog = bool(index.get('tracks'))
     used_guids = set()
     seen_nav = set()
     matched, missing = [], []
@@ -79,7 +114,7 @@ def match_hot_tracks(tracks, projection, client=None):
         if hit:
             used_guids.add(hit['guid'])
             nav_id = str(hit['nav'])
-        elif client is not None:
+        elif not has_catalog and client is not None:
             found = pi.search_one(client, track)
             if found and found.get('id'):
                 nav_id = str(found['id'])
@@ -109,9 +144,18 @@ def ingest_missing(config, missing):
         print('ingest: 今日已提交同样 %d 首，跳过' % len(todo))
         return
     try:
+        before_threads = {t.ident for t in threading.enumerate()}
         result = musicops_bridge.process_playlist(
             SOURCE, subscribe=False, platform='netease',
             interval_hours=24, complete_album=True)
+        # 大歌单在音乐桥内会启动后台分批 enqueue 线程；短进程必须等待它完成，避免任务未真正入队。
+        deadline = time.time() + 300
+        for thread in list(threading.enumerate()):
+            if thread.ident in before_threads or thread is threading.current_thread():
+                continue
+            remaining = deadline - time.time()
+            if remaining > 0:
+                thread.join(remaining)
     except Exception as error:
         state['pending'] = todo
         state['last_error'] = str(error)[:120]
@@ -225,6 +269,8 @@ def mirror_hot_plex(config, projection, chart_keys, preserve=True):
                 counts['created'] += 1
         except Exception as error:
             counts['errors'].append('%s: %s: %s' % (label, type(error).__name__, str(error)[:100]))
+    for error in counts['errors'][:10]:
+        print('plex mirror ERROR %s' % error)
     print('plex mirror users=%d created=%d updated=%d unchanged=%d errors=%d' % (
         len(tokens), counts['created'], counts['updated'], counts['unchanged'], len(counts['errors'])))
     return counts
@@ -326,7 +372,8 @@ def main(argv=None):
     playlist = pi.fetch_netease(SOURCE)
     tracks = playlist['tracks'][:LIMIT]
     projection = load_projection(config)
-    matched, missing = match_hot_tracks(tracks, projection, client=client)
+    matched, missing = match_hot_tracks(tracks, projection, client=client,
+                                         nav_db=config.get('nav_db'))
     matched, removed = pi.dedupe_by_plex(config, matched)
     if len(matched) < MIN_MATCH:
         print('skip: only %d/%d matched (threshold %d)' % (len(matched), len(tracks), MIN_MATCH))

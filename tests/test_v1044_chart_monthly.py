@@ -288,3 +288,19 @@ def test_hot_archive_month_cli_idempotent_state_and_active_kept(monkeypatch, tmp
     assert data['charts']['netease_hot']['archives']['2026-12']['name'] == '网易云热歌榜（2026年12月）'
     # 手动归档不改变当前活跃月份
     assert data['charts']['netease_hot']['active_month'] == '2026-12'
+
+
+def test_sanitize_apple_chart_lines_avoids_ambiguous_delimiters():
+    import refresh_apple_charts as rac
+
+    lines = rac.sanitize_apple_chart_lines([
+        {'artist': '米津玄師', 'album': '春が灯り - When Spring Glows - Single'},
+        {'artist': 'back number', 'album': 'Heroine - EP'},
+        {'artist': 'A - B', 'album': 'Normal'},
+    ])
+    assert lines == [
+        '米津玄師 - 春が灯り – When Spring Glows',
+        'back number - Heroine',
+        'A – B - Normal',
+    ]
+    assert all(line.count(' - ') == 1 for line in lines)

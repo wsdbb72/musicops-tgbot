@@ -975,6 +975,20 @@ def record_archive_state(cfg, month, results, advance_to=None, advance_keys=None
     return state
 
 
+def sanitize_apple_chart_lines(albums):
+    """清理 Apple 榜单派生专辑行，避免标题内 " - " 造成 MusicOps 行歧义。"""
+    lines = []
+    for album in albums or []:
+        artist = re.sub(r'\s+', ' ', str(album.get('artist') or '').strip())
+        name = str(album.get('album') or '').strip()
+        name = re.sub(r'\s+-\s+(?:single|ep|album|deluxe(?:\s+edition)?)\s*$', '', name, flags=re.IGNORECASE).strip()
+        artist = re.sub(r'\s+-\s+', ' – ', artist)
+        name = re.sub(r'\s+-\s+', ' – ', name)
+        if artist and name:
+            lines.append('%s - %s' % (artist, name))
+    return lines
+
+
 def ingest_missing_charts(cfg, payloads, state_path=None):
     """定时对仍有缺口的 Apple 榜触发 MusicOps 补下入库（Qobuz→AM→流媒体由其内部回退）。"""
     state_path = Path(state_path) if state_path else Path(cfg['state_dir']) / 'chart-ingest-state.json'
@@ -1001,9 +1015,22 @@ def ingest_missing_charts(cfg, payloads, state_path=None):
             continue
         try:
             import musicops_bridge as mb
-            result = mb.process_apple_chart(
-                chart['region'], top=50, subscribe=False,
-                chart_kind=('songs' if chart['kind'] == 'songs' else 'albums'))
+            try:
+                result = mb.process_apple_chart(
+                    chart['region'], top=50, subscribe=False,
+                    chart_kind=('songs' if chart['kind'] == 'songs' else 'albums'))
+            except Exception as inner:
+                if chart['kind'] != 'songs' or '需要明确' not in str(inner):
+                    raise
+                albums = mb.fetch_apple_chart_song_albums(chart['region'], 50)
+                lines = sanitize_apple_chart_lines(albums)
+                saved = mb._save_and_enqueue_lines(
+                    'Apple Music %s 热门歌曲所属专辑榜 Top %d' % (chart['region'].upper(), len(lines)),
+                    lines, 'applemusic-chart', subscribe=False, interval_hours=24)
+                result = {
+                    'playlist_id': (saved or {}).get('playlist_id'),
+                    'queued': (saved or {}).get('queued'),
+                }
             state[chart['key']] = {
                 'date': today, 'missing_count': missing, 'at': int(time.time()),
                 'playlist_id': result.get('playlist_id'), 'queued': result.get('queued'),

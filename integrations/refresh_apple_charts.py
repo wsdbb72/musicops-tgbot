@@ -84,37 +84,160 @@ def log(message):
 
 # ───────────────────────────── 归一化与匹配 ─────────────────────────────
 
+_BRACKET_RE = re.compile(r'[\(\[\{（【〔〈].*?[\)\]\}）】〕〉]')
+_VERSION_SUFFIX_RE = re.compile(
+    r'\s*[-–—]\s*(?:single|ep|album|deluxe(?:\s+edition)?|remaster(?:ed)?|'
+    r'radio\s*edit|edit|version|mono|stereo|explicit|clean|bonus\s*track)\b.*$')
+_VERSION_WORD_RE = re.compile(
+    r'(?<![a-z0-9])(?:single|ep|album\s+version|deluxe(?:\s+edition)?|'
+    r'remaster(?:ed)?|radio\s*edit|edit|version|mono|stereo|explicit|clean|'
+    r'live|acoustic|instrumental|demo|bonus\s*track)(?![a-z0-9])', re.IGNORECASE)
+
+# 常见日文/罗马音艺人别名组（两侧均经 norm 归一化）；用于提升跨语言歌手匹配命中率。
+_ARTIST_ALIAS_PAIRS = (
+    ('米津玄師', 'Kenshi Yonezu'), ('米津玄師', 'Yonezu Kenshi'),
+    ('あいみょん', 'Aimyon'), ('藤井風', 'Fujii Kaze'),
+    ('宇多田ヒカル', 'Hikaru Utada'), ('宇多田ヒカル', 'Utada Hikaru'),
+    ('椎名林檎', 'Sheena Ringo'), ('優里', 'Yuuri'),
+    ('ヨルシカ', 'Yorushika'), ('ずっと真夜中でいいのに。', 'ZUTOMAYO'),
+    ('Official髭男dism', 'Official HIGE DANdism'), ('Official髭男dism', 'Official Higedandism'),
+    ('back number', 'backnumber'), ('King Gnu', 'KingGnu'),
+    ('SEKAI NO OWARI', 'Sekai no Owari'), ('サカナクション', 'Sakanaction'),
+    ('星野源', 'Gen Hoshino'), ('中島美嘉', 'Mika Nakashima'),
+    ('福山雅治', 'Masaharu Fukuyama'), ('松任谷由実', 'Yumi Matsutoya'),
+    ('坂本龍一', 'Ryuichi Sakamoto'), ('Ado', 'Ado'),
+    ('YOASOBI', 'YOASOBI'), ('Vaundy', 'Vaundy'),
+    ('Mrs. GREEN APPLE', 'Mrs GREEN APPLE'), ('RADWIMPS', 'Radwimps'),
+    ('DAOKO', 'Daoko'), ('Aimer', 'Aimer'),
+)
+
+def _kana_fold(text):
+    out = []
+    for ch in str(text or ''):
+        code = ord(ch)
+        if 0x30A1 <= code <= 0x30F6:
+            out.append(chr(code - 0x60))
+        elif ch == 'ヶ':
+            out.append('け')
+        else:
+            out.append(ch)
+    return ''.join(out)
+
+
 def norm(value, strip_suffix=True):
     text = unicodedata.normalize('NFKC', str(value or '')).lower()
-    text = re.sub(r'[\(\[\{（【].*?[\)\]\}）】]', ' ', text)
+    text = text.replace('&', ' and ').replace('×', ' x ').replace('✕', ' x ')
+    text = _BRACKET_RE.sub(' ', text)
     if strip_suffix:
-        text = re.sub(r'\s*[-–—]\s*(single|ep)\b.*$', ' ', text)
-        text = re.sub(r'\s+(?:feat\.?|ft\.?|featuring)\s+.*$', ' ', text)
+        text = _VERSION_SUFFIX_RE.sub(' ', text)
+        text = re.sub(r'\s+(?:feat\.?|ft\.?|featuring|with)\s+.*$', ' ', text)
     return re.sub(r'[^\w\u3040-\u30ff\u4e00-\u9fff]+', '', text)
+
+
+def norm_loose(value):
+    """更宽松的标题/专辑归一化：去括号、常见版本词、连接符差异，用于补充匹配。"""
+    text = unicodedata.normalize('NFKC', str(value or '')).lower()
+    text = text.replace('&', ' and ').replace('×', ' x ').replace('✕', ' x ')
+    text = _BRACKET_RE.sub(' ', text)
+    text = re.sub(r'\s+(?:feat\.?|ft\.?|featuring|with)\s+.*$', ' ', text)
+    text = _VERSION_WORD_RE.sub(' ', text)
+    return re.sub(r'[^\w\u3040-\u30ff\u4e00-\u9fff]+', '', text)
+
+
+def _title_lookup_keys(value):
+    keys = []
+    for fn in (norm, norm_loose):
+        key = fn(value)
+        for variant in (key, _kana_fold(key)):
+            if variant and variant not in keys:
+                keys.append(variant)
+    return keys
+
+
+def _build_artist_alias_map():
+    parent = {}
+    def find(x):
+        while parent.get(x, x) != x:
+            parent[x] = parent.get(parent[x], parent[x])
+            x = parent[x]
+        return x
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+    for left, right in _ARTIST_ALIAS_PAIRS:
+        a, b = norm(left), norm(right)
+        if a and b:
+            union(a, b)
+    groups = defaultdict(set)
+    for key in list(parent) + list(parent.values()):
+        root = find(key)
+        groups[root].add(key)
+    return {key: groups[find(key)] for key in list(parent) + list(parent.values()) if key}
+
+
+_ARTIST_ALIAS_MAP = _build_artist_alias_map()
+
+
+def _artist_variants(token):
+    variants = {token}
+    if token.startswith('the') and len(token) > 4:
+        variants.add(token[3:])
+    for alias in list(variants):
+        variants.update(_ARTIST_ALIAS_MAP.get(alias, ()))
+    # 常见全角/符号差异已由 norm 归一；额外允许 remove 'and'/'the' 粘连。
+    for item in list(variants):
+        if len(item) > 5 and item.startswith('the'):
+            variants.add(item[3:])
+    return variants
 
 
 def artist_tokens(value):
     text = unicodedata.normalize('NFKC', str(value or '')).lower()
-    text = re.sub(r'[\(\[（【].*?[\)\]）】]', ' ', text)
+    text = _BRACKET_RE.sub(' ', text)
     parts = re.split(
-        r'\s*(?:,|，|&|＆|/|／|、|;|；|・|×|\bx\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b|\band\b|\bvs\.?\b)\s*',
+        r'\s*(?:,|，|&|＆|/|／|、|;|；|・|×|✕|＋|\+|｜|\||:|：|'
+        r'\bx\b|\bwith\b|\band\b|\bvs\.?\b|'
+        r'\bfeat\.?\b|\bft\.?\b|\bfeaturing\b)\s*',
         text,
     )
-    return {norm(part, strip_suffix=False) for part in parts if norm(part, strip_suffix=False)}
+    tokens = set()
+    for part in parts:
+        cleaned = re.sub(r'\s+(?:feat\.?|ft\.?|featuring)\s+.*$', ' ', part)
+        token = norm(cleaned, strip_suffix=False)
+        if token:
+            tokens.add(token)
+    return tokens
 
 
 def _artists_match(want_tokens, have_tokens):
     if not want_tokens or not have_tokens:
         return True
-    if want_tokens & have_tokens:
+    want_all, have_all = set(), set()
+    for token in want_tokens:
+        want_all.update(_artist_variants(token))
+    for token in have_tokens:
+        have_all.update(_artist_variants(token))
+    if want_all & have_all:
         return True
-    for want in want_tokens:
+    for want in want_all:
         if len(want) < 3:
             continue
-        for have in have_tokens:
-            if len(have) >= 3 and (want in have or have in want):
+        for have in have_all:
+            if len(have) < 3:
+                continue
+            if want in have or have in want:
                 return True
+            # 去除空格/连接符后的最长共同前缀过长时也视作同一艺人（MIKADO等拼写差异）。
+            if len(want) >= 5 and len(have) >= 5 and (want.startswith(have[:5]) or have.startswith(want[:5])):
+                if want[:5] == have[:5] and (want in have or have in want):
+                    return True
     return False
+
+
+def _track_identity(track):
+    return str(track.get('guid') or '') or ('nav:' + str(track.get('nav') or ''))
+
 
 def build_catalog_index(projection):
     """从 catalog-map.json 构建按标题/专辑分组的可匹配曲目列表。"""
@@ -122,7 +245,9 @@ def build_catalog_index(projection):
     items = projection.get('items') or {}
     tracks = []
     by_title = defaultdict(list)
+    by_title_fuzzy = defaultdict(list)
     by_album = defaultdict(list)
+    by_album_fuzzy = defaultdict(list)
     for nav_id, plex_id in nav_tracks.items():
         info = items.get(str(plex_id))
         if not isinstance(info, dict):
@@ -130,39 +255,118 @@ def build_catalog_index(projection):
         track = {
             'nav': str(nav_id), 'plex': str(plex_id),
             'title': str(info.get('title') or ''), 'artist': str(info.get('artist') or ''),
-            'album': str(info.get('album') or ''), 'guid': str(info.get('guid') or ('key:' + str(plex_id))),
+            'album': str(info.get('album') or ''),
+            'duration': info.get('duration') or 0,
+            'guid': str(info.get('guid') or ('key:' + str(plex_id))),
         }
         tracks.append(track)
-        by_title[norm(track['title'])].append(track)
+        exact_key = norm(track['title'])
+        if exact_key:
+            by_title[exact_key].append(track)
+        for key in _title_lookup_keys(track['title']):
+            by_title_fuzzy[key].append(track)
+        for key in _title_lookup_keys(track['album']):
+            by_album_fuzzy[key].append(track)
         if norm(track['album']):
             by_album[norm(track['album'])].append(track)
-    return {'tracks': tracks, 'by_title': by_title, 'by_album': by_album,
+    return {'tracks': tracks, 'by_title': by_title, 'by_title_fuzzy': by_title_fuzzy,
+            'by_album': by_album, 'by_album_fuzzy': by_album_fuzzy,
             'nav_tracks': nav_tracks, 'items': items}
 
 
-def _song_candidates(entry, index, used_guids):
+def _title_candidate_tracks(entry_name, index):
+    seen, result = set(), []
+    fuzzy = index.get('by_title_fuzzy') or index.get('by_title') or {}
+    for key in _title_lookup_keys(entry_name):
+        for track in fuzzy.get(key, []):
+            ident = _track_identity(track)
+            if ident not in seen:
+                seen.add(ident)
+                result.append((track, 4))
+    if result:
+        return result
+    needle_keys = [k for k in _title_lookup_keys(entry_name) if len(k) >= 4]
+    if not needle_keys:
+        return result
+    scan = fuzzy if index.get('by_title_fuzzy') is not None else (index.get('by_title') or {})
+    for key, tracks in scan.items():
+        if len(key) < 4:
+            continue
+        if not any(q in key or key in q for q in needle_keys):
+            continue
+        for track in tracks:
+            ident = _track_identity(track)
+            if ident not in seen:
+                seen.add(ident)
+                result.append((track, 1))
+    return result
+
+
+def _song_candidates(entry, index, used_guids, album='', duration=None):
     title_key = norm(entry.get('name'))
+    title_loose = norm_loose(entry.get('name'))
     artist_key = norm(entry.get('artistName'))
     want_tokens = artist_tokens(entry.get('artistName'))
+    want_tokens_all = set()
+    for token in want_tokens:
+        want_tokens_all.update(_artist_variants(token))
+    want_album = norm(album or '')
+    want_album_loose = norm_loose(album or '')
+    try:
+        want_duration = float(duration or 0)
+    except (TypeError, ValueError):
+        want_duration = 0.0
     scored = []
-    for order, track in enumerate(index['by_title'].get(title_key, [])):
+    for order, (track, title_level) in enumerate(_title_candidate_tracks(entry.get('name'), index)):
         have_tokens = artist_tokens(track['artist'])
         if not _artists_match(want_tokens, have_tokens):
             continue
         if track['guid'] in used_guids:
             continue
+        have_tokens_all = set()
+        for token in have_tokens:
+            have_tokens_all.update(_artist_variants(token))
+        track_title = norm(track['title'])
+        track_title_loose = norm_loose(track['title'])
         score = 0
-        if artist_key and norm(track['artist']) == artist_key:
-            score += 3
+        if title_key and track_title == title_key:
+            score += 6
+        elif title_loose and track_title_loose == title_loose:
+            score += 4
+        elif title_level:
+            score += title_level
+        if artist_key and (norm(track['artist']) == artist_key or want_tokens_all & have_tokens_all):
+            score += 4
+        elif want_tokens_all & have_tokens_all:
+            score += 2
         if str(track['title']).strip().casefold() == str(entry.get('name') or '').strip().casefold():
             score += 2
-        if want_tokens & have_tokens:
-            score += 1
+        if want_album:
+            track_album = norm(track['album'])
+            if track_album == want_album:
+                score += 3
+            elif want_album_loose and norm_loose(track['album']) == want_album_loose:
+                score += 2
+            elif track_album and (want_album in track_album or track_album in want_album):
+                score += 1
+        if want_duration and track.get('duration'):
+            try:
+                diff = abs(want_duration - float(track['duration']))
+                if diff <= 3:
+                    score += 2
+                elif diff <= 15:
+                    score += 1
+            except (TypeError, ValueError):
+                pass
         scored.append((score, -len(track['title']), -order, track))
     if not scored:
         return None
     scored.sort(key=lambda item: item[:3], reverse=True)
     return scored[0][3]
+
+
+def match_song_entry(entry, index, used_guids=None, album='', duration=None):
+    return _song_candidates(entry, index, used_guids or set(), album=album, duration=duration)
 
 
 def match_song_entries(entries, index):
@@ -182,21 +386,35 @@ def match_album_entries(entries, index):
     """按榜单排名匹配专辑榜（支持专辑名包含匹配、多歌手拆分与 Various Artists 合辑）。"""
     used_guids = set()
     matched = []
-    album_keys = list(index['by_album'].keys())
+    by_album_fuzzy = index.get('by_album_fuzzy')
+    if by_album_fuzzy is None:
+        by_album_fuzzy = {key: value for key, value in (index.get('by_album') or {}).items()}
+    album_keys = list(by_album_fuzzy.keys())
     for entry in entries:
         album_key = norm(entry.get('name'))
+        album_loose = norm_loose(entry.get('name'))
         artist_key = norm(entry.get('artistName'))
         want_tokens = artist_tokens(entry.get('artistName'))
         groups = []
-        exact = index['by_album'].get(album_key)
-        if exact:
-            groups.append((2, exact))
-        if len(album_key) >= 4:
+        seen_groups = set()
+        def add_group(flag, tracks):
+            marker = tuple(sorted(_track_identity(t) for t in tracks))
+            if not tracks or marker in seen_groups:
+                return
+            seen_groups.add(marker)
+            groups.append((flag, tracks))
+        for key in _title_lookup_keys(entry.get('name')):
+            if key in (index.get('by_album') or {}):
+                add_group(3 if key == album_key else 2, index['by_album'][key])
+            if key in by_album_fuzzy:
+                add_group(3 if key == album_key else 2, by_album_fuzzy[key])
+        if len(album_key) >= 4 or len(album_loose) >= 4:
+            needles = [k for k in (album_key, album_loose) if len(k) >= 4]
             for key in album_keys:
                 if key == album_key or len(key) < 4:
                     continue
-                if album_key in key or key in album_key:
-                    groups.append((1, index['by_album'][key]))
+                if any(n in key or key in n for n in needles):
+                    add_group(1, by_album_fuzzy[key])
         scored = []
         for exact_flag, tracks in groups:
             if artist_key == 'variousartists':
@@ -211,7 +429,7 @@ def match_album_entries(entries, index):
                     have_tokens = artist_tokens(artist)
                     if not _artists_match(want_tokens, have_tokens):
                         continue
-                score = (6 if exact_flag == 2 else 2)
+                score = (6 if exact_flag == 3 else (3 if exact_flag == 2 else 1))
                 if norm(artist) == artist_key:
                     score += 3
                 elif want_tokens and artist_tokens(artist) & want_tokens:
@@ -232,6 +450,7 @@ def match_album_entries(entries, index):
         used_guids.update(seen_local)
         matched.append((entry, album_tracks))
     return matched
+
 
 def order_album_tracks(plex_db, albums):
     """用 Plex metadata_items 的 track index 为每张专辑内部排序；失败时保持原顺序。"""
@@ -339,8 +558,20 @@ def nav_existing_ids(cfg, playlist_id):
         return None
 
 
-def update_navidrome_charts(cfg, payloads, client):
+def merge_unique(latest, previous):
+    """最新榜单曲目按排名靠前，同时保留本月内已上榜的旧曲目。"""
+    seen, out = set(), []
+    for value in list(latest or []) + list(previous or []):
+        if value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+    return out
+
+
+def update_navidrome_charts(cfg, payloads, client, preserve=None):
     """payloads: key -> {'entries':..., 'nav_ids':[...], 'tracks':[...]}. 返回结果列表。"""
+    preserve = preserve or {}
     results = []
     try:
         rows = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
@@ -369,27 +600,34 @@ def update_navidrome_charts(cfg, payloads, client):
         except Exception as error:
             log('navidrome comment ERROR %s: %s' % (pid, str(error)[:120]))
     for chart in CHARTS:
+        if chart['key'] not in payloads:
+            continue
         payload = payloads.get(chart['key']) or {}
         if payload.get('error'):
             results.append({'key': chart['key'], 'name': chart['name'], 'action': 'skip_error',
                             'error': payload['error'], 'count': 0})
             continue
-        nav_ids = payload.get('nav_ids') or []
+        nav_ids = list(payload.get('nav_ids') or [])
         pids = existing.get(chart['key']) or []
         pid = pids[0] if pids else None
-        if pid and not nav_ids:
+        keep_existing = preserve.get(chart['key'], True)
+        if pid and not nav_ids and keep_existing:
             ensure_comment(pid, (existing_rows.get(pid) or {}).get('comment') or '')
             results.append({'key': chart['key'], 'name': chart['name'], 'action': 'kept_empty_guard',
                             'playlist_id': pid, 'count': 0})
             log('navidrome %-28s kept (0 matched, keep existing)' % chart['name'])
             continue
         current = nav_existing_ids(cfg, pid) if pid else None
+        if pid and keep_existing and current:
+            nav_ids = merge_unique(nav_ids, current)
         if pid and current is not None and current == nav_ids:
             action = 'unchanged'
         else:
             args = {'name': chart['name'], 'public': 'true'}
             if nav_ids:
                 args['songId'] = nav_ids
+            elif pid and not keep_existing:
+                args['songId'] = []
             if pid:
                 args['playlistId'] = pid
             try:
@@ -459,8 +697,9 @@ def set_plex_playlist_summary(token, rid):
         log('plex summary %s HTTP %s %s' % (rid, status, body[:80].decode('utf-8', 'replace')))
 
 
-def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, items):
+def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, items, preserve=None):
     """为一个 Plex 账号创建/更新 4 个 Apple 榜单歌单，返回 (created, updated, unchanged, errors)。"""
+    preserve = preserve or {}
     counts = {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': []}
     root = plex_xml(token, '/playlists?playlistType=audio')
     existing = {}
@@ -472,13 +711,20 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
             if rid and chart:
                 existing.setdefault(chart['key'], []).append(str(rid))
     for chart in CHARTS:
-        keys = chart_keys.get(chart['key']) or []
+        keys = list(chart_keys.get(chart['key']) or [])
         try:
             old_ids = existing.get(chart['key'], [])
             keep = None
+            current_items = []
+            for old_id in old_ids:
+                found_items = plex_playlist_item_ids(token, old_id) or []
+                if found_items:
+                    current_items = found_items
+                    break
+            if preserve.get(chart['key'], True) and current_items:
+                keys = merge_unique(keys, current_items)
             if len(old_ids) == 1:
-                current = plex_playlist_item_ids(token, old_ids[0])
-                if current == keys:
+                if current_items == keys:
                     keep = old_ids[0]
                     counts['unchanged'] += 1
                     continue
@@ -543,7 +789,8 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
     return counts
 
 
-def mirror_plex_all(cfg, chart_keys, projection):
+def mirror_plex_all(cfg, chart_keys, projection, preserve=None):
+    preserve = preserve or {}
     bindings_data = {}
     try:
         from bindings import load as load_bindings, decrypt_token
@@ -583,7 +830,8 @@ def mirror_plex_all(cfg, chart_keys, projection):
     total = {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': []}
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         futures = {
-            pool.submit(mirror_plex_for_user, cfg, token, label, machine, chart_keys, nav_tracks, items): label
+            pool.submit(mirror_plex_for_user, cfg, token, label, machine, chart_keys, nav_tracks, items,
+                        preserve): label
             for token, label in bindings_data.values()
         }
         for future in concurrent.futures.as_completed(futures):
@@ -628,7 +876,173 @@ def run_pin():
         return 1
 
 
-def main():
+def _chart_state_key(chart):
+    import pin_chart_playlists as pin
+    target = pin.target_for_name(chart['name'])
+    return target['key'] if target else chart['key']
+
+
+def _chart_cover_path(chart, covers=None):
+    import pin_chart_playlists as pin
+    target = pin.target_for_name(chart['name'])
+    if not target:
+        return None
+    if covers and covers.get(target['key']):
+        return covers[target['key']]
+    return pin.COVER_DIR / target['cover']
+
+
+def nav_active_playlist(client, chart):
+    rows = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
+    for row in rows:
+        if row.get('owner') == OWNER and chart_for_playlist_name(row.get('name') or '') == chart:
+            return row
+    return None
+
+
+def archive_navidrome_chart(cfg, client, chart, month, cover_path=None):
+    import pin_chart_playlists as pin
+    row = nav_active_playlist(client, chart)
+    if not row:
+        return {'action': 'missing', 'name': pin.archive_playlist_name(chart['plex_name'], month)}
+    pid = row.get('id')
+    ids = nav_existing_ids(cfg, pid)
+    if ids is None:
+        data = client.call('getPlaylist', id=pid).get('playlist') or {}
+        ids = [str(entry.get('id')) for entry in (data.get('entry') or []) if entry.get('id')]
+    if not ids:
+        return {'action': 'skip_empty', 'playlist_id': pid,
+                'name': pin.archive_playlist_name(chart['plex_name'], month)}
+    return pin.archive_navidrome_chart(
+        cfg, chart['plex_name'], month, ids,
+        comment=row.get('comment') or '', cover_path=cover_path)
+
+
+def archive_plex_chart(cfg, chart, month, cover_path=None):
+    import pin_chart_playlists as pin
+    return pin.archive_plex_chart(cfg, chart['plex_name'], month, cover_path=cover_path)
+
+
+def archive_month_charts(cfg, month, client=None, covers=None):
+    import pin_chart_playlists as pin
+    if covers is None:
+        covers = pin.ensure_covers()
+    if client is None:
+        client = load_nav_owner(cfg)
+    results = {}
+    for chart in CHARTS:
+        cover_path = _chart_cover_path(chart, covers)
+        nav_result = archive_navidrome_chart(cfg, client, chart, month, cover_path)
+        plex_result = archive_plex_chart(cfg, chart, month, cover_path)
+        results[chart['key']] = {'navidrome': nav_result, 'plex': plex_result}
+        log('archive %s -> %s nav=%s plex_created=%d plex_existing=%d errors=%d' % (
+            chart['name'], pin.archive_playlist_name(chart['plex_name'], month),
+            nav_result.get('action'), len(plex_result.get('created') or []),
+            len(plex_result.get('existing') or []), len(plex_result.get('errors') or [])))
+    return results
+
+
+def archive_result_ok(result):
+    nav_action = (result.get('navidrome') or {}).get('action')
+    return nav_action != 'error' and not (result.get('plex') or {}).get('errors')
+
+
+def record_archive_state(cfg, month, results, advance_to=None, advance_keys=None):
+    import pin_chart_playlists as pin
+    state = pin.load_monthly_state(cfg)
+    advance_to = advance_to or ''
+    advance_keys = set(advance_keys or [])
+    for chart in CHARTS:
+        key = _chart_state_key(chart)
+        entry = pin.chart_month_state(state, key)
+        result = results.get(chart['key']) or {}
+        if result:
+            entry['archives'][month] = {
+                'name': pin.archive_playlist_name(chart['plex_name'], month),
+                'at': int(time.time()),
+                'navidrome': result.get('navidrome') or {},
+                'plex': {
+                    'created': len((result.get('plex') or {}).get('created') or []),
+                    'existing': len((result.get('plex') or {}).get('existing') or []),
+                    'errors': len((result.get('plex') or {}).get('errors') or []),
+                },
+            }
+        if advance_to and chart['key'] in advance_keys:
+            entry['active_month'] = advance_to
+            entry['month'] = advance_to
+    state['active_month'] = pin.current_month()
+    pin.save_monthly_state(cfg, state)
+    return state
+
+
+def ingest_missing_charts(cfg, payloads, state_path=None):
+    """定时对仍有缺口的 Apple 榜触发 MusicOps 补下入库（Qobuz→AM→流媒体由其内部回退）。"""
+    state_path = Path(state_path) if state_path else Path(cfg['state_dir']) / 'chart-ingest-state.json'
+    try:
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        if not isinstance(state, dict):
+            state = {}
+    except Exception:
+        state = {}
+    today = time.strftime('%Y-%m-%d')
+    changed = False
+    for chart in CHARTS:
+        payload = payloads.get(chart['key']) or {}
+        if payload.get('error'):
+            continue
+        try:
+            missing = int(payload.get('missing_count') or 0)
+        except (TypeError, ValueError):
+            missing = 0
+        if missing <= 0:
+            continue
+        previous = state.get(chart['key']) or {}
+        if previous.get('date') == today and int(previous.get('missing_count') or 0) == missing:
+            continue
+        try:
+            import musicops_bridge as mb
+            result = mb.process_apple_chart(
+                chart['region'], top=50, subscribe=False,
+                chart_kind=('songs' if chart['kind'] == 'songs' else 'albums'))
+            state[chart['key']] = {
+                'date': today, 'missing_count': missing, 'at': int(time.time()),
+                'playlist_id': result.get('playlist_id'), 'queued': result.get('queued'),
+            }
+            log('ingest %s missing=%d -> queued=%s' % (
+                chart['name'], missing, result.get('queued')))
+        except Exception as error:
+            state[chart['key']] = {
+                'date': today, 'missing_count': missing, 'at': int(time.time()),
+                'error': str(error)[:160],
+            }
+            log('ingest %s warning: %s' % (chart['name'], str(error)[:120]))
+        changed = True
+    if changed:
+        try:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = state_path.with_suffix('.json.tmp')
+            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
+            os.replace(tmp, state_path)
+        except Exception as error:
+            log('ingest state write warning: %s' % str(error)[:100])
+    return state
+
+
+def run_archive_month_cli(cfg, month):
+    """--archive-month YYYY-MM：手动归档/补档指定月份（幂等，不改变活跃歌单）。"""
+    import pin_chart_playlists as pin
+    pin.month_label(month)
+    covers = pin.ensure_covers()
+    client = load_nav_owner(cfg)
+    results = archive_month_charts(cfg, month, client=client, covers=covers)
+    record_archive_state(cfg, month, results)
+    ok = all(archive_result_ok(result) for result in results.values())
+    print(json.dumps({'archived_month': month, 'ok': ok}, ensure_ascii=False))
+    return 0 if ok else 1
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
     started = time.time()
     lock = acquire_lock()
     if lock is None:
@@ -636,6 +1050,25 @@ def main():
         return 0
     try:
         cfg = json.loads(CONFIG_PATH.read_text(encoding='utf-8'))
+        if '--archive-month' in argv:
+            idx = argv.index('--archive-month')
+            if idx + 1 >= len(argv):
+                log('--archive-month requires YYYY-MM')
+                return 2
+            return run_archive_month_cli(cfg, argv[idx + 1])
+        import pin_chart_playlists as pin
+        now_month = pin.current_month()
+        month_state = pin.load_monthly_state(cfg)
+        switch_old_months = {}
+        for chart in CHARTS:
+            key = _chart_state_key(chart)
+            entry = (month_state.get('charts') or {}).get(key)
+            prev_month = entry.get('active_month') if isinstance(entry, dict) else None
+            if not prev_month:
+                pin.chart_month_state(month_state, key, now=time.time())
+            elif prev_month < now_month:
+                switch_old_months[chart['key']] = prev_month
+
         # 1) 拉取 + 匹配阶段：不占用 integration.lock，也不长时间占用任何数据库写事务。
         fetched = fetch_all_charts()
         projection_path = Path(cfg['state_dir']) / 'catalog-map.json'
@@ -654,12 +1087,16 @@ def main():
             if chart['kind'] == 'songs':
                 tracks = match_song_entries(entries, index)
                 albums = []
+                matched_entries = len(tracks)
             else:
                 albums = order_album_tracks(cfg['plex_db'], match_album_entries(entries, index))
                 tracks = [track for _, album_tracks in albums for track in album_tracks]
+                matched_entries = len(albums)
             # Plex 不允许重复 guid；Navidrome 也按同一去重顺序写入。
             payloads[chart['key']] = {
-                'entries': len(entries), 'tracks': tracks,
+                'entries': len(entries), 'matched_entries': matched_entries,
+                'missing_count': max(0, len(entries) - matched_entries),
+                'tracks': tracks,
                 'nav_ids': [track['nav'] for track in tracks],
                 'plex_ids': [track['plex'] for track in tracks],
                 'album_count': len(albums),
@@ -668,21 +1105,109 @@ def main():
             log('%s matched=%d/%d%s' % (
                 chart['name'], len(tracks), len(entries),
                 (' albums=%d' % len(albums)) if chart['kind'] == 'albums' else ''))
+
+        # 1.5) 自然月切换：先把上月活跃榜归档为独立月度歌单，再清空重建活跃榜。
+        archive_results = {}
+        preserve = {chart['key']: True for chart in CHARTS}
+        advance_keys = set()
+        if switch_old_months:
+            covers = pin.ensure_covers()
+            try:
+                nav_client_archive = load_nav_owner(cfg)
+            except Exception as error:
+                nav_client_archive = None
+                log('archive nav client ERROR %s: %s' % (type(error).__name__, str(error)[:120]))
+            for chart in CHARTS:
+                old_month = switch_old_months.get(chart['key'])
+                if not old_month:
+                    continue
+                cover_path = _chart_cover_path(chart, covers)
+                nav_res = ({'action': 'error', 'error': 'nav client unavailable'} if nav_client_archive is None
+                           else archive_navidrome_chart(cfg, nav_client_archive, chart, old_month, cover_path))
+                plex_res = archive_plex_chart(cfg, chart, old_month, cover_path)
+                result = {'navidrome': nav_res, 'plex': plex_res}
+                archive_results[chart['key']] = result
+                if archive_result_ok(result):
+                    preserve[chart['key']] = False
+                    advance_keys.add(chart['key'])
+                    log('month switch %s: archived %s (%s)' % (
+                        chart['name'], pin.archive_playlist_name(chart['plex_name'], old_month),
+                        old_month))
+                else:
+                    log('month switch %s archive FAILED; keep existing active playlist' % chart['name'])
+                    if not (payloads.get(chart['key']) or {}).get('error'):
+                        payloads[chart['key']] = {'error': 'archive failed'}
+                    chart_keys[chart['key']] = []
+            # 归档结果先落盘（即使后续刷新失败，归档也幂等保留）
+            record_archive_state(cfg, list(switch_old_months.values())[0], archive_results)
+
         # 2) 短写临界区：Navidrome 公共歌单 + Plex 全部绑定账号镜像。
         try:
             nav_client = load_nav_owner(cfg)
-            nav_results = update_navidrome_charts(cfg, payloads, nav_client)
+            nav_results = update_navidrome_charts(cfg, payloads, nav_client, preserve=preserve)
         except Exception as error:
             nav_results = []
             log('navidrome ERROR %s: %s' % (type(error).__name__, str(error)[:120]))
-        plex_results = mirror_plex_all(cfg, chart_keys, projection)
+        plex_results = mirror_plex_all(cfg, chart_keys, projection, preserve=preserve)
+        # 2.5) 对仍有未入库条目的榜单触发 MusicOps 补下入库。
+        if os.environ.get('MUSICOPS_SKIP_INGEST') != '1':
+            try:
+                ingest_missing_charts(cfg, payloads)
+            except Exception as error:
+                log('ingest warning: %s' % str(error)[:120])
         # 3) 立刻恢复置顶与封面（内部也会校验/修复多用户副本）。
         pin_code = run_pin()
+        # 4) 月度归档状态推进：仅在本月活跃榜成功更新后推进 active_month。
+        nav_ok = {r.get('key') for r in nav_results if r.get('action') != 'error'}
+        if switch_old_months:
+            advanced = {k for k in advance_keys
+                        if k in nav_ok and not (payloads.get(k) or {}).get('error')}
+            if advanced:
+                # 每个 chart 的旧月份可能不同（理论上同为上个月），分别记录。
+                state = pin.load_monthly_state(cfg)
+                for chart in CHARTS:
+                    key = chart['key']
+                    if key not in advanced:
+                        continue
+                    state_key = _chart_state_key(chart)
+                    entry = pin.chart_month_state(state, state_key)
+                    if key in archive_results:
+                        result = archive_results[key]
+                        entry['archives'][switch_old_months[key]] = {
+                            'name': pin.archive_playlist_name(chart['plex_name'], switch_old_months[key]),
+                            'at': int(time.time()),
+                            'navidrome': result.get('navidrome') or {},
+                            'plex': {
+                                'created': len((result.get('plex') or {}).get('created') or []),
+                                'existing': len((result.get('plex') or {}).get('existing') or []),
+                                'errors': len((result.get('plex') or {}).get('errors') or []),
+                            },
+                        }
+                    entry['active_month'] = now_month
+                    entry['month'] = now_month
+                state['active_month'] = now_month
+                pin.save_monthly_state(cfg, state)
+            for chart in CHARTS:
+                if chart['key'] not in advanced and chart['key'] in switch_old_months:
+                    # 保持旧月状态，下次重试归档与切换
+                    pass
+        else:
+            # 首次初始化或同月刷新：确保 4 个榜单均已登记当前月份
+            state = pin.load_monthly_state(cfg)
+            for chart in CHARTS:
+                pin.chart_month_state(state, _chart_state_key(chart), now=time.time())
+            state['active_month'] = now_month
+            pin.save_monthly_state(cfg, state)
+
         state = {
             'updated_at': int(time.time()),
+            'active_month': now_month,
             'charts': {
                 chart['key']: {
-                    'name': chart['name'], 'matched': len((payloads.get(chart['key']) or {}).get('tracks') or []),
+                    'name': chart['name'],
+                    'matched': len((payloads.get(chart['key']) or {}).get('tracks') or []),
+                    'entries': (payloads.get(chart['key']) or {}).get('entries'),
+                    'missing_count': (payloads.get(chart['key']) or {}).get('missing_count'),
                     'error': (payloads.get(chart['key']) or {}).get('error'),
                 } for chart in CHARTS
             },

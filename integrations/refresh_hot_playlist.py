@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""定时刷新「热歌榜」公共歌单（Navidrome public playlist，所有用户可见）。
+"""定时刷新「热歌榜」公共歌单（Navidrome public playlist + Plex 全账号镜像）。
 
 - 源：网易云热歌榜
 - 所有者：管理员 madun（账号稳定，不会因普通用户注销而丢失）
 - 只取前 LIMIT 首：榜单尾部多为新歌，库内命中率低，写入意义不大
-- 命中数过低时不更新，避免把已有歌单清空
+- 本月内增量合并（最新榜单排名在前，保留本月已上榜曲目）；自然月切换自动归档为
+  `网易云热歌榜（YYYY年M月）`（Navidrome + Plex，不置顶，保留封面/署名）。
+- 支持 `--archive-month YYYY-MM` 手动归档验证/补档。
 """
 import json
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -20,22 +24,82 @@ CONFIG = '/opt/navidrome-plex/account-config.json'
 SOURCE = 'https://music.163.com/playlist?id=3778678'
 OWNER = 'madun'
 PLAYLIST_NAME = '# 网易云热歌榜'
+PLEX_BASE_NAME = '网易云热歌榜'
 LEGACY_NAMES = {'热歌榜 · 每日更新', '网易云热歌榜', '01 · 网易云热歌榜'}
 LIMIT = 100
 MIN_MATCH = 10
+CHART_KEY = 'netease_hot'
+PIN_SCRIPT = Path('/opt/navidrome-plex/pin_chart_playlists.py')
+
+
+def _pin_module():
+    import pin_chart_playlists as pin
+    return pin
+
+
+def _rac_module():
+    import refresh_apple_charts as rac
+    return rac
+
+
+def merge_unique(latest, previous):
+    """最新榜曲目按排名靠前，同时保留本月内已上榜并入库的旧曲目。"""
+    seen, out = set(), []
+    for value in list(latest or []) + list(previous or []):
+        if value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+    return out
+
+
+def load_projection(config):
+    path = Path(config.get('state_dir', '')) / 'catalog-map.json'
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return {}
+
+
+def match_hot_tracks(tracks, projection, client=None):
+    """用共享 catalog-map 做归一化匹配（标题/歌手/日文/括号/专辑/时长），未命中再回退 search3。"""
+    rac = _rac_module()
+    index = rac.build_catalog_index(projection or {})
+    used_guids = set()
+    seen_nav = set()
+    matched, missing = [], []
+    for track in tracks:
+        title = str(track.get('title') or track.get('name') or '')
+        artist = str(track.get('artist') or '')
+        entry = {'name': title, 'artistName': artist}
+        hit = rac.match_song_entry(
+            entry, index, used_guids,
+            album=track.get('album') or '', duration=track.get('duration'))
+        nav_id = None
+        if hit:
+            used_guids.add(hit['guid'])
+            nav_id = str(hit['nav'])
+        elif client is not None:
+            found = pi.search_one(client, track)
+            if found and found.get('id'):
+                nav_id = str(found['id'])
+        if nav_id and nav_id not in seen_nav:
+            seen_nav.add(nav_id)
+            matched.append(nav_id)
+        elif not nav_id:
+            missing.append(track)
+    return matched, missing
 
 
 def ingest_missing(config, missing):
-    """把榜单里库里没有的歌提交 MusicOps 入库，按整张专辑下载。
-
-    MusicOps 队列串行，忙时会返回 POLICY_BLOCKED（已有任务在跑）。
-    这种情况把曲目记进 pending，由每小时的 hot-ingest-retry 补提交。
-    """
+    """把榜单里库里没有的歌提交 MusicOps 入库（走 Qobuz→AM→流媒体回退）。"""
     import musicops_bridge
     ids = ['netease:' + str(t.get('id')) for t in missing if t.get('id')]
     state_path = Path(config['state_dir']) / 'hot-playlist-ingest.json'
-    state = json.loads(state_path.read_text()) if state_path.exists() else {}
-    # 上次没提交成功的曲目优先重试
+    try:
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+    except Exception:
+        state = {}
     todo = list(dict.fromkeys((state.get('pending') or []) + ids))
     if not todo:
         print('ingest: 无可提交曲目（榜单条目缺少 song id）')
@@ -45,19 +109,27 @@ def ingest_missing(config, missing):
         print('ingest: 今日已提交同样 %d 首，跳过' % len(todo))
         return
     try:
-        result = musicops_bridge.submit_workflow(todo, prefer_full_album=True)
+        result = musicops_bridge.process_playlist(
+            SOURCE, subscribe=False, platform='netease',
+            interval_hours=24, complete_album=True)
     except Exception as error:
         state['pending'] = todo
         state['last_error'] = str(error)[:120]
         state['at'] = time.time()
-        state_path.write_text(json.dumps(state, ensure_ascii=False))
-        print('ingest: 队列忙，%d 首已记入待提交（下次重试）：%s' % (len(todo), str(error)[:70]))
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
+        print('ingest: 提交失败，%d 首已记入待提交（下次重试）：%s' % (len(todo), str(error)[:70]))
         return
-    state_path.write_text(json.dumps({'date': today, 'ids': todo, 'at': time.time(),
-                                      'submitted': len(todo),
-                                      'job': str(result.get('job_id') or '')}, ensure_ascii=False))
-    print('ingest: 已提交 %d 首（全专辑）-> %s' % (
-        len(todo), str(result.get('job_id') or result)[:60]))
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps({
+        'date': today, 'ids': todo, 'at': time.time(),
+        'submitted': len(todo), 'pending': [],
+        'playlist_id': str(result.get('playlist_id') or ''),
+        'job': str(result.get('job_id') or result.get('playlist_id') or ''),
+        'queued': result.get('queued'),
+    }, ensure_ascii=False), encoding='utf-8')
+    print('ingest: 已提交 %d 首（MusicOps 全专辑入库）-> %s' % (
+        len(todo), str(result.get('playlist_id') or result)[:60]))
 
 
 def retry_pending(config):
@@ -65,47 +137,212 @@ def retry_pending(config):
     state_path = Path(config['state_dir']) / 'hot-playlist-ingest.json'
     if not state_path.exists():
         return
-    state = json.loads(state_path.read_text())
+    try:
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+    except Exception:
+        return
     pending = state.get('pending') or []
     if not pending:
         return
     ingest_missing(config, [{'id': x.split(':', 1)[1]} for x in pending if ':' in x])
 
 
+def _find_active_row(client):
+    rows = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
+    for row in rows:
+        if row.get('name') in ({PLAYLIST_NAME} | LEGACY_NAMES) and row.get('owner') == OWNER:
+            return row
+    return None
 
-def main():
-    config = json.loads(Path(CONFIG).read_text())
+
+def _nav_playlist_ids(config, client, pid):
+    try:
+        import sqlite3
+        db = sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True, timeout=5)
+        try:
+            rows = db.execute(
+                'SELECT media_file_id FROM playlist_tracks WHERE playlist_id=? ORDER BY id',
+                (pid,)).fetchall()
+        finally:
+            db.close()
+        return [str(row[0]) for row in rows]
+    except Exception:
+        try:
+            data = client.call('getPlaylist', id=pid).get('playlist') or {}
+            return [str(entry.get('id')) for entry in (data.get('entry') or []) if entry.get('id')]
+        except Exception:
+            return []
+
+
+def mirror_hot_plex(config, projection, chart_keys, preserve=True):
+    """把活跃热歌榜镜像到 Plex 全部账号；本月内保留已上榜旧曲目。"""
+    pin = _pin_module()
+    try:
+        _owner_token, tokens, _plex_db = pin.load_plex_config(config)
+    except Exception as error:
+        print('plex mirror warning: %s' % str(error)[:120])
+        return {'updated': 0, 'created': 0, 'unchanged': 0, 'errors': [str(error)[:120]]}
+    counts = {'updated': 0, 'created': 0, 'unchanged': 0, 'errors': []}
+    latest = [str(k) for k in (chart_keys or []) if k]
+    canonical_title = PLEX_BASE_NAME
+    for label, token in tokens:
+        try:
+            items = pin.plex_all_playlists(token)
+            old_sources = [it for it in items
+                           if it.get('target') and it['target']['key'] == CHART_KEY]
+            current = []
+            for item in old_sources:
+                found = pin.plex_item_ids(token, item['ratingKey'])
+                if found:
+                    current = found
+                    break
+            keys = merge_unique(latest, current) if (preserve and current) else list(latest)
+            if len(old_sources) == 1 and current == keys:
+                counts['unchanged'] += 1
+                continue
+            if not keys and not old_sources:
+                counts['unchanged'] += 1
+                continue
+            machine = pin.plex_machine_identifier(token)
+            if not machine:
+                counts['errors'].append('%s: Plex identity unavailable' % label)
+                continue
+            if not keys:
+                for item in old_sources:
+                    pin.plex_request(token, 'DELETE', '/playlists/' + str(item['ratingKey']))
+                counts['updated'] += 1
+                continue
+            for item in old_sources:
+                pin.plex_request(token, 'DELETE', '/playlists/' + str(item['ratingKey']))
+            rid = pin.plex_create_playlist(token, machine, canonical_title, keys)
+            import urllib.parse
+            params = urllib.parse.urlencode({
+                'summary': pin.apply_presented_signature(''), 'summary.locked': '1'})
+            pin.plex_request(token, 'PUT', '/playlists/%s?%s' % (rid, params), timeout=20)
+            if old_sources:
+                counts['updated'] += 1
+            else:
+                counts['created'] += 1
+        except Exception as error:
+            counts['errors'].append('%s: %s: %s' % (label, type(error).__name__, str(error)[:100]))
+    print('plex mirror users=%d created=%d updated=%d unchanged=%d errors=%d' % (
+        len(tokens), counts['created'], counts['updated'], counts['unchanged'], len(counts['errors'])))
+    return counts
+
+
+def run_pin():
+    if not PIN_SCRIPT.exists():
+        return 0
+    try:
+        completed = subprocess.run([sys.executable, str(PIN_SCRIPT)], timeout=90)
+        return completed.returncode
+    except Exception as error:
+        print('pin warning: %s' % str(error)[:120])
+        return 1
+
+
+def _archive_active(config, month, client, pin, covers):
+    """归档当前活跃热歌榜（Navidrome + Plex 全账号），幂等。"""
+    row = _find_active_row(client)
+    old_ids = _nav_playlist_ids(config, client, row['id']) if row else []
+    cover_path = covers.get(CHART_KEY) if covers else None
+    nav_result = pin.archive_navidrome_chart(
+        config, PLEX_BASE_NAME, month, old_ids,
+        comment=(row or {}).get('comment') or '', cover_path=cover_path)
+    plex_result = pin.archive_plex_chart(
+        config, PLEX_BASE_NAME, month, cover_path=cover_path)
+    return {'navidrome': nav_result, 'plex': plex_result}
+
+
+def run_archive_month_cli(config, month):
+    pin = _pin_module()
+    pin.month_label(month)
+    covers = pin.ensure_covers()
+    owner = next((u for u in accounts(config) if u[1] == OWNER), None)
+    if not owner:
+        raise SystemExit('owner %s not found' % OWNER)
+    client = Client(config.get('nav_url', 'http://127.0.0.1:4533'), owner[1], owner[2])
+    result = _archive_active(config, month, client, pin, covers)
+    state = pin.load_monthly_state(config)
+    entry = pin.chart_month_state(state, CHART_KEY)
+    entry['archives'][month] = {
+        'name': pin.archive_playlist_name(PLEX_BASE_NAME, month),
+        'at': int(time.time()),
+        'navidrome': result['navidrome'],
+        'plex': {
+            'created': len(result['plex'].get('created') or []),
+            'existing': len(result['plex'].get('existing') or []),
+            'errors': len(result['plex'].get('errors') or []),
+        },
+    }
+    state['active_month'] = pin.current_month()
+    pin.save_monthly_state(config, state)
+    ok = result['navidrome'].get('action') != 'error' and not result['plex'].get('errors')
+    print(json.dumps({'archived_month': month, 'ok': ok}, ensure_ascii=False))
+    return 0 if ok else 1
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    config = json.loads(Path(CONFIG).read_text(encoding='utf-8'))
+    pin = _pin_module()
+    if '--archive-month' in argv:
+        idx = argv.index('--archive-month')
+        if idx + 1 >= len(argv):
+            print('--archive-month requires YYYY-MM')
+            return 2
+        return run_archive_month_cli(config, argv[idx + 1])
     owner = next((u for u in accounts(config) if u[1] == OWNER), None)
     if not owner:
         raise SystemExit('owner %s not found' % OWNER)
     client = Client(config.get('nav_url', 'http://127.0.0.1:4533'), owner[1], owner[2])
 
+    now_month = pin.current_month()
+    month_state = pin.load_monthly_state(config)
+    entry = pin.chart_month_state(month_state, CHART_KEY)
+    prev_month = entry.get('active_month') or now_month
+    switched = prev_month < now_month
+    preserve = not switched
+    if switched:
+        covers = pin.ensure_covers()
+        archive_result = _archive_active(config, prev_month, client, pin, covers)
+        ok = archive_result['navidrome'].get('action') != 'error' and not archive_result['plex'].get('errors')
+        entry['archives'][prev_month] = {
+            'name': pin.archive_playlist_name(PLEX_BASE_NAME, prev_month),
+            'at': int(time.time()),
+            'navidrome': archive_result['navidrome'],
+            'plex': {
+                'created': len(archive_result['plex'].get('created') or []),
+                'existing': len(archive_result['plex'].get('existing') or []),
+                'errors': len(archive_result['plex'].get('errors') or []),
+            },
+        }
+        pin.save_monthly_state(config, month_state)
+        if not ok:
+            print('archive failed for %s; keep current active playlist' % prev_month)
+            print(json.dumps(archive_result, ensure_ascii=False)[:800])
+            return 1
+
     playlist = pi.fetch_netease(SOURCE)
     tracks = playlist['tracks'][:LIMIT]
-    matched, missing = [], []
-    for track in tracks:
-        hit = pi.search_one(client, track)
-        if hit:
-            matched.append(hit['id'])
-        else:
-            missing.append(track)
+    projection = load_projection(config)
+    matched, missing = match_hot_tracks(tracks, projection, client=client)
     matched, removed = pi.dedupe_by_plex(config, matched)
     if len(matched) < MIN_MATCH:
         print('skip: only %d/%d matched (threshold %d)' % (len(matched), len(tracks), MIN_MATCH))
         return 1
 
-    # 缺失曲目自动入库（按全专辑下载）
+    existing_row = _find_active_row(client)
+    existing = existing_row['id'] if existing_row else None
+    existing_comment = (existing_row or {}).get('comment') or ''
+    previous_ids = _nav_playlist_ids(config, client, existing) if (existing and preserve) else []
+    active_ids = merge_unique(matched, previous_ids) if preserve else list(matched)
+    active_ids, deduped_extra = pi.dedupe_by_plex(config, active_ids)
+
+    # 缺失曲目自动提交 MusicOps 入库（Qobuz→AM→流媒体回退）
     ingest_missing(config, missing)
 
-    existing = None
-    existing_comment = ''
-    for row in client.call('getPlaylists').get('playlists', {}).get('playlist', []):
-        if row.get('name') in ({PLAYLIST_NAME} | LEGACY_NAMES) and row.get('owner') == OWNER:
-            existing = row['id']
-            existing_comment = row.get('comment') or ''
-            break
-
-    args = {'name': PLAYLIST_NAME, 'songId': matched, 'public': 'true'}
+    args = {'name': PLAYLIST_NAME, 'songId': active_ids, 'public': 'true'}
     if existing:
         args['playlistId'] = existing
     result = client.call('createPlaylist', **args)
@@ -113,28 +350,45 @@ def main():
     if not pid:
         print('failed: navidrome did not confirm')
         return 1
-    # 明确锁定公开可见（部分版本 createPlaylist 不认 public 参数）
     try:
         client.call('updatePlaylist', playlistId=pid, public='true')
     except Exception:
         pass
-    from pin_chart_playlists import apply_presented_signature
     try:
         client.call('updatePlaylist', playlistId=pid,
-                    comment=apply_presented_signature(existing_comment))
+                    comment=pin.apply_presented_signature(existing_comment))
     except Exception as error:
         print('comment warning: %s' % str(error)[:120])
+
+    # 镜像活跃热歌榜到 Plex 全部账号（月度切换时先归档旧月副本）
+    nav_tracks = (projection or {}).get('nav_tracks') or {}
+    chart_keys = [str(nav_tracks.get(song_id) or '') for song_id in active_ids]
+    plex_result = mirror_hot_plex(config, projection, chart_keys, preserve=preserve)
+
+    if switched:
+        entry = pin.chart_month_state(month_state, CHART_KEY)
+        entry['active_month'] = now_month
+        entry['month'] = now_month
+        month_state['active_month'] = now_month
+        pin.save_monthly_state(config, month_state)
+    else:
+        entry = pin.chart_month_state(month_state, CHART_KEY, now=time.time())
+        month_state['active_month'] = now_month
+        pin.save_monthly_state(config, month_state)
+
     actual = client.call('getPlaylist', id=pid).get('playlist') or {}
-    print('ok: %s -> %s, %d tracks (deduped %d, from %d)' % (
-        'updated' if existing else 'created', pid, len(actual.get('entry') or []), removed, len(tracks)))
-    return 0
+    pin_code = run_pin()
+    print('ok: %s -> %s, %d tracks (deduped %d, from %d, missing %d, plex errors %d, pin %s)' % (
+        'updated' if existing else 'created', pid, len(actual.get('entry') or []),
+        removed + deduped_extra, len(tracks), len(missing), len(plex_result.get('errors') or []), pin_code))
+    return 0 if not (plex_result.get('errors') or pin_code) else 1
 
 
 if __name__ == '__main__':
     if '--ingest-only' in sys.argv:
         import json as _json
         from pathlib import Path as _Path
-        _cfg = _json.loads(_Path(CONFIG).read_text())
+        _cfg = _json.loads(_Path(CONFIG).read_text(encoding='utf-8'))
         retry_pending(_cfg)
         sys.exit(0)
     sys.exit(main())

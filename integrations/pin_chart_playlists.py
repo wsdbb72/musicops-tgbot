@@ -20,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PLUGIN_DIR = '/opt/navidrome-plex'
@@ -31,6 +32,9 @@ PRESENTED_SIGNATURE = '- Presented by MusicOps'
 COVER_DIR = Path(PLUGIN_DIR) / 'chart-covers'
 COVER_VERSION = 3
 STATE_PATH = Path(PLUGIN_DIR) / 'state/chart-pin-state.json'
+ARCHIVE_STATE_NAME = 'chart-monthly-archive.json'
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+ARCHIVE_SUFFIX_RE = re.compile(r'\(\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*\)\s*$')
 NAV_URL = 'http://127.0.0.1:4533'
 PLEX_URL = 'http://127.0.0.1:32400'
 
@@ -172,6 +176,114 @@ def target_for_name(name):
             return target
     return None
 
+
+def shanghai_now(now=None):
+    if now is None:
+        return datetime.now(SHANGHAI_TZ)
+    if isinstance(now, (int, float)):
+        return datetime.fromtimestamp(now, SHANGHAI_TZ)
+    if getattr(now, 'tzinfo', None) is None:
+        return now.replace(tzinfo=SHANGHAI_TZ)
+    return now.astimezone(SHANGHAI_TZ)
+
+
+def current_month(now=None):
+    """按 Asia/Shanghai 自然月返回 YYYY-MM。"""
+    dt = shanghai_now(now)
+    return '%04d-%02d' % (dt.year, dt.month)
+
+
+def month_label(month):
+    text = str(month or '').strip()
+    match = re.fullmatch(r'(\d{4})-(\d{1,2})', text)
+    if not match:
+        raise ValueError('month must be YYYY-MM: %r' % (month,))
+    year, mon = int(match.group(1)), int(match.group(2))
+    if not 1 <= mon <= 12:
+        raise ValueError('month out of range: %r' % (month,))
+    return '%d年%d月' % (year, mon)
+
+
+def archive_playlist_name(base_name, month):
+    """归档歌单正式命名：<正式榜名>（YYYY年M月），不带置顶 # 前缀。"""
+    base = re.sub(r'^[#!•·]+\s*', '', str(base_name or '').strip()).strip()
+    return '%s（%s）' % (base, month_label(month))
+
+
+def archived_target_for_name(name):
+    """识别历史月度归档榜名称，返回 (target, 'YYYY-MM')；不匹配活跃榜。"""
+    key = norm_name(name)
+    match = ARCHIVE_SUFFIX_RE.search(key)
+    if not match:
+        return None, None
+    month = '%04d-%02d' % (int(match.group(1)), int(match.group(2)))
+    try:
+        month_label(month)
+    except ValueError:
+        return None, None
+    base_key = key[:match.start()].strip()
+    if not base_key:
+        return None, None
+    for target in TARGETS:
+        if base_key in (norm_name(target['new_name']), norm_name(target['plex_name'])):
+            return target, month
+        if any(base_key == norm_name(alias) for alias in target['aliases']):
+            return target, month
+    return None, None
+
+
+def is_archived_chart_name(name):
+    return archived_target_for_name(name)[0] is not None
+
+
+def target_base_name(target):
+    return target['plex_name'] if isinstance(target, dict) else str(target or '')
+
+
+def monthly_state_path(cfg=None):
+    if isinstance(cfg, dict):
+        base = _state_dir(cfg)
+    elif cfg is None:
+        base = STATE_PATH.parent
+    else:
+        path = Path(cfg)
+        if path.suffix == '.json':
+            return path
+        base = path
+    return Path(base) / ARCHIVE_STATE_NAME
+
+
+def load_monthly_state(cfg=None):
+    data = load_json(monthly_state_path(cfg), {})
+    if not isinstance(data, dict):
+        data = {}
+    if not isinstance(data.get('charts'), dict):
+        data['charts'] = {}
+    data['timezone'] = 'Asia/Shanghai'
+    return data
+
+
+def chart_month_state(state, chart_key, now=None):
+    charts = state.setdefault('charts', {})
+    entry = charts.get(chart_key)
+    if not isinstance(entry, dict):
+        entry = {}
+        charts[chart_key] = entry
+    if not isinstance(entry.get('archives'), dict):
+        entry['archives'] = {}
+    if not entry.get('active_month'):
+        entry['active_month'] = current_month(now)
+    entry['month'] = entry['active_month']
+    return entry
+
+
+def save_monthly_state(cfg, state):
+    state['timezone'] = 'Asia/Shanghai'
+    state['updated_at'] = int(time.time())
+    if not state.get('active_month'):
+        state['active_month'] = current_month()
+    save_json_atomic(monthly_state_path(cfg), state)
+
 def load_json(path, default):
     try:
         return json.loads(Path(path).read_text(encoding='utf-8'))
@@ -262,12 +374,18 @@ def load_managed_playlist_ids(cfg):
 
 def nav_playlist_is_managed(row, managed_nav_ids=()):
     pid = str((row or {}).get('id') or '')
-    return pid in {str(x) for x in managed_nav_ids} or target_for_name((row or {}).get('name') or '') is not None
+    name = (row or {}).get('name') or ''
+    return (pid in {str(x) for x in managed_nav_ids}
+            or target_for_name(name) is not None
+            or is_archived_chart_name(name))
 
 
 def plex_playlist_is_managed(item, managed_plex_ids=()):
     rid = str((item or {}).get('ratingKey') or '')
-    return rid in {str(x) for x in managed_plex_ids} or target_for_name((item or {}).get('title') or '') is not None
+    title = (item or {}).get('title') or ''
+    return (rid in {str(x) for x in managed_plex_ids}
+            or target_for_name(title) is not None
+            or is_archived_chart_name(title))
 
 
 def save_json_atomic(path, payload):
@@ -562,8 +680,70 @@ def nav_rename(cfg, playlist_id, owner, new_name):
     client.call('updatePlaylist', playlistId=playlist_id, name=new_name)
 
 
+def _nav_playlist_client(cfg, owner='madun'):
+    from daily import Client, accounts
+    creds = {name: password for _, name, password in accounts(cfg)}
+    username = owner if owner in creds else 'madun'
+    password = creds.get(username)
+    if not password:
+        username, password = nav_admin_credentials(cfg)
+    return Client(cfg.get('nav_url', NAV_URL), username, password, timeout=30, read_attempts=1)
+
+
+def archive_navidrome_chart(cfg, base_name, month, song_ids, comment='', cover_path=None):
+    """幂等归档 Navidrome 活跃榜为 <正式榜名>（YYYY年M月）；已存在则原样保留。"""
+    expected = archive_playlist_name(base_name, month)
+    ids = [str(x) for x in (song_ids or []) if x]
+    if not ids:
+        return {'action': 'skip_empty', 'name': expected}
+    rows = []
+    try:
+        token = nav_login(cfg)
+        rows = nav_list_playlists(token)
+    except Exception as error:
+        log('archive navidrome list warning: %s' % str(error)[:120])
+    for row in rows:
+        if norm_name(row.get('name') or '') == norm_name(expected):
+            return {'action': 'existing', 'playlist_id': row.get('id'), 'name': expected}
+    try:
+        client = _nav_playlist_client(cfg)
+        if not rows:
+            try:
+                listed = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
+                for row in listed:
+                    if norm_name(row.get('name') or '') == norm_name(expected):
+                        return {'action': 'existing', 'playlist_id': row.get('id'), 'name': expected}
+            except Exception:
+                pass
+        created = client.call('createPlaylist', name=expected, songId=ids, public='true')
+        pid = (created.get('playlist') or {}).get('id')
+        if not pid:
+            return {'action': 'error', 'error': 'Navidrome createPlaylist returned no id', 'name': expected}
+        try:
+            client.call('updatePlaylist', playlistId=pid, public='true')
+        except Exception:
+            pass
+        try:
+            client.call('updatePlaylist', playlistId=pid,
+                        comment=apply_presented_signature(comment))
+        except Exception as error:
+            log('archive navidrome comment warning %s: %s' % (pid, str(error)[:100]))
+        if cover_path and Path(cover_path).exists():
+            try:
+                token = nav_login(cfg)
+                status, text = nav_upload_cover(token, pid, cover_path)
+                if status != 200:
+                    log('archive navidrome cover %s HTTP %s %s' % (pid, status, text[:80]))
+            except Exception as error:
+                log('archive navidrome cover warning %s: %s' % (pid, str(error)[:100]))
+        return {'action': 'created', 'playlist_id': pid, 'name': expected}
+    except Exception as error:
+        return {'action': 'error', 'error': '%s: %s' % (type(error).__name__, str(error)[:120]),
+                'name': expected}
+
+
 def pin_navidrome(cfg, covers, state):
-    result = {'renamed': [], 'covers': [], 'comments': [], 'comments_cleaned': [],
+    result = {'renamed': [], 'archived_unpinned': [], 'covers': [], 'comments': [], 'comments_cleaned': [],
               'comments_skipped': 0, 'skipped': [], 'errors': []}
     try:
         token = nav_login(cfg)
@@ -621,6 +801,20 @@ def pin_navidrome(cfg, covers, state):
         pid = row.get('id')
         name = row.get('name') or ''
         if managed_ids is not None and pid not in managed_ids:
+            continue
+        archived_target, archived_month = archived_target_for_name(name)
+        if archived_target:
+            # 历史月度归档榜：绝不重新置顶，只纠正误带的置顶前缀/名称，保留封面与署名。
+            expected = archive_playlist_name(archived_target['plex_name'], archived_month)
+            if name != expected:
+                try:
+                    nav_rename(cfg, pid, row.get('owner') or '', expected)
+                    result.setdefault('archived_unpinned', []).append((pid, name, expected))
+                    log('navidrome unpinned archive %s: %s -> %s' % (pid, name, expected))
+                except Exception as error:
+                    result['errors'].append('archive rename %s failed: %s: %s' % (
+                        pid, type(error).__name__, str(error)[:120]))
+                    log('navidrome ERROR %s' % result['errors'][-1])
             continue
         target = target_for_name(name)
         if not target:
@@ -712,6 +906,7 @@ def plex_all_playlists(token):
         if not node.attrib.get('ratingKey'):
             continue
         title = node.attrib.get('title') or ''
+        archived_target, archived_month = archived_target_for_name(title)
         items.append({
             'ratingKey': str(node.attrib['ratingKey']), 'title': title,
             'summary': node.attrib.get('summary') or '',
@@ -719,6 +914,8 @@ def plex_all_playlists(token):
             'leafCount': node.attrib.get('leafCount') or '0',
             'thumb': node.attrib.get('thumb') or '',
             'target': target_for_name(title),
+            'archived_target': archived_target,
+            'archived_month': archived_month,
         })
     return items
 
@@ -867,6 +1064,115 @@ def plex_select_lock_poster(token, rid, photos, uploaded_key=None):
     return target_photo, results
 
 
+def _plex_xml_root(token, path, method='GET'):
+    status, body = plex_request(token, method, path, timeout=25)
+    if status not in (200, 201) or not body.strip():
+        return None
+    try:
+        return ET.fromstring(body)
+    except Exception:
+        return None
+
+
+def plex_machine_identifier(token):
+    root = _plex_xml_root(token, '/identity')
+    return root.attrib.get('machineIdentifier') if root is not None else ''
+
+
+def plex_item_ids(token, rid):
+    root = _plex_xml_root(token, '/playlists/%s/items' % rid)
+    if root is None:
+        return []
+    return [str(node.attrib.get('ratingKey')) for node in list(root) if node.attrib.get('ratingKey')]
+
+
+def plex_create_playlist(token, machine, title, keys):
+    """在 Plex 创建音频歌单并分批追加曲目，返回新 ratingKey。"""
+    keys = [str(k) for k in keys if k]
+    if not keys or not machine:
+        return ''
+    def uri(batch):
+        return ('server://' + machine + '/com.plexapp.plugins.library/library/metadata/' + ','.join(batch))
+    status, body = plex_request(
+        token, 'POST', '/playlists?type=audio&smart=0&title=' + urllib.parse.quote(title)
+        + '&uri=' + urllib.parse.quote(uri(keys[:100]), safe=''), timeout=25)
+    rid = ''
+    if status in (200, 201) and body.strip():
+        try:
+            root = ET.fromstring(body)
+            for child in list(root):
+                if child.attrib.get('ratingKey'):
+                    rid = str(child.attrib['ratingKey'])
+                    break
+        except Exception:
+            rid = ''
+    if not rid:
+        raise RuntimeError('plex create playlist HTTP %s' % status)
+    for start in range(100, len(keys), 100):
+        put_status, put_body = plex_request(
+            token, 'PUT', '/playlists/%s/items?uri=%s' % (
+                rid, urllib.parse.quote(uri(keys[start:start + 100]), safe='')), timeout=25)
+        if put_status not in (200, 201):
+            raise RuntimeError('plex append HTTP %s' % put_status)
+    return rid
+
+
+def _plex_set_title_and_sort(token, rid, title, title_sort):
+    params = urllib.parse.urlencode({
+        'title': title, 'titleSort': title_sort,
+        'title.locked': '1', 'titleSort.locked': '1',
+    })
+    status, body = plex_request(token, 'PUT', '/playlists/%s?%s' % (rid, params), timeout=20)
+    if status not in (200, 201):
+        raise RuntimeError('plex titleSort HTTP %s %s' % (status, body[:80].decode('utf-8', 'replace')))
+
+
+def archive_plex_chart(cfg, base_name, month, cover_path=None):
+    """在全部 Plex 账号/镜像副本中幂等归档活跃榜；已存在则跳过，归档不置顶但保留封面/署名。"""
+    expected = archive_playlist_name(base_name, month)
+    owner_token, tokens, plex_db = load_plex_config(cfg)
+    summary = {'created': [], 'existing': [], 'skipped': [], 'errors': []}
+    for label, token in tokens:
+        try:
+            items = plex_all_playlists(token)
+            if any(norm_name(it['title']) == norm_name(expected) for it in items):
+                summary['existing'].append((label, expected))
+                continue
+            sources = [it for it in items if it.get('target')
+                       and norm_name(it['target']['plex_name']) == norm_name(base_name)]
+            source = None
+            keys = []
+            for candidate in sources:
+                candidate_keys = plex_item_ids(token, candidate['ratingKey'])
+                if candidate_keys:
+                    source, keys = candidate, candidate_keys
+                    break
+            if not source or not keys:
+                summary['skipped'].append((label, expected))
+                continue
+            machine = plex_machine_identifier(token)
+            if not machine:
+                summary['errors'].append('%s: Plex identity unavailable' % label)
+                continue
+            rid = plex_create_playlist(token, machine, expected, keys)
+            _plex_set_title_and_sort(token, rid, expected, expected)
+            params = urllib.parse.urlencode({'summary': apply_presented_signature(''),
+                                             'summary.locked': '1'})
+            plex_request(token, 'PUT', '/playlists/%s?%s' % (rid, params), timeout=20)
+            if cover_path and Path(cover_path).exists():
+                up_status, up_body = plex_upload_poster(token, rid, cover_path)
+                photos = plex_posters(token, rid)
+                new_keys = [p.get('key') for p in photos if plex_is_custom_poster(p, rid)]
+                photo, _ = plex_select_lock_poster(token, rid, photos, new_keys[0] if new_keys else None)
+                if up_status not in (200, 201) and not photo:
+                    summary['errors'].append('%s cover HTTP %s %s' % (
+                        label, up_status, up_body[:60].decode('utf-8', 'replace')))
+            summary['created'].append((label, rid, expected))
+        except Exception as error:
+            summary['errors'].append('%s: %s: %s' % (label, type(error).__name__, str(error)[:100]))
+    return summary
+
+
 def _pin_one_plex(plex_db, token, rid, item, cover_path, cover_hash, entry):
     target = item['target']
     title = target['plex_name']
@@ -898,7 +1204,7 @@ def _pin_one_plex(plex_db, token, rid, item, cover_path, cover_hash, entry):
 
 
 def pin_plex(cfg, covers, state):
-    result = {'updated': [], 'covers': [], 'comments': [], 'comments_cleaned': [],
+    result = {'updated': [], 'archived_unpinned': [], 'covers': [], 'comments': [], 'comments_cleaned': [],
               'comments_skipped': 0, 'skipped': [], 'errors': []}
     owner_token, tokens, plex_db = load_plex_config(cfg)
     _managed_nav_ids, managed_plex_ids = load_managed_playlist_ids(cfg)
@@ -927,6 +1233,24 @@ def pin_plex(cfg, covers, state):
             else:
                 result['comments'].append((payload['rid'], payload['title']))
                 log('plex comment %s (%s)' % (payload['rid'], payload['title']))
+    archived_items = {rid: item for rid, item in all_playlists.items()
+                      if item.get('archived_target') and not item.get('target')}
+    for rid, item in sorted(archived_items.items(), key=lambda kv: int(kv[0])):
+        target = item['archived_target']
+        expected = archive_playlist_name(target['plex_name'], item.get('archived_month') or current_month())
+        title_sort = item.get('titleSort') or ''
+        if item.get('title') == expected and title_sort and not title_sort.startswith('000_'):
+            continue
+        try:
+            status, row = plex_update_title_tsort(plex_db, rid, item['token'], expected, expected)
+            if row.get('title') != expected or row.get('title_sort') != expected:
+                result['errors'].append('plex archive %s unpin failed status=%s row=%s' % (rid, status, row))
+            else:
+                result['archived_unpinned'].append((rid, item.get('title') or '', expected))
+                log('plex unpinned archive %s -> %s' % (rid, expected))
+        except Exception as error:
+            result['errors'].append('plex archive %s unpin failed: %s: %s' % (
+                rid, type(error).__name__, str(error)[:100]))
     found = {rid: item for rid, item in all_playlists.items() if item.get('target')}
     log('plex matched target playlists: %d' % len(found))
     plex_state = state.setdefault('plex', {})

@@ -65,7 +65,8 @@ def create_user(username, password):
         return False, '密码长度需 6-64 位'
 
     pw_md5 = hashlib.md5(password.encode()).hexdigest()
-    check = mysql("SELECT COUNT(*) FROM user WHERE userName='%s';" % username)
+    esc_user = C.esc(username)
+    check = mysql("SELECT COUNT(*) FROM user WHERE userName=%s;" % esc_user)
     if check.returncode != 0:
         log('check failed: %s' % check.stderr[:200])
         return False, '数据库查询失败'
@@ -74,20 +75,20 @@ def create_user(username, password):
 
     sql = ("START TRANSACTION;\n"
            "INSERT INTO user (userName, passWord, role, mediaPermit) "
-           "VALUES ('%s', '%s', 'user', 'all');\n"
+           "VALUES (%s, %s, 'user', 'all');\n"
            "SET @uid = LAST_INSERT_ID();\n"
            "INSERT INTO mediaPermisson (userId, mediaId) SELECT @uid, mediaId FROM media;\n"
            "COMMIT;\n"
-           % (username, pw_md5))
+           % (esc_user, C.esc(pw_md5)))
     result = mysql(sql)
     if result.returncode != 0:
         log('insert failed: %s' % result.stderr[:300])
-        return False, '创建失败：%s' % result.stderr.strip()[:80]
+        return False, '创建失败，请稍后重试或联系管理员'
 
-    verify = mysql("SELECT userId, role, mediaPermit FROM user WHERE userName='%s';" % username)
+    verify = mysql("SELECT userId, role, mediaPermit FROM user WHERE userName=%s;" % esc_user)
     log('created %s -> %s' % (username, verify.stdout.strip()[:80]))
     count = mysql("SELECT COUNT(*) FROM mediaPermisson p JOIN user u ON u.userId=p.userId "
-                  "WHERE u.userName='%s';" % username)
+                  "WHERE u.userName=%s;" % esc_user)
     return True, '已创建，可访问 %s 个媒体库' % (count.stdout or '0').strip()
 
 

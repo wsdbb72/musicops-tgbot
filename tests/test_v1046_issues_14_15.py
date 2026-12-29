@@ -433,6 +433,7 @@ def test_issue15_4_manga_api_transaction_and_update_rc(monkeypatch):
     fake_md_core = types.ModuleType('md_core')
     reports = []
     fake_md_core.send_tg_report = lambda msg: reports.append(msg)
+    fake_md_core.esc = lambda s: "'" + str(s).replace("'", "''") + "'"
     fake_md_add = types.ModuleType('md_add_one')
     monkeypatch.setitem(sys.modules, 'md_core', fake_md_core)
     monkeypatch.setitem(sys.modules, 'md_add_one', fake_md_add)

@@ -317,13 +317,13 @@ class ListeningStore:
                 return None
             row_dict = dict(row)
             raw_scopes = row_dict.get('scopes')
-            if raw_scopes:
+            if raw_scopes is not None and raw_scopes != '':
                 try:
                     parsed_scopes = json.loads(raw_scopes) if isinstance(raw_scopes, str) else raw_scopes
-                    if isinstance(parsed_scopes, list) and 'listening:read' not in parsed_scopes:
+                    if not isinstance(parsed_scopes, list) or 'listening:read' not in parsed_scopes:
                         return None
                 except Exception:
-                    pass
+                    return None
             acct = db.execute(
                 'SELECT nav_id,plex_id,nav_username,plex_username FROM accounts WHERE tg_id=?',
                 (row['tg_id'],),

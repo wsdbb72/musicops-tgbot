@@ -13,6 +13,7 @@
 import base64
 import hashlib
 import html
+import ipaddress
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ import sqlite3
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -46,7 +48,9 @@ _IN_PROGRESS_STATES = frozenset({
     'queued', 'running', 'pending', 'downloading', 'processing', 'retrying', 'starting', 'active',
 })
 _IN_PROGRESS_STAGES = frozenset({
-    'queued', 'searching', 'downloading', 'importing', 'fallback', 'review', 'needs_review', 'pending', 'processing',
+    'queued', 'searching', 'downloading', 'importing', 'fallback', 'review', 'needs_review',
+    'pending', 'processing', 'preparing', 'identifying', 'snapshotting', 'metadata',
+    'requesting', 'validating', 'publishing', 'notifying',
 })
 _IMPORTED_STAGES = frozenset({
     'published', 'imported', 'archived', 'done',
@@ -163,10 +167,33 @@ def sanitize_reason(raw: str, max_len: int = 60) -> str:
 
 def _is_safe_cover_url(url: str) -> bool:
     raw = str(url or '').strip()
-    if not raw or not re.match(r'^https?://', raw, re.I):
+    if not raw or any(ch in raw for ch in ('\r', '\n', '\x00')):
         return False
-    low = raw.lower()
-    if any(h in low for h in ('127.0.0.1', 'localhost', '0.0.0.0', '169.254.', '10.', '192.168.')):
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ('http', 'https'):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or '').strip().lower().rstrip('.')
+    if not host or host in ('localhost', 'localhost.localdomain') or host.endswith(('.local', '.internal')):
+        return False
+    try:
+        ip = ipaddress.ip_address(host.split('%', 1)[0])
+    except ValueError:
+        return True
+    if getattr(ip, 'ipv4_mapped', None) is not None:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    ):
         return False
     return True
 
@@ -226,6 +253,21 @@ def _job_updated_ts(job: dict) -> float:
     return 0.0
 
 
+def _extract_failure_reason(rec: dict) -> str:
+    res_obj = rec.get('result') if isinstance(rec.get('result'), dict) else {}
+    for cand in (
+        rec.get('error'),
+        res_obj.get('message'),
+        rec.get('message'),
+        rec.get('headline'),
+        rec.get('progress'),
+    ):
+        cleaned = sanitize_reason(cand)
+        if cleaned:
+            return cleaned
+    return '未匹配或下载失败'
+
+
 def classify_item_jobs(records: list[dict]) -> tuple[str, str, str, float]:
     """根据同一逻辑任务的全部 job 记录（root / search / process）判定状态。
 
@@ -252,11 +294,25 @@ def classify_item_jobs(records: list[dict]) -> tuple[str, str, str, float]:
         stage = str(rec.get('stage') or '').strip().lower()
         progress = str(rec.get('progress') or '').strip()
         headline = str(rec.get('headline') or '').strip()
-        error_txt = str(rec.get('error') or '').strip()
+        res_obj = rec.get('result') if isinstance(rec.get('result'), dict) else {}
+        res_state = str(res_obj.get('state') or '').strip().lower()
         combined_low = f'{progress} {headline}'.lower()
 
+        # 优先判定显式进行中阶段与执行状态，置于 _IMPORTED_PROGRESS_HINTS 之前
         if exec_state in _IN_PROGRESS_STATES or stage in _IN_PROGRESS_STAGES:
             any_in_progress = True
+            continue
+
+        # 优先兼容 MusicOps jobView.library_published == True
+        if rec.get('library_published') is True:
+            any_imported = True
+            continue
+
+        # 失败终态（含 result.state == 'failed'）
+        if exec_state in _FAILED_STATES or stage in _FAILED_STATES or res_state in _FAILED_STATES:
+            any_failed = True
+            if not fail_reason:
+                fail_reason = _extract_failure_reason(rec)
             continue
 
         if (
@@ -268,13 +324,7 @@ def classify_item_jobs(records: list[dict]) -> tuple[str, str, str, float]:
             any_imported = True
             continue
 
-        if exec_state in _FAILED_STATES or stage in _FAILED_STATES:
-            any_failed = True
-            if not fail_reason:
-                fail_reason = sanitize_reason(error_txt or headline or progress or '未匹配或下载失败')
-            continue
-
-        if exec_state == 'completed' and stage == 'completed':
+        if stage == 'completed' and exec_state in ('', 'completed'):
             if any(h in combined_low for h in _PENDING_PROGRESS_HINTS):
                 any_in_progress = True
             else:
@@ -315,14 +365,14 @@ def _match_sub_for_root(root_id: str, batch_id: str, subs_by_id: dict[str, dict]
     if batch_id.startswith('sub-') and batch_id[4:] in subs_by_id:
         return batch_id[4:]
 
-    # 匹配 MusicOps 原生订阅任务前缀：sub-<playlist_id>-... 或 sub-<playlist_id>
+    # 匹配 MusicOps 原生订阅与首次入库任务前缀：sub-<pid> / pl-<pid> / trk-<pid>
     # 按 playlist_id 长度倒序匹配，避免短前缀误吞长 ID
     for pid in sorted(subs_by_id.keys(), key=len, reverse=True):
-        prefix = f'sub-{pid}'
-        if root_id == prefix or root_id.startswith(prefix + '-') or root_id.startswith(prefix + ':'):
-            return pid
-        if batch_id == prefix or batch_id.startswith(prefix + '-'):
-            return pid
+        for prefix in (f'sub-{pid}', f'pl-{pid}', f'trk-{pid}'):
+            if root_id == prefix or root_id.startswith(prefix + '-') or root_id.startswith(prefix + ':'):
+                return pid
+            if batch_id == prefix or batch_id.startswith(prefix + '-') or batch_id.startswith(prefix + ':'):
+                return pid
     return ''
 
 
@@ -361,12 +411,29 @@ class SubNotifyStore:
               );
               CREATE TABLE IF NOT EXISTS notified_items (
                 sub_id TEXT NOT NULL,
+                tg_id INTEGER NOT NULL DEFAULT 0,
                 item_key TEXT NOT NULL,
                 outcome TEXT NOT NULL,
                 notified_at REAL NOT NULL,
-                PRIMARY KEY (sub_id, item_key)
+                PRIMARY KEY (sub_id, tg_id, item_key)
               );
             ''')
+            cols = {r['name'] for r in db.execute('PRAGMA table_info(notified_items)').fetchall()}
+            if 'tg_id' not in cols:
+                db.executescript('''
+                  CREATE TABLE IF NOT EXISTS notified_items_v2 (
+                    sub_id TEXT NOT NULL,
+                    tg_id INTEGER NOT NULL DEFAULT 0,
+                    item_key TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    notified_at REAL NOT NULL,
+                    PRIMARY KEY (sub_id, tg_id, item_key)
+                  );
+                  INSERT OR IGNORE INTO notified_items_v2(sub_id, tg_id, item_key, outcome, notified_at)
+                    SELECT sub_id, 0, item_key, outcome, notified_at FROM notified_items;
+                  DROP TABLE notified_items;
+                  ALTER TABLE notified_items_v2 RENAME TO notified_items;
+                ''')
         try:
             self.db_path.chmod(0o600)
         except OSError:
@@ -381,26 +448,39 @@ class SubNotifyStore:
         with self._connect() as db:
             db.execute('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)', (key, str(value)))
 
-    def get_notified_items(self, sub_id: str) -> set[str]:
+    def get_notified_items(self, sub_id: str, tg_id: int | None = None) -> set[str]:
         with self._connect() as db:
-            rows = db.execute('SELECT item_key FROM notified_items WHERE sub_id=?', (sub_id,)).fetchall()
+            if tg_id is None:
+                rows = db.execute('SELECT item_key FROM notified_items WHERE sub_id=?', (sub_id,)).fetchall()
+            else:
+                rows = db.execute(
+                    'SELECT item_key FROM notified_items WHERE sub_id=? AND tg_id IN (0, ?)',
+                    (sub_id, int(tg_id)),
+                ).fetchall()
         return {str(r['item_key']) for r in rows}
 
-    def has_any_sent_for_sub(self, sub_id: str) -> bool:
+    def has_any_sent_for_sub(self, sub_id: str, tg_id: int | None = None) -> bool:
         with self._connect() as db:
-            row = db.execute(
-                "SELECT 1 FROM sent_notifications WHERE sub_id=? AND status='sent' LIMIT 1",
-                (sub_id,),
-            ).fetchone()
+            if tg_id is None:
+                row = db.execute(
+                    "SELECT 1 FROM sent_notifications WHERE sub_id=? AND status='sent' LIMIT 1",
+                    (sub_id,),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT 1 FROM sent_notifications WHERE sub_id=? AND tg_id=? AND status='sent' LIMIT 1",
+                    (sub_id, int(tg_id)),
+                ).fetchone()
         return row is not None
 
-    def mark_items_notified(self, sub_id: str, items: list[tuple[str, str]], now: float):
+    def mark_items_notified(self, sub_id: str, items: list[tuple[str, str]], now: float, tg_id: int = 0):
         if not items:
             return
+        uid = int(tg_id or 0)
         with self._connect() as db:
             db.executemany(
-                'INSERT OR IGNORE INTO notified_items(sub_id, item_key, outcome, notified_at) VALUES (?, ?, ?, ?)',
-                [(sub_id, k, outcome, now) for k, outcome in items],
+                'INSERT OR IGNORE INTO notified_items(sub_id, tg_id, item_key, outcome, notified_at) VALUES (?, ?, ?, ?, ?)',
+                [(sub_id, uid, k, outcome, now) for k, outcome in items],
             )
 
     def get_delivery(self, batch_key: str, tg_id: int) -> dict | None:
@@ -664,6 +744,37 @@ def _load_subscriptions_snapshot(state_dir: Path, musicops_subs: list[dict]) -> 
     return subs_by_id, job_id_to_sub
 
 
+def _fetch_all_live_root_jobs(
+    *,
+    musicops_url=None,
+    password_path=None,
+    limit: int = 100,
+    max_pages: int = 20,
+    getter=None,
+) -> list[dict]:
+    """沿 MusicOps GET /v1/jobs?roots=1&live=1 的 next 游标分页拉取全部在途与终态根任务。"""
+    fetch = getter or (lambda path: _musicops_get(path, musicops_url=musicops_url, password_path=password_path))
+    all_jobs: list[dict] = []
+    seen_cursors: set[str] = set()
+    path = f'/v1/jobs?roots=1&live=1&limit={int(limit)}'
+    for _ in range(max(1, int(max_pages))):
+        page = fetch(path)
+        if not isinstance(page, dict):
+            break
+        jobs = page.get('jobs') or []
+        if isinstance(jobs, list):
+            all_jobs.extend(j for j in jobs if isinstance(j, dict))
+        nxt = str(page.get('next') or '').strip()
+        if not nxt or nxt in seen_cursors:
+            break
+        seen_cursors.add(nxt)
+        if nxt.startswith('/'):
+            path = nxt
+        else:
+            path = f'/v1/jobs?roots=1&live=1&limit={int(limit)}&cursor={urllib.parse.quote(nxt, safe="")}'
+    return all_jobs
+
+
 def check_and_notify(
     *,
     config=None,
@@ -717,7 +828,7 @@ def check_and_notify(
         if jobs_fetcher is not None:
             raw_jobs = jobs_fetcher()
         else:
-            raw_jobs = (_musicops_get('/v1/jobs?limit=500', musicops_url=musicops_url, password_path=password_path).get('jobs') or [])
+            raw_jobs = _fetch_all_live_root_jobs(musicops_url=musicops_url, password_path=password_path)
     except Exception as exc:
         LOG.warning('拉取 MusicOps 任务列表失败: %s', exc)
         return {'ok': False, 'error': str(exc), 'sent': 0, 'skipped': 0, 'failed': 0}
@@ -753,62 +864,72 @@ def check_and_notify(
             continue
         sub_meta = subs_by_id.get(sub_id) or {'id': sub_id, 'name': sub_id, 'kind': 'playlist', 'cover_url': ''}
         kind = sub_meta['kind']
-        already_notified = store.get_notified_items(sub_id)
+        cover_url = sub_meta.get('cover_url') or cover_by_sub.get(sub_id, '')
 
-        pending_items = []
-        in_progress_count = 0
+        # 先对每个 item 统一分类一次，避免按用户重复计算
+        classified_items = []
         for item_key, records in sorted(item_map.items()):
-            if item_key in already_notified:
-                continue
             outcome, label, reason, latest_ts = classify_item_jobs(records)
             if latest_ts > 0 and baseline_ts > 0 and latest_ts < baseline_ts:
                 continue
-            if outcome == 'in_progress':
-                in_progress_count += 1
-            else:
-                pending_items.append((item_key, outcome, label, reason))
+            classified_items.append((item_key, outcome, label, reason))
 
-        # 若该订阅仍有在途任务，等待整批全部到达终态再统一汇总，避免逐首轰炸
-        if in_progress_count > 0 or not pending_items:
-            continue
-
-        imported_items = [it for it in pending_items if it[1] == 'imported']
-        failed_items = [it for it in pending_items if it[1] == 'failed']
-
-        is_incremental = (kind == 'artist') or (kind in ('playlist', 'chart') and store.has_any_sent_for_sub(sub_id))
-        # 歌手订阅 / 歌单追更：无新增入库曲目时不发通知
-        if is_incremental and len(imported_items) == 0:
-            store.mark_items_notified(sub_id, [(it[0], it[1]) for it in pending_items], now)
-            continue
-
-        batch_sig = hashlib.sha256(
-            (sub_id + '|' + '|'.join(sorted(it[0] for it in pending_items))).encode('utf-8')
-        ).hexdigest()[:24]
-        batch_key = f'{sub_id}:{batch_sig}'
-
-        reasons = [it[3] for it in failed_items if it[3]]
-        text, keyboard = format_notification(
-            name=sub_meta['name'],
-            kind=kind,
-            imported=len(imported_items),
-            failed=len(failed_items),
-            total=len(pending_items),
-            incremental=is_incremental,
-            reasons=reasons,
-        )
-        cover_url = sub_meta.get('cover_url') or cover_by_sub.get(sub_id, '')
-
-        all_owners_settled = True
         for uid in owners:
+            already_notified = store.get_notified_items(sub_id, uid)
+            pending_items = []
+            in_progress_count = 0
+            for item_key, outcome, label, reason in classified_items:
+                if item_key in already_notified:
+                    continue
+                if outcome == 'in_progress':
+                    in_progress_count += 1
+                else:
+                    pending_items.append((item_key, outcome, label, reason))
+
+            # 若该订阅对当前用户仍有在途任务，等待整批全部到达终态再统一汇总，避免逐首轰炸
+            if in_progress_count > 0 or not pending_items:
+                continue
+
+            imported_items = [it for it in pending_items if it[1] == 'imported']
+            failed_items = [it for it in pending_items if it[1] == 'failed']
+
+            is_incremental = (kind == 'artist') or (
+                kind in ('playlist', 'chart') and store.has_any_sent_for_sub(sub_id, uid)
+            )
+            # 歌手订阅 / 歌单追更：无新增入库曲目时不发通知
+            if is_incremental and len(imported_items) == 0:
+                store.mark_items_notified(sub_id, [(it[0], it[1]) for it in pending_items], now, tg_id=uid)
+                continue
+
             if not is_user_notify_enabled(acct_db, uid):
                 skipped_count += 1
                 continue
+
+            batch_sig = hashlib.sha256(
+                (sub_id + '|' + '|'.join(sorted(it[0] for it in pending_items))).encode('utf-8')
+            ).hexdigest()[:24]
+            batch_key = f'{sub_id}:{batch_sig}'
+
             delivery = store.get_delivery(batch_key, uid)
             if delivery:
                 if delivery['status'] == 'sent':
+                    store.mark_items_notified(sub_id, [(it[0], it[1]) for it in pending_items], now, tg_id=uid)
                     continue
                 if int(delivery['attempts'] or 0) >= MAX_SEND_ATTEMPTS:
+                    store.mark_items_notified(sub_id, [(it[0], it[1]) for it in pending_items], now, tg_id=uid)
                     continue
+
+            reasons = [it[3] for it in failed_items if it[3]]
+            text, keyboard = format_notification(
+                name=sub_meta['name'],
+                kind=kind,
+                imported=len(imported_items),
+                failed=len(failed_items),
+                total=len(pending_items),
+                incremental=is_incremental,
+                reasons=reasons,
+            )
+
             ok, err = send_telegram_notification(
                 uid,
                 text,
@@ -820,14 +941,12 @@ def check_and_notify(
             store.record_delivery(batch_key, uid, sub_id, ok=ok, error=err, now=now)
             if ok:
                 sent_count += 1
+                store.mark_items_notified(sub_id, [(it[0], it[1]) for it in pending_items], now, tg_id=uid)
             else:
                 failed_count += 1
                 cur = store.get_delivery(batch_key, uid)
-                if cur and int(cur['attempts'] or 0) < MAX_SEND_ATTEMPTS:
-                    all_owners_settled = False
-
-        if all_owners_settled:
-            store.mark_items_notified(sub_id, [(it[0], it[1]) for it in pending_items], now)
+                if cur and int(cur['attempts'] or 0) >= MAX_SEND_ATTEMPTS:
+                    store.mark_items_notified(sub_id, [(it[0], it[1]) for it in pending_items], now, tg_id=uid)
 
     return {
         'ok': True,

@@ -400,6 +400,8 @@ def test_bot_token_ui_player_flow_copy_button_and_revoke(tmp_path):
         },
         require_secret=False,
     )
+    svc._musicops_issue_token = lambda uid, uname, dname, scopes, rotate=False: 'mops_player_ui_test_' + ('a' * 28)
+    svc._musicops_revoke_token = lambda uid, slot='', enqueue_on_failure=True: True
 
     class _FakeClient:
         def call(self, uid, action, **data):

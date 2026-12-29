@@ -3408,11 +3408,23 @@ def resolve_playlist(url, platform='auto', poll_seconds=240):
     targets = []
     for t in tracks:
         if isinstance(t, dict):
+            raw_dur = t.get('duration')
+            dur = 0
+            if raw_dur is not None and raw_dur != '' and raw_dur != 0:
+                try:
+                    dur = int(round(float(raw_dur)))
+                except (TypeError, ValueError):
+                    dur = 0
+            elif t.get('duration_ms') is not None and t.get('duration_ms') != '':
+                try:
+                    dur = int(round(float(t['duration_ms']) / 1000.0))
+                except (TypeError, ValueError):
+                    dur = 0
             targets.append({
                 'title': t.get('title') or '',
                 'artist': t.get('artist') or '',
                 'album': t.get('album') or '',
-                'duration': t.get('duration') or 0,
+                'duration': dur,
             })
         elif isinstance(t, str) and t.strip():
             line = t.strip()

@@ -373,6 +373,14 @@ class AccountService:
               CREATE TABLE IF NOT EXISTS user_prefs (
                 tg_id INTEGER PRIMARY KEY, sub_notify_enabled INTEGER NOT NULL DEFAULT 1,
                 updated_at REAL);
+              CREATE TABLE IF NOT EXISTS pending_token_revocations (
+                user_id TEXT NOT NULL,
+                slot TEXT NOT NULL DEFAULT '',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (user_id, slot));
             ''')
             token_cols = {r[1] for r in db.execute('PRAGMA table_info(api_tokens)')}
             if 'kind' not in token_cols or 'scopes' not in token_cols:
@@ -841,15 +849,56 @@ class AccountService:
             LOG.warning('Sync player token to MusicOps deferred: %s', type(exc).__name__)
         return None
 
-    def _musicops_revoke_token(self, user_id, slot=''):
-        base, secret = self._musicops_token_endpoint_config()
-        if not base or not secret or not user_id:
+    def _enqueue_pending_revocation(self, user_id, slot='', error=''):
+        uid = str(user_id or '').strip()
+        if not uid:
             return
+        slot_str = str(slot or '').strip()
+        err_str = str(error or '')[:200]
+        now = time.time()
+
+        def _op(db):
+            db.execute(
+                '''INSERT INTO pending_token_revocations(user_id, slot, attempts, last_error, created_at, updated_at)
+                   VALUES (?, ?, 1, ?, ?, ?)
+                   ON CONFLICT(user_id, slot) DO UPDATE SET
+                     attempts = attempts + 1,
+                     last_error = excluded.last_error,
+                     updated_at = excluded.updated_at''',
+                (uid, slot_str, err_str, now, now),
+            )
+
+        self._write(_op)
+
+    def _clear_pending_revocation(self, user_id, slot=None):
+        uid = str(user_id or '').strip()
+        if not uid:
+            return
+        if slot is None:
+            self._write(lambda db: db.execute('DELETE FROM pending_token_revocations WHERE user_id=?', (uid,)))
+        else:
+            self._write(
+                lambda db: db.execute(
+                    'DELETE FROM pending_token_revocations WHERE user_id=? AND slot=?',
+                    (uid, str(slot or '').strip()),
+                )
+            )
+
+    def _musicops_revoke_token(self, user_id, slot='', enqueue_on_failure=True):
+        uid = str(user_id or '').strip()
+        slot_str = str(slot or '').strip()
+        if not uid:
+            return True
+        base, secret = self._musicops_token_endpoint_config()
+        if not base or not secret:
+            if enqueue_on_failure and (slot_str == 'track_requests' or base):
+                self._enqueue_pending_revocation(uid, slot_str, 'musicops_not_configured')
+            return False
         import base64 as _b64
         auth = 'Basic ' + _b64.b64encode(('musicops:' + secret).encode('utf-8')).decode('ascii')
-        path = '/v1/open/listening/tokens/' + urllib.parse.quote(str(user_id), safe='')
-        if slot:
-            path += '?' + urllib.parse.urlencode({'slot': slot})
+        path = '/v1/open/listening/tokens/' + urllib.parse.quote(uid, safe='')
+        if slot_str:
+            path += '?' + urllib.parse.urlencode({'slot': slot_str})
         req = urllib.request.Request(
             base + path,
             headers={'Authorization': auth, 'Accept': 'application/json'},
@@ -857,9 +906,34 @@ class AccountService:
         )
         try:
             with urllib.request.urlopen(req, timeout=10):
-                pass
+                return True
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return True
+            LOG.warning('Revoke token on MusicOps deferred: HTTPError %s', exc.code)
+            if enqueue_on_failure:
+                self._enqueue_pending_revocation(uid, slot_str, f'HTTP {exc.code}')
+            return False
         except Exception as exc:
             LOG.warning('Revoke token on MusicOps deferred: %s', type(exc).__name__)
+            if enqueue_on_failure:
+                self._enqueue_pending_revocation(uid, slot_str, type(exc).__name__)
+            return False
+
+    def process_pending_revocations(self, limit=20):
+        with self.db() as db:
+            rows = db.execute(
+                'SELECT user_id, slot FROM pending_token_revocations ORDER BY updated_at ASC LIMIT ?',
+                (int(limit),),
+            ).fetchall()
+        for r in rows:
+            uid = str(r['user_id'] or '').strip()
+            slot_str = str(r['slot'] or '').strip()
+            ok = self._musicops_revoke_token(uid, slot=slot_str, enqueue_on_failure=False)
+            if ok:
+                self._clear_pending_revocation(uid, slot=slot_str)
+            else:
+                self._enqueue_pending_revocation(uid, slot_str, 'retry_failed')
 
     @staticmethod
     def _personal_token_hash(token):
@@ -914,13 +988,15 @@ class AccountService:
 
         token = ''
         if norm_kind == 'player':
-            # 同步签发到 MusicOps 共享令牌库（若已配置且可达），保证 MusicOps 1.1.35 直接鉴权
+            # 强制同步签发到 MusicOps 共享令牌库；未配置或同步失败时绝不静默发放不可用假令牌
             synced = self._musicops_issue_token(
                 user_id, username, username, scopes, rotate=bool(rotate or existing)
             )
-            if synced:
-                token = synced
-        if not token:
+            if not synced:
+                raise AccountError('temporary', '同步播放器订阅令牌到 MusicOps 失败，请稍后重试')
+            token = synced
+            self._clear_pending_revocation(user_id)
+        else:
             token = 'mops_' + secrets.token_urlsafe(32)
         digest = self._personal_token_hash(token)
         prefix = token[:10] + '…'
@@ -1433,6 +1509,7 @@ class AccountService:
                     self.commit_pair(tg_id)
             except Exception as error:
                 LOG.warning('Deferred account link: %s', type(error).__name__)
+        self.process_pending_revocations()
         self.start_requested_daily()
 
 

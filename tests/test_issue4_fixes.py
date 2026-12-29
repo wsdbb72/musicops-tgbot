@@ -95,7 +95,11 @@ def test_issue4_2_reconcile_drops_placeholder_when_remote_missing(tmp_path, monk
     owners_file = tmp_path / 'sub-owners.json'
     monkeypatch.setattr(musicops_bridge, 'SUB_OWNERS_FILE', owners_file)
     url = 'https://music.163.com/playlist?id=111'
-    owners_file.write_text(json.dumps(_pending_entry(url, 3002, pid='pl-gone')), encoding='utf-8')
+    # 超过 300s 宽限期后，远端仍不存在时清理占位
+    entry = _pending_entry(url, 3002, pid='pl-gone')
+    for rec in entry[musicops_bridge.PENDING_CLAIM_KEY].values():
+        rec['at'] = time.time() - 360
+    owners_file.write_text(json.dumps(entry), encoding='utf-8')
     monkeypatch.setattr(musicops_bridge, 'list_subscriptions', lambda: [])
 
     musicops_bridge.reconcile_sub_owners(force=True)

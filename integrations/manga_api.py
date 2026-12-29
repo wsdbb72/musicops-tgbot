@@ -72,10 +72,12 @@ def create_user(username, password):
     if (check.stdout or '').strip() not in ('', '0'):
         return False, '账号 %s 已存在' % username
 
-    sql = ("INSERT INTO user (userName, passWord, role, mediaPermit) "
+    sql = ("START TRANSACTION;\n"
+           "INSERT INTO user (userName, passWord, role, mediaPermit) "
            "VALUES ('%s', '%s', 'user', 'all');\n"
            "SET @uid = LAST_INSERT_ID();\n"
            "INSERT INTO mediaPermisson (userId, mediaId) SELECT @uid, mediaId FROM media;\n"
+           "COMMIT;\n"
            % (username, pw_md5))
     result = mysql(sql)
     if result.returncode != 0:
@@ -282,11 +284,34 @@ def trigger_update_async():
     def _run():
         try:
             log("start manual update+ingest")
-            subprocess.run(["python3", "-u", "/opt/manga-ops/mdup_run.py", "--apply", "--max=100"], timeout=14400)
-            subprocess.run(["bash", "/opt/manga-ops/md_ingest.sh"], timeout=1800)
+            upd = subprocess.run(
+                ["python3", "-u", "/opt/manga-ops/mdup_run.py", "--apply", "--max=100"],
+                timeout=14400,
+            )
+            if upd.returncode != 0:
+                log(f"manual update failed rc={upd.returncode}")
+                C.send_tg_report(
+                    f"⚠️ <b>漫画追更任务失败</b>\n"
+                    f"脚本：<code>mdup_run.py</code>\n退出码：<code>{upd.returncode}</code>\n已跳过后续入库步骤，请检查宿主机日志。"
+                )
+                return
+            ing = subprocess.run(["bash", "/opt/manga-ops/md_ingest.sh"], timeout=1800)
+            if ing.returncode != 0:
+                log(f"manual ingest failed rc={ing.returncode}")
+                C.send_tg_report(
+                    f"⚠️ <b>漫画入库任务失败</b>\n"
+                    f"脚本：<code>md_ingest.sh</code>\n退出码：<code>{ing.returncode}</code>\n请检查宿主机日志。"
+                )
+                return
             log("done manual update+ingest")
         except Exception as e:
             log(f"manual update exc: {e}")
+            try:
+                C.send_tg_report(
+                    f"⚠️ <b>漫画追更任务异常</b>\n原因：{html.escape(str(e)[:200])}"
+                )
+            except Exception:
+                pass
         finally:
             with _active_tasks_lock:
                 _active_tasks.pop(key, None)
@@ -371,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(404, {'ok': False, 'error': 'not found'})
         except Exception as error:
             log('exception %s: %s' % (self.path, error))
-            self._json(500, {'ok': False, 'message': f'服务异常：{error}'})
+            self._json(500, {'ok': False, 'message': '服务内部异常，请稍后重试'})
 
 
 def main():

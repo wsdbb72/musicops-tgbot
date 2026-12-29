@@ -1616,6 +1616,7 @@ def _save_and_enqueue_lines(
                 'playlist_id': pid,
                 'interval_hours': max(1, min(168, int(interval_hours or 6))),
                 'include_existing': False,
+                'album_completion': bool(complete_album),
             }
             # 仅明确支持远端刷新的平台传 platform/remote_id；Deezer/Qobuz 兜底保持静态订阅语义。
             if subscribe_remote and plat:
@@ -1840,6 +1841,8 @@ def process_playlist(
         expanded = _normalize_netease_playlist_url(expanded)
     if plat == 'unknown':
         raise MusicOpsError('暂不支持该音乐平台链接，请检查链接或显式指定平台')
+    if plat == 'bilibili':
+        raise MusicOpsError('暂不支持 Bilibili 歌单链接，请改用网易云、QQ音乐、Apple Music、Spotify 等平台歌单链接。')
     if plat == 'deezer':
         fb = _fetch_deezer_playlist(expanded)
         return _save_and_enqueue_lines(
@@ -1908,6 +1911,7 @@ def process_playlist(
                     'playlist_id': playlist_id,
                     'interval_hours': max(1, min(168, int(interval_hours or 6))),
                     'include_existing': False,
+                    'album_completion': bool(complete_album),
                 },
                 timeout=30,
             )
@@ -1920,8 +1924,15 @@ def process_playlist(
             logger.warning('同步订阅周期 interval_hours 失败 %s: %s', playlist_id, e)
     enq = {}
     async_enq = False
-    enqueue_target = job_id or playlist_id
+    is_truncated_no_job = (
+        not job_id
+        and bool(body.get('truncated') or body.get('preview'))
+        and not bool(body.get('canonical_reused'))
+    )
+    enqueue_target = '' if is_truncated_no_job else (job_id or playlist_id)
     pl_display_name = body.get('name') or (body.get('playlist') or {}).get('name') or playlist_id or raw
+    if is_truncated_no_job:
+        logger.warning('歌单 %s 截断且未生成 job_id（非 canonical_reused），跳过入队', playlist_id or raw)
     if enqueue_target:
         if track_count > 100 or track_count == 0:
             # 大歌单（数百/数千首）按每批 200 首后台分批调用 /v1/playlists/enqueue，
@@ -2020,6 +2031,13 @@ def process_playlist(
     }
     if sub_error:
         out['subscribe_error'] = sub_error
+    if is_truncated_no_job:
+        out['enqueue_skipped'] = True
+        out['complete'] = False
+        out['incomplete'] = True
+        out['truncated'] = True
+        if not out.get('reason'):
+            out['reason'] = str(body.get('reason') or '歌单曲目被上游截断且未生成入队任务，本次未提交入库。')
     declared_body = body.get('track_count') or body.get('count')
     body_truncated = bool(body.get('truncated') or body.get('incomplete') or body.get('complete') is False)
     if declared_body and track_count and int(declared_body) > track_count:
@@ -2563,21 +2581,22 @@ def _apple_chart_name(region: str, chart_kind: str, count: int, suffix: str = ''
     return f'Apple Music {label} {base}{suffix} Top {count}'
 
 
-def _try_native_apple_song_chart_sub(region: str, top: int, tg_id: int = 0):
-    """优先委托 MusicOps 原生 Apple 歌曲所属专辑榜周期订阅；上游不支持时返回 None 走本地回退。"""
+def _try_native_apple_chart_sub(region: str, top: int, chart_kind: str = 'albums', tg_id: int = 0):
+    """优先委托 MusicOps 原生 Apple Music 排行榜周期订阅（覆盖 albums 与 songs）；上游不支持时返回 None 走本地回退。"""
+    kind = _normalize_chart_kind(chart_kind)
     try:
         res = _v1(
-            '/v1/subscriptions/apple-music-charts',
+            '/v1/subscriptions/applemusic-charts',
             {
-                'region': region,
-                'chart_kind': 'songs',
-                'top': top,
-                'interval_hours': 24,
+                'storefront': region,
+                'period': 'daily',
+                'chart_kind': kind,
+                'limit': top,
             },
             timeout=30,
         )
     except MusicOpsError as e:
-        logger.warning('MusicOps 原生歌曲所属专辑榜订阅不可用，回退本地订阅: %s', e)
+        logger.warning('MusicOps 原生 Apple 排行榜订阅不可用，回退本地订阅: %s', e)
         return None
     if not isinstance(res, dict):
         return None
@@ -2586,11 +2605,13 @@ def _try_native_apple_song_chart_sub(region: str, top: int, tg_id: int = 0):
         res.get('playlist_id') or res.get('id')
         or sub.get('playlist_id') or sub.get('id') or ''
     ).strip()
-    if pid and tg_id:
+    if not pid:
+        return None
+    if tg_id:
         record_sub_owner(pid, tg_id)
     name = str(
         res.get('name') or sub.get('name')
-        or _apple_chart_name(region, 'songs', top)
+        or _apple_chart_name(region, kind, top)
     )
     try:
         queued = int(res.get('queued') or res.get('track_count') or res.get('count') or top)
@@ -2601,7 +2622,58 @@ def _try_native_apple_song_chart_sub(region: str, top: int, tg_id: int = 0):
         'name': name,
         'queued': queued,
         'subscribed': True,
-        'chart_kind': 'songs',
+        'chart_kind': kind,
+        'native': True,
+    }
+
+
+def _try_native_apple_song_chart_sub(region: str, top: int, tg_id: int = 0):
+    """兼容旧调用：委托 _try_native_apple_chart_sub(chart_kind='songs')。"""
+    return _try_native_apple_chart_sub(region, top, chart_kind='songs', tg_id=tg_id)
+
+
+def _try_native_apple_chart_run(region: str, top: int, chart_kind: str = 'albums'):
+    """非订阅一次性补下：优先调用 MusicOps 原生排行榜运行接口，避免把专辑名当单曲名错位入队。"""
+    kind = _normalize_chart_kind(chart_kind)
+    try:
+        res = _v1(
+            '/v1/subscriptions/applemusic-charts/run',
+            {
+                'storefront': region,
+                'period': 'daily',
+                'chart_kind': kind,
+                'limit': top,
+            },
+            timeout=60,
+        )
+    except MusicOpsError as e:
+        logger.warning('MusicOps 原生 Apple 排行榜一次性补下不可用，回退本地路径: %s', e)
+        return None
+    if not isinstance(res, dict):
+        return None
+    has_signal = (
+        res.get('ok') is True
+        or any(res.get(k) not in (None, '') for k in ('playlist_id', 'id', 'job_id', 'queued', 'enqueued', 'created'))
+    )
+    if not has_signal:
+        return None
+    pid = str(res.get('playlist_id') or res.get('id') or res.get('job_id') or '').strip()
+    name = str(res.get('name') or _apple_chart_name(region, kind, top))
+    raw_queued = res.get('queued')
+    if raw_queued is None:
+        raw_queued = res.get('enqueued') if res.get('enqueued') is not None else res.get('created')
+    if raw_queued is None:
+        raw_queued = res.get('track_count') if res.get('track_count') is not None else res.get('count')
+    try:
+        queued = int(raw_queued) if raw_queued is not None else top
+    except (TypeError, ValueError):
+        queued = top
+    return {
+        'playlist_id': pid,
+        'name': name,
+        'queued': queued,
+        'subscribed': False,
+        'chart_kind': kind,
         'native': True,
     }
 
@@ -2623,8 +2695,12 @@ def process_apple_chart(
     except (TypeError, ValueError):
         top = 50 if kind == 'songs' else 25
     top = max(5, min(top, 100))
-    if kind == 'songs' and subscribe:
-        native = _try_native_apple_song_chart_sub(region, top, tg_id=tg_id)
+    if subscribe:
+        native = _try_native_apple_chart_sub(region, top, chart_kind=kind, tg_id=tg_id)
+        if native is not None:
+            return native
+    else:
+        native = _try_native_apple_chart_run(region, top, chart_kind=kind)
         if native is not None:
             return native
     label = apple_chart_region_label(region)
@@ -2636,7 +2712,7 @@ def process_apple_chart(
     name = _apple_chart_name(region, kind, len(lines))
     saved = _save_and_enqueue_lines(
         name, lines, 'applemusic-chart',
-        subscribe=False, interval_hours=24, tg_id=tg_id,
+        subscribe=False, interval_hours=24, complete_album=True, tg_id=tg_id,
     )
     pid = str((saved.get('playlist_id') if isinstance(saved, dict) else saved) or '')
     sub_id = ''
@@ -3127,6 +3203,9 @@ def reconcile_sub_owners(force: bool = False) -> dict:
                             owners.append(uid)
                             mapping[pid] = owners
                             any_claimed = True
+                    elif now - at < 300:
+                        # 在途 pending claim 宽限期保护（300s），避免并发对账误删尚未落盘的占位。
+                        keep_pending = True
                     else:
                         any_dropped = True
                 if keep_pending:
@@ -3308,6 +3387,8 @@ def resolve_playlist(url, platform='auto', poll_seconds=240):
     """兼容旧 playlist_import 调用：使用 Go 核心 /v1/playlists/fetch 解析歌单。"""
     expanded = expand_short_url(url)
     plat = detect_platform(expanded) if platform in ('', 'auto', None) else platform
+    if plat == 'bilibili':
+        raise MusicOpsError('暂不支持 Bilibili 歌单链接，请改用网易云、QQ音乐、Apple Music、Spotify 等平台歌单链接。')
     body = _v1(
         '/v1/playlists/fetch',
         {
@@ -3316,18 +3397,35 @@ def resolve_playlist(url, platform='auto', poll_seconds=240):
             'save': True,
             'subscribe': False,
             'enqueue': False,
+            'include_tracks': True,
         },
         timeout=min(180, poll_seconds),
     )
-    tracks = body.get('tracks') or []
+    raw_tracks = body.get('tracks')
+    if not raw_tracks and isinstance(body.get('playlist'), dict):
+        raw_tracks = body['playlist'].get('tracks')
+    tracks = raw_tracks or []
     targets = []
     for t in tracks:
-        targets.append({
-            'title': t.get('title') or '',
-            'artist': t.get('artist') or '',
-            'album': t.get('album') or '',
-            'duration': t.get('duration') or 0,
-        })
+        if isinstance(t, dict):
+            targets.append({
+                'title': t.get('title') or '',
+                'artist': t.get('artist') or '',
+                'album': t.get('album') or '',
+                'duration': t.get('duration') or 0,
+            })
+        elif isinstance(t, str) and t.strip():
+            line = t.strip()
+            if ' - ' in line:
+                artist, title = line.split(' - ', 1)
+            else:
+                artist, title = '', line
+            targets.append({
+                'title': title.strip(),
+                'artist': artist.strip(),
+                'album': '',
+                'duration': 0,
+            })
     declared = body.get('track_count')
     truncated = bool(body.get('truncated') or body.get('incomplete') or body.get('complete') is False)
     reason = str(body.get('reason') or '')
@@ -3903,7 +4001,7 @@ def start_apple_music_wrapper_login(email='', password='', prefer_sms=True, use_
     use_saved=True 或未提供邮箱密码时，使用后端已加密保存的账号凭据，仅触发 2FA 验证码。
     """
     if use_saved or (not str(email or '') and not str(password or '')):
-        payload = {'use_saved': True}
+        payload = {'use_saved': True, 'prefer_sms': bool(prefer_sms)}
     else:
         payload = {
             'email': str(email or ''),

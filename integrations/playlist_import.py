@@ -3400,10 +3400,6 @@ def merge_playlists_stage(service, uid, target_name, sources, target_playlist_id
             chunk = ordered_new_ids[offset:offset + WRITE_BATCH_SIZE]
             if chunk:
                 client.call('updatePlaylist', playlistId=existing_playlist_id, songIdToAdd=chunk)
-        try:
-            client.call('updatePlaylist', playlistId=existing_playlist_id, public='false')
-        except Exception:
-            pass
         total_count = len(existing_ids) + len(ordered_new_ids)
     else:
         first_chunk = ordered_new_ids[:WRITE_BATCH_SIZE]
@@ -3422,6 +3418,25 @@ def merge_playlists_stage(service, uid, target_name, sources, target_playlist_id
             pass
         total_count = len(ordered_new_ids)
         final_name = target_name
+        # 将新建合并歌单 ID 登记进托管状态文件，避免 pin_chart_playlists.py 误判为非托管歌单而反复清除署名。
+        if service is not None and isinstance(getattr(service, 'config', None), dict) and service.config.get('state_dir'):
+            try:
+                user_store = store_path(service, uid)
+                with _locked_store(user_store):
+                    store_data = _read_store_unlocked(user_store)
+                    uid_bucket = store_data.setdefault(str(uid), {})
+                    if not isinstance(uid_bucket, dict):
+                        uid_bucket = {}
+                        store_data[str(uid)] = uid_bucket
+                    uid_bucket['merge:' + str(playlist_id)] = {
+                        'nav_id': str(playlist_id),
+                        'name': str(final_name),
+                        'merged': True,
+                        'updated_at': int(time.time()),
+                    }
+                    _write_store_atomic_unlocked(user_store, store_data)
+            except Exception as err:
+                logger.warning('登记合并歌单托管状态失败 %s: %s', playlist_id, err)
 
     _ensure_nav_playlist_signature(client, playlist_id)
     plex_synced, plex_sync_status = _maybe_sync_merged_playlist_to_plex(service, uid, playlist_id, final_name)

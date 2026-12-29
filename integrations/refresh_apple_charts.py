@@ -698,9 +698,9 @@ def set_plex_playlist_summary(token, rid):
 
 
 def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, items, preserve=None):
-    """为一个 Plex 账号创建/更新 4 个 Apple 榜单歌单，返回 (created, updated, unchanged, errors)。"""
+    """为一个 Plex 账号创建/更新 4 个 Apple 榜单歌单，返回 (created, updated, unchanged, errors, failed_charts)。"""
     preserve = preserve or {}
-    counts = {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': []}
+    counts = {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': [], 'failed_charts': set()}
     root = plex_xml(token, '/playlists?playlistType=audio')
     existing = {}
     if root is not None:
@@ -712,48 +712,53 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
                 existing.setdefault(chart['key'], []).append(str(rid))
     for chart in CHARTS:
         keys = list(chart_keys.get(chart['key']) or [])
+        preserve_flag = bool(preserve.get(chart['key'], True))
         try:
             old_ids = existing.get(chart['key'], [])
-            keep = None
             current_items = []
             for old_id in old_ids:
                 found_items = plex_playlist_item_ids(token, old_id) or []
                 if found_items:
                     current_items = found_items
                     break
-            if preserve.get(chart['key'], True) and current_items:
+            if preserve_flag and current_items:
                 keys = merge_unique(keys, current_items)
             if len(old_ids) == 1:
                 if current_items == keys:
-                    keep = old_ids[0]
                     counts['unchanged'] += 1
                     continue
-            if old_ids and not keys:
+            if preserve_flag and old_ids and not keys:
                 counts['unchanged'] += 1
                 continue
-            for rid in old_ids:
-                plex_request(token, 'DELETE', '/playlists/' + str(rid))
             if not keys:
+                for rid in old_ids:
+                    plex_request(token, 'DELETE', '/playlists/' + str(rid))
                 # 无匹配曲目时保留歌单存在性：尝试创建空歌单（Plex 允许时成功，否则记录跳过）。
                 status, body = plex_request(token, 'POST', '/playlists?type=audio&smart=0&title=' +
                                             urllib.parse.quote(chart['plex_name']))
                 if status not in (200, 201):
                     counts['errors'].append('%s %s: empty playlist create HTTP %s' % (label, chart['plex_name'], status))
+                    counts['failed_charts'].add(chart['key'])
                     continue
                 try:
                     empty_root = ET.fromstring(body) if body.strip() else None
-                    for child in list(empty_root or []):
+                    for child in (list(empty_root) if empty_root is not None else []):
                         if child.attrib.get('ratingKey'):
                             set_plex_playlist_summary(token, child.attrib['ratingKey'])
                             break
                 except Exception:
                     pass
-                counts['created'] += 1
+                if old_ids:
+                    counts['updated'] += 1
+                else:
+                    counts['created'] += 1
                 continue
             def uri(batch):
                 return ('server://' + machine + '/com.plexapp.plugins.library/library/metadata/' + ','.join(batch))
+            # 安全替换：存在旧歌单时先创建临时歌单并确认全部分批追加成功，再删旧歌单并改回正式名。
+            create_title = ('%s [tmp-%d]' % (chart['plex_name'], int(time.time()))) if old_ids else chart['plex_name']
             status, body = plex_request(
-                token, 'POST', '/playlists?type=audio&smart=0&title=' + urllib.parse.quote(chart['plex_name'])
+                token, 'POST', '/playlists?type=audio&smart=0&title=' + urllib.parse.quote(create_title)
                 + '&uri=' + urllib.parse.quote(uri(keys[:PLEX_BATCH]), safe=''))
             new_id = None
             if status in (200, 201) and body.strip():
@@ -768,6 +773,7 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
             if not new_id:
                 counts['errors'].append('%s %s: create HTTP %s %s' % (
                     label, chart['plex_name'], status, body[:80].decode('utf-8', 'replace')))
+                counts['failed_charts'].add(chart['key'])
                 continue
             append_ok = True
             for start in range(PLEX_BATCH, len(keys), PLEX_BATCH):
@@ -778,7 +784,24 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
                     append_ok = False
                     counts['errors'].append('%s %s: append HTTP %s %s' % (
                         label, chart['plex_name'], put_status, put_body[:80].decode('utf-8', 'replace')))
+                    counts['failed_charts'].add(chart['key'])
                     break
+            if not append_ok:
+                # 追加失败时清理半成品临时歌单，保留原歌单不动。
+                try:
+                    plex_request(token, 'DELETE', '/playlists/' + str(new_id))
+                except Exception:
+                    pass
+                continue
+            if old_ids:
+                for rid in old_ids:
+                    plex_request(token, 'DELETE', '/playlists/' + str(rid))
+                rename_params = urllib.parse.urlencode({'title': chart['plex_name'], 'title.locked': '1'})
+                ren_status, ren_body = plex_request(token, 'PUT', '/playlists/%s?%s' % (new_id, rename_params))
+                if ren_status not in (200, 201):
+                    counts['errors'].append('%s %s: rename HTTP %s %s' % (
+                        label, chart['plex_name'], ren_status, ren_body[:80].decode('utf-8', 'replace')))
+                    counts['failed_charts'].add(chart['key'])
             set_plex_playlist_summary(token, new_id)
             if old_ids:
                 counts['updated'] += 1
@@ -786,6 +809,7 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
                 counts['created'] += 1
         except Exception as error:
             counts['errors'].append('%s %s: %s: %s' % (label, chart['plex_name'], type(error).__name__, str(error)[:100]))
+            counts['failed_charts'].add(chart['key'])
     return counts
 
 
@@ -807,9 +831,9 @@ def mirror_plex_all(cfg, chart_keys, projection, preserve=None):
                 bindings_data[nav_id] = (token, str(entry.get('plex_name') or nav_id))
     except Exception as error:
         log('plex bindings ERROR %s: %s' % (type(error).__name__, str(error)[:120]))
-        return {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': [str(error)[:120]]}
+        return {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': [str(error)[:120]], 'global_error': True, 'failed_charts': [c['key'] for c in CHARTS]}
     if not bindings_data:
-        return {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': ['no bound Plex tokens']}
+        return {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': ['no bound Plex tokens'], 'global_error': True, 'failed_charts': [c['key'] for c in CHARTS]}
     # machineIdentifier 为服务器全局值，用任一有效 token 取一次即可（避免 27 次 /identity）。
     machine = None
     owner_token = None
@@ -824,10 +848,10 @@ def mirror_plex_all(cfg, chart_keys, projection, preserve=None):
             machine = identity.attrib['machineIdentifier']
             break
     if not machine:
-        return {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': ['Plex identity unavailable']}
+        return {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': ['Plex identity unavailable'], 'global_error': True, 'failed_charts': [c['key'] for c in CHARTS]}
     nav_tracks = projection.get('nav_tracks') or {}
     items = projection.get('items') or {}
-    total = {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': []}
+    total = {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': [], 'failed_charts': set(), 'global_error': False}
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         futures = {
             pool.submit(mirror_plex_for_user, cfg, token, label, machine, chart_keys, nav_tracks, items,
@@ -840,10 +864,13 @@ def mirror_plex_all(cfg, chart_keys, projection, preserve=None):
                 counts = future.result()
             except Exception as error:
                 counts = {'created': 0, 'updated': 0, 'unchanged': 0,
-                          'errors': ['%s: %s: %s' % (label, type(error).__name__, str(error)[:100])]}
+                          'errors': ['%s: %s: %s' % (label, type(error).__name__, str(error)[:100])],
+                          'failed_charts': {c['key'] for c in CHARTS}}
             for key in ('created', 'updated', 'unchanged'):
                 total[key] += counts.get(key, 0)
             total['errors'].extend(counts.get('errors') or [])
+            total['failed_charts'].update(counts.get('failed_charts') or ())
+    total['failed_charts'] = sorted(total['failed_charts'])
     log('plex mirror users=%d created=%d updated=%d unchanged=%d errors=%d' % (
         len(bindings_data), total['created'], total['updated'], total['unchanged'], len(total['errors'])))
     for error in total['errors'][:10]:
@@ -1011,7 +1038,7 @@ def ingest_missing_charts(cfg, payloads, state_path=None):
         if missing <= 0:
             continue
         previous = state.get(chart['key']) or {}
-        if previous.get('date') == today and int(previous.get('missing_count') or 0) == missing:
+        if previous.get('date') == today and int(previous.get('missing_count') or 0) == missing and not previous.get('error'):
             continue
         try:
             import musicops_bridge as mb
@@ -1184,11 +1211,18 @@ def main(argv=None):
                 log('ingest warning: %s' % str(error)[:120])
         # 3) 立刻恢复置顶与封面（内部也会校验/修复多用户副本）。
         pin_code = run_pin()
-        # 4) 月度归档状态推进：仅在本月活跃榜成功更新后推进 active_month。
+        # 4) 月度归档状态推进：仅在本月活跃榜 Navidrome 与 Plex 镜像均无错时推进 active_month。
         nav_ok = {r.get('key') for r in nav_results if r.get('action') != 'error'}
+        plex_global_err = bool(plex_results.get('global_error'))
+        plex_failed = set(plex_results.get('failed_charts') or [])
         if switch_old_months:
-            advanced = {k for k in advance_keys
-                        if k in nav_ok and not (payloads.get(k) or {}).get('error')}
+            if plex_global_err:
+                advanced = set()
+            else:
+                advanced = {
+                    k for k in advance_keys
+                    if k in nav_ok and k not in plex_failed and not (payloads.get(k) or {}).get('error')
+                }
             if advanced:
                 # 每个 chart 的旧月份可能不同（理论上同为上个月），分别记录。
                 state = pin.load_monthly_state(cfg)

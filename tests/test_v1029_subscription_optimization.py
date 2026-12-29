@@ -21,6 +21,7 @@ def test_delete_applechart_subscription_and_owner_recording(tmp_path, monkeypatc
     assert mb.can_manage_sub(1001, 'applechart-us', is_admin=False) is True
 
     # 删除 applechart 订阅应走本地 CHART_SUBS_FILE，绝不调用远端 /v1/subscriptions/delete
+    v1_calls.clear()
     del_res = mb.delete_subscription('applechart-us', tg_id=1001, is_admin=False)
     assert del_res['ok'] is True
     assert v1_calls == []

@@ -41,6 +41,8 @@ def _make_ui(tmp_path, monkeypatch, client=None):
 
     class _Client:
         def call(self, uid, action, **data):
+            if action == 'status':
+                return {'ok': True, 'ready': True, 'navi': {'bound': True}}
             return {'ok': True}
 
     ui = ba.AccountUI(
@@ -96,12 +98,14 @@ def test_manga_menu_route_and_legacy_subcommands(tmp_path, monkeypatch):
     assert ui.handle_callback(_callback(1001, 'mg:menu')) is True
     assert sent[-1]['keyboard'][0][0]['callback_data'] == 'mg:signup'
 
-    # 原有子命令保留
+    # 原有管理子命令仅管理员可用
     assert ui.handle_message(_msg(1001, '/manga status')) is True
+    assert '仅管理员' in sent[-1]['text']
+    assert ui.handle_message(_msg(9999, '/manga status')) is True
     assert 'sManga 漫画库状态' in sent[-1]['text']
     assert '总计' in sent[-1]['text']
 
-    assert ui.handle_message(_msg(1001, '/manga search 测试')) is True
+    assert ui.handle_message(_msg(9999, '/manga search 测试')) is True
     assert sent[-1]['keyboard'][0][0]['callback_data'] == 'mg:add:mid-1'
 
     # 群聊仅提示私聊

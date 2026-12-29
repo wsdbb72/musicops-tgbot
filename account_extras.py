@@ -13,7 +13,7 @@ from playlist_import import load_catalog_map_cached
 
 
 LOG = logging.getLogger('account_extras')
-ACTIONS = {'radio', 'find', 'track_links', 'request_event', 'sync_status', 'sync_resolve', 'health', 'my_stats', 'lastfm', 'playlist_import', 'musicops_sub', 'admin_users', 'netease_recovered'}
+ACTIONS = {'find', 'track_links', 'request_event', 'sync_status', 'sync_resolve', 'health', 'my_stats', 'lastfm', 'playlist_import', 'musicops_sub', 'admin_users', 'netease_recovered'}
 
 
 def _parse_tg_ids(raw):
@@ -133,8 +133,15 @@ def dispatch(service, tg, action, data):
                     plat = str(r.get('platform') or '').strip()
                     remote_id = str(r.get('remote_id') or '').strip()
                     # 真实 MusicOps /v1/subscriptions 行：带 platform+remote_id 才会远端追新；
-                    # 本地 artist/album 订阅（platform=musicbrainz/album 或 artist_id/album_sub）不属于静态降级。
-                    is_local_tracked = bool(r.get('artist_id') or r.get('album_sub') or plat.lower() in ('album', 'musicbrainz', 'apple_chart'))
+                    # 本地 artist/album 订阅（platform=musicbrainz/album 或 artist_id/album_sub）与
+                    # 原生 applemusic-charts 排行榜订阅不属于静态降级。
+                    plat_low = plat.lower()
+                    is_local_tracked = bool(
+                        r.get('artist_id')
+                        or r.get('album_sub')
+                        or plat_low in ('album', 'musicbrainz', 'apple_chart', 'applemusic-charts')
+                        or plat_low.startswith('applemusic-charts-')
+                    )
                     if not static_flag and not is_local_tracked and not (plat and remote_id):
                         static_flag = True
                     items.append({
@@ -582,8 +589,7 @@ def dispatch(service, tg, action, data):
             rows = [dict(r) for r in db.execute('SELECT * FROM events WHERE uid=? AND at>=? AND at<?', (uid, now - 86400, now))]
         return {'text': report_text(rows, {uid: row['nav_username']}, now - 86400, now).replace('音乐日报', '你的过去24小时', 1)}
     if action == 'radio':
-        from listening import issue_link
-        return {'url': issue_link(cfg, tg, uid)}
+        raise AccountError('unsupported', '电台外链功能已下线。')
     if action == 'request_event':
         rid = str(data.get('request_id', ''))
         if not rid or len(rid) > 128:

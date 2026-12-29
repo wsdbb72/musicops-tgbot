@@ -128,7 +128,7 @@ def test_process_apple_song_chart_delegates_to_native_when_supported(tmp_path, m
 
     def fake_v1(path, payload=None, **kw):
         calls.append((path, payload))
-        if path == '/v1/subscriptions/apple-music-charts':
+        if path == '/v1/subscriptions/applemusic-charts':
             return {'ok': True, 'subscription': {'id': 'am-native-songs-1', 'name': 'Apple 热歌专辑榜'}}
         raise AssertionError('unexpected ' + path)
 
@@ -137,9 +137,8 @@ def test_process_apple_song_chart_delegates_to_native_when_supported(tmp_path, m
     assert res['native'] is True
     assert res['playlist_id'] == 'am-native-songs-1'
     assert res['subscribed'] is True
-    assert calls[0][0] == '/v1/subscriptions/apple-music-charts'
-    assert calls[0][1]['chart_kind'] == 'songs'
-    assert calls[0][1]['region'] == 'jp' and calls[0][1]['top'] == 50
+    assert calls[0][0] == '/v1/subscriptions/applemusic-charts'
+    assert calls[0][1] == {'storefront': 'jp', 'period': 'daily', 'chart_kind': 'songs', 'limit': 50}
     owners = json.loads((tmp_path / 'owners.json').read_text(encoding='utf-8'))
     assert owners.get('am-native-songs-1') == [42]
 

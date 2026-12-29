@@ -1293,20 +1293,28 @@ class AccountUI:
 
     @staticmethod
     def _am_reason(value, fallback='请稍后重试'):
+        text = ''
         if isinstance(value, dict):
             for key in ('error', 'message', 'reason', 'detail', 'description'):
                 val = value.get(key)
                 if isinstance(val, str) and val.strip():
                     text = val.strip()
-                    if 'MusicOps 返回错误：' in text:
-                        text = text.split('MusicOps 返回错误：', 1)[1]
-                    return text[:200]
-            return fallback
-        text = str(value or '').strip()
-        if 'Traceback (most recent call last)' in text or '\n  File ' in text:
+                    break
+        else:
+            raw = str(value or '').strip()
+            if 'Traceback (most recent call last)' not in raw and '\n  File ' not in raw:
+                text = raw
+        if not text:
             return fallback
         if 'MusicOps 返回错误：' in text:
             text = text.split('MusicOps 返回错误：', 1)[1]
+        try:
+            import musicops_bridge
+            text = musicops_bridge._tg_safe_log(text, max_len=200)
+        except Exception:
+            text = re.sub(r'(?i)(https?://api\.telegram\.org/(?:file/)?bot)[^/\s]+', r'\1<redacted>', text)
+            text = re.sub(r'bot\d+:[A-Za-z0-9_-]+', 'bot<redacted>', text)
+            text = re.sub(r'[\r\n\x00-\x1f\x7f]+', ' ', text).strip()[:200]
         return (text or fallback)[:200]
 
     @staticmethod
@@ -1458,14 +1466,21 @@ class AccountUI:
             file_path = str(info.get('file_path') or '')
         if not file_path:
             raise RuntimeError('未获取到文件路径')
-        resp = requests.get(
-            'https://api.telegram.org/file/bot' + token + '/' + file_path.lstrip('/'),
-            timeout=30,
-        )
-        raise_for_status = getattr(resp, 'raise_for_status', None)
-        if callable(raise_for_status):
-            raise_for_status()
-        return resp.content if hasattr(resp, 'content') else resp.read()
+        try:
+            resp = requests.get(
+                'https://api.telegram.org/file/bot' + token + '/' + file_path.lstrip('/'),
+                timeout=30,
+            )
+            raise_for_status = getattr(resp, 'raise_for_status', None)
+            if callable(raise_for_status):
+                raise_for_status()
+            return resp.content if hasattr(resp, 'content') else resp.read()
+        except Exception as exc:
+            response = getattr(exc, 'response', None)
+            status_code = getattr(response, 'status_code', None)
+            if status_code is not None:
+                raise RuntimeError(f'Telegram 文件下载失败（HTTP {status_code}）') from None
+            raise RuntimeError(f'Telegram 文件下载失败（{type(exc).__name__}）') from None
 
     def _am_read_document_bytes(self, msg, doc):
         for key in ('content', 'file_bytes', 'bytes', 'data', 'content_bytes'):
@@ -1754,7 +1769,7 @@ class AccountUI:
                 continue
             break
         if res is None and last_exc is not None:
-            self.send(uid, '❌ 状态检测失败：' + self._am_reason(last_exc), keyboard=self._AM_BUTTONS)
+            self.send(uid, '❌ 状态检测失败：' + self.esc(self._am_reason(last_exc)), keyboard=self._AM_BUTTONS)
             return None
         saved, _ = self._am_saved_credentials_info(res)
         text = self._am_status_text(res)
@@ -1790,7 +1805,7 @@ class AccountUI:
             if fallback_to_manual and self._am_missing_saved_credentials(reason):
                 self._am_begin_wrapper_login(uid)
                 return
-            self.send(uid, '❌ 登录失败：' + reason)
+            self.send(uid, '❌ 登录失败：' + self.esc(reason))
             return
         if isinstance(res, dict) and (res.get('ok') is False or res.get('success') is False or str(res.get('state') or '').lower() == 'failed'):
             reason = self._am_reason(
@@ -1824,12 +1839,12 @@ class AccountUI:
         try:
             res = self._am_bridge().clear_apple_music_wrapper_credentials()
         except Exception as exc:
-            self.send(uid, '❌ 清除已保存账号失败：' + self._am_reason(exc))
+            self.send(uid, '❌ 清除已保存账号失败：' + self.esc(self._am_reason(exc)))
             return
         if isinstance(res, dict) and (res.get('ok') is False or res.get('success') is False):
             reason_val = self._am_find_deep(res, ('error', 'message', 'reason', 'detail', 'description'))
             reason = self._am_reason(reason_val if reason_val is not None else res)
-            self.send(uid, '❌ 清除已保存账号失败：' + reason)
+            self.send(uid, '❌ 清除已保存账号失败：' + self.esc(reason))
             return
         self.send(uid, '✅ 已清除服务端保存的账号凭据，后续需重新发送账号密码登录。')
 
@@ -1849,7 +1864,7 @@ class AccountUI:
             backend_msg = self._am_backend_message(res)
             detail = ''
             if backend_msg and '单独更新 Cookie' not in backend_msg and '/am_auth' not in backend_msg:
-                detail = '（' + backend_msg[:120] + '）'
+                detail = '（' + self.esc(backend_msg[:120]) + '）'
             head = '⚠️ Wrapper 登录成功'
             if alac_ok is True:
                 head += '，ALAC 已就绪'
@@ -1879,7 +1894,7 @@ class AccountUI:
             self._am_put_flow(uid, 'wrapper_sms', session_id=session_id)
             backend_message = self._am_backend_message(res, src)
             if backend_message:
-                self.send(uid, backend_message)
+                self.send(uid, self.esc(backend_message))
             elif normalized == 'sms':
                 self.send(uid, '短信验证码已发送，请直接回复 6 位验证码。')
             else:
@@ -1893,14 +1908,14 @@ class AccountUI:
                 reason_val = src
             reason = self._am_reason(reason_val if reason_val is not None else (src if isinstance(src, dict) else res))
             self._am_abort_flow(uid, call_cancel=True)
-            self.send(uid, '❌ 登录失败：' + reason)
+            self.send(uid, '❌ 登录失败：' + self.esc(reason))
 
     def _am_submit_login(self, uid, email, password):
         try:
             res = self._am_bridge().start_apple_music_wrapper_login(email, password, prefer_sms=True)
         except Exception as exc:
             self._am_abort_flow(uid, call_cancel=True)
-            self.send(uid, '❌ 登录失败：' + self._am_reason(exc))
+            self.send(uid, '❌ 登录失败：' + self.esc(self._am_reason(exc)))
             return
         self._am_handle_login_response(uid, res)
 
@@ -1910,7 +1925,7 @@ class AccountUI:
             res = self._am_bridge().verify_apple_music_wrapper_login(session_id, code)
         except Exception as exc:
             self._am_abort_flow(uid, call_cancel=True)
-            self.send(uid, '❌ 登录失败：' + self._am_reason(exc))
+            self.send(uid, '❌ 登录失败：' + self.esc(self._am_reason(exc)))
             return
         self._am_handle_login_response(uid, res, fallback_sid=session_id)
 
@@ -1943,7 +1958,7 @@ class AccountUI:
             res = self._am_bridge().refresh_apple_music_cookies(str(content or ''), fmt='auto')
         except Exception as exc:
             self._am_abort_flow(uid, call_cancel=True)
-            self.send(uid, '❌ Cookie 更新失败：' + self._am_reason(exc))
+            self.send(uid, '❌ Cookie 更新失败：' + self.esc(self._am_reason(exc)))
             return
         self._am_clear_flow(uid)
         res = res if isinstance(res, dict) else {}
@@ -1954,7 +1969,7 @@ class AccountUI:
                 or state_txt in ('failed', 'error', 'invalid', 'expired')):
             reason_val = self._am_find_deep(res, ('error', 'message', 'reason', 'detail', 'description'))
             reason = self._am_reason(reason_val) if reason_val is not None else '请检查 Cookie 是否完整有效'
-            self.send(uid, '❌ Cookie 更新失败：' + reason)
+            self.send(uid, '❌ Cookie 更新失败：' + self.esc(reason))
             return
         region = self._am_find_deep(res, ('storefront', 'region', 'area', 'country', 'zone', 'sf'))
         sub = self._am_find_deep(res, (
@@ -2002,7 +2017,7 @@ class AccountUI:
         try:
             data = self._am_read_document_bytes(msg, doc)
         except Exception as exc:
-            self.send(uid, '❌ APK 上传失败：' + self._am_reason(exc))
+            self.send(uid, '❌ APK 上传失败：' + self.esc(self._am_reason(exc)))
             return
         if not data:
             self.send(uid, '❌ APK 文件为空，请重新发送。')
@@ -2011,10 +2026,10 @@ class AccountUI:
         try:
             res = self._am_bridge().upload_apple_music_wrapper_apk(filename, data)
         except Exception as exc:
-            self.send(uid, '❌ APK 上传失败：' + self._am_reason(exc))
+            self.send(uid, '❌ APK 上传失败：' + self.esc(self._am_reason(exc)))
             return
         if isinstance(res, dict) and res.get('ok') is False:
-            self.send(uid, '❌ APK 上传失败：' + self._am_reason(res))
+            self.send(uid, '❌ APK 上传失败：' + self.esc(self._am_reason(res)))
             return
         self.send(uid, '✅ APK 已上传。')
 
@@ -2144,7 +2159,7 @@ class AccountUI:
                 res = self._am_bridge().select_apple_music_wrapper_phone(session_id, phone_id)
             except Exception as exc:
                 self._am_abort_flow(uid, call_cancel=True)
-                self.send(uid, '❌ 登录失败：' + self._am_reason(exc))
+                self.send(uid, '❌ 登录失败：' + self.esc(self._am_reason(exc)))
                 return True
             self._am_handle_login_response(uid, res, fallback_sid=session_id)
             return True
@@ -2568,12 +2583,24 @@ class AccountUI:
                             self.send(target_uid, '📱 已扫码，请在手机网易云 App 点击确认登录')
                         continue
                     if code_num == 803 or status_str in ('authorized', 'success', 'ok', 'logged_in', 'authenticated', 'confirmed'):
+                        logged_raw = self._ncm_extract_field(poll_res, 'logged_in', 'loggedIn', 'valid', 'authenticated')
+                        logged_in = self._am_as_bool(logged_raw)
+                        if logged_in is False:
+                            reason = str(self._ncm_extract_field(poll_res, 'error', 'reason', 'message', 'detail') or '').strip()
+                            suffix = f'：{self.esc(reason[:160])}' if reason else ''
+                            self.send(
+                                target_uid,
+                                f'❌ 网易云扫码已确认，但会话复核未通过{suffix}\n请改用粘贴 Cookie 方式完成登录。',
+                                keyboard=self._ncm_reject_keyboard(),
+                            )
+                            return
                         nick = str(self._ncm_extract_field(poll_res, 'nickname', 'user_name', 'username', 'account_name') or '').strip()
                         vip = self._ncm_format_vip(poll_res)
                         parts = [p for p in (nick, vip) if p]
                         who = ' / '.join(self.esc(p) for p in parts)
                         detail = f'（{who}）' if who else ''
                         self.send(target_uid, f'✅ 网易云登录成功{detail}，已自动保存同机独立会话至 MusicOps')
+                        self._ncm_mark_recovered(target_uid)
                         return
                     if code_num == 800 or status_str in ('expired', 'timeout', 'invalid', 'cancelled', 'canceled', 'failed'):
                         self.send(
@@ -2909,7 +2936,51 @@ class AccountUI:
             ],
         )
 
+    def _manga_is_bound_music_user(self, uid):
+        if self._is_admin(uid):
+            return True
+        try:
+            status = self.client.call(uid, 'status')
+        except Exception:
+            return False
+        if not isinstance(status, dict) or not status.get('ok'):
+            return False
+        if status.get('ready'):
+            return True
+        navi = status.get('navi') if isinstance(status.get('navi'), dict) else {}
+        plex = status.get('plex') if isinstance(status.get('plex'), dict) else {}
+        return bool(navi.get('bound') or plex.get('bound'))
+
+    def _manga_bind_fail_key(self, uid):
+        return 'manga-bind-fail:' + str(uid)
+
+    def _manga_bind_rate_limited(self, uid):
+        rec = self.state.get(self._manga_bind_fail_key(uid))
+        if not isinstance(rec, dict):
+            return False
+        try:
+            return int(rec.get('count') or 0) >= 5
+        except (TypeError, ValueError):
+            return False
+
+    def _manga_bind_record_fail(self, uid):
+        key = self._manga_bind_fail_key(uid)
+        rec = self.state.get(key)
+        count = 0
+        if isinstance(rec, dict):
+            try:
+                count = int(rec.get('count') or 0)
+            except (TypeError, ValueError):
+                count = 0
+        self.state.put(key, {'count': count + 1, 'at': time.time()}, ttl=900)
+
+    def _manga_bind_clear_fail(self, uid):
+        self.state.remove(self._manga_bind_fail_key(uid))
+
     def _manga_start_signup(self, uid):
+        if not self._manga_is_bound_music_user(uid):
+            self.send(uid, '请先使用 /login 或 /signup 绑定音乐账号后再注册漫画账号。')
+            return
         if self._manga_limit_reached(uid):
             self.send(uid, '你已绑定漫画账号：%s。普通用户仅可绑定 1 个，不能重复注册。'
                       % self._manga_binding_summary(uid))
@@ -2918,6 +2989,9 @@ class AccountUI:
         self.send(uid, '📝 <b>注册漫画账号</b>\n发送用户名（3–20 位字母/数字/_.-），/cancel 取消。')
 
     def _manga_start_bind(self, uid, allow_new=False):
+        if not self._manga_is_bound_music_user(uid):
+            self.send(uid, '请先使用 /login 或 /signup 绑定音乐账号后再绑定漫画账号。')
+            return
         bindings = self._manga_bindings(uid)
         if bindings and not allow_new:
             status = self._manga_binding_summary(uid)
@@ -2944,6 +3018,9 @@ class AccountUI:
         self.send(uid, '🔗 <b>绑定已有漫画账号</b>\n发送已有用户名（3–20 位字母/数字/_.-），/cancel 取消。')
 
     def _manga_submit_signup(self, uid, username, password):
+        if not self._manga_is_bound_music_user(uid):
+            self.send(uid, '请先使用 /login 或 /signup 绑定音乐账号后再注册漫画账号。')
+            return False
         username = str(username or '').strip()
         if self._manga_limit_reached(uid):
             self.send(uid, '你已绑定漫画账号：%s。普通用户仅可绑定 1 个，不能重复注册。'
@@ -2968,18 +3045,26 @@ class AccountUI:
         return True
 
     def _manga_submit_bind(self, uid, username, password):
+        if not self._manga_is_bound_music_user(uid):
+            self.send(uid, '请先使用 /login 或 /signup 绑定音乐账号后再绑定漫画账号。')
+            return False
         username = str(username or '').strip()
         if self._manga_limit_reached(uid):
             self.send(uid, '你已绑定漫画账号：%s。普通用户仅可绑定 1 个，不能绑定其他账号。'
                       % self._manga_binding_summary(uid))
+            return False
+        if self._manga_bind_rate_limited(uid):
+            self.send(uid, '⏳ 绑定失败次数过多，请 15 分钟后再试。')
             return False
         if not self._manga_validate_username(username):
             self.send(uid, '用户名需为 3–20 位字母、数字、_、- 或 .。')
             return False
         res = manga_api_call('/manga/bind', {'username': username, 'password': password}, timeout=25)
         if not res.get('ok'):
+            self._manga_bind_record_fail(uid)
             self.send(uid, '❌ ' + self.esc(res.get('message') or '绑定失败'))
             return False
+        self._manga_bind_clear_fail(uid)
         actual = str(res.get('username') or username)
         role = str(res.get('role') or 'user')
         self._manga_add_binding(uid, actual, via='bind', role=role)
@@ -2994,9 +3079,15 @@ class AccountUI:
         return True
 
     def _manga_show_status(self, uid):
+        if not self._is_admin(uid):
+            self.send(uid, '仅管理员可用。')
+            return
         self.send(uid, format_manga_status_text())
 
     def _manga_trigger_update(self, uid):
+        if not self._is_admin(uid):
+            self.send(uid, '仅管理员可用。')
+            return
         if not self.state.claim_once('mg:update:global', ttl=300):
             self.send(uid, '⏳ 追更任务 5 分钟内已触发过，请稍后再试。')
             return
@@ -3007,10 +3098,16 @@ class AccountUI:
             self.send(uid, '❌ ' + self.esc(res.get('message') or '触发失败'))
 
     def _manga_add_target(self, uid, target):
+        if not self._is_admin(uid):
+            self.send(uid, '仅管理员可用。')
+            return
         res = manga_api_call('/manga/add', {'target': target}, timeout=20)
         self.send(uid, ('✅ ' if res.get('ok') else '❌ ') + self.esc(res.get('message') or ''))
 
     def _manga_mdex_search(self, uid, query):
+        if not self._is_admin(uid):
+            self.send(uid, '仅管理员可用。')
+            return
         self.send(uid, '🔍 正在 MangaDex 搜索 <b>%s</b>…' % self.esc(query))
         res = manga_api_call('/manga/search', {'query': query}, timeout=25)
         if not res.get('ok'):
@@ -3216,7 +3313,7 @@ class AccountUI:
              {'text': '⬅️ 返回', 'callback_data': 'mg:sub'}],
         ])
 
-    def _handle_manga_command(self, uid, raw_args):
+    def _handle_manga_command(self, uid, raw_args, msg=None):
         raw_args = str(raw_args or '').strip()
         if not raw_args:
             self.show_manga_menu(uid)
@@ -3245,9 +3342,11 @@ class AccountUI:
                 self.show_manga_sub_menu(uid)
             return
         if sub in ('bind', '绑定') and len(parts) >= 3:
+            self._delete_sensitive_message(uid, msg)
             self._manga_submit_bind(uid, parts[1], ' '.join(parts[2:]))
             return
         if len(parts) == 2:
+            self._delete_sensitive_message(uid, msg)
             self._manga_submit_signup(uid, parts[0], parts[1])
             return
         self.show_manga_menu(uid)
@@ -3288,15 +3387,24 @@ class AccountUI:
             self._manga_remove_subscription(uid, action.split(':', 2)[2])
             return True
         if action == 'mg:status':
+            if not self._is_admin(uid):
+                self.send(uid, '仅管理员可用。')
+                return True
             self._manga_show_status(uid)
             return True
         if action == 'mg:update':
+            if not self._is_admin(uid):
+                self.send(uid, '仅管理员可用。')
+                return True
             self._manga_trigger_update(uid)
             return True
         if action == 'mg:account_help':
             self.send(uid, '用法：/manga 打开菜单。注册：用户名 3–20 位（字母/数字/_.-），密码 6 位以上。')
             return True
         if action.startswith('mg:add:'):
+            if not self._is_admin(uid):
+                self.send(uid, '仅管理员可用。')
+                return True
             target = action[7:].strip()
             if not target:
                 self.send(uid, '❌ 无效的漫画 ID。')
@@ -3411,7 +3519,7 @@ class AccountUI:
             if isinstance(existing_flow, dict) and str(existing_flow.get('step') or '').startswith('manga_'):
                 self.clear(uid, tombstone=False)
             raw_args = raw.split(None,1)[1].strip() if len(raw.split(None,1))>1 else ''
-            self._handle_manga_command(uid, raw_args)
+            self._handle_manga_command(uid, raw_args, msg=msg)
             return True
         commands={'/signup','/login','/unbind','/解绑','/sub','/subscribe','/订阅','/download','/status','/bindstatus','/cancel','/services','/daily','/start','/help','/menu','/find','/sync','/health','/stats','/lastfm','/import','/歌单','/merge','/合并','/token','/apikey'}
         if cmd in ('/token','/apikey'):
@@ -3598,7 +3706,7 @@ class AccountUI:
                     try:
                         content = self._am_read_document_text(msg, doc)
                     except Exception as exc:
-                        self.send(uid, '❌ 读取 Cookie 文件失败：' + self._am_reason(exc))
+                        self.send(uid, '❌ 读取 Cookie 文件失败：' + self.esc(self._am_reason(exc)))
                         return True
                     if content:
                         self._am_refresh_cookie_content(uid, content)
@@ -4883,7 +4991,7 @@ class AccountUI:
             if not status.get('ready'):continue
             text='✅ <b>Navidrome 与 Plex 已绑定，点歌已解锁</b>\nNavidrome：'+self.esc(status['navi']['username'])+'\nPlex：'+self.esc(status['plex']['username'])+'\n\n'+self.esc(result.get('guide',''))
             sent=self.send(uid,text)
-            if sent.get('ok'):self.client.call(uid,'ack_event',event_id=event['id'])
+            if isinstance(sent, dict) and sent.get('ok'):self.client.call(uid,'ack_event',event_id=event['id'])
 
     def _format_admin_user_row(self, u):
         tg_id = u.get('tg_id') or ''
@@ -5538,9 +5646,10 @@ class AccountUI:
             lines.append('')
             for offset, it in enumerate(page_items):
                 idx = page * page_size + offset + 1
-                if it.get('platform') == 'album':
+                plat_low = str(it.get('platform') or '').strip().lower()
+                if plat_low == 'album':
                     kind = '📀'
-                elif it.get('platform') == 'apple_chart':
+                elif plat_low in ('apple_chart', 'applemusic-charts') or plat_low.startswith('applemusic-charts-'):
                     kind = '🏆'
                 elif it.get('artist_id'):
                     kind = '🎤'

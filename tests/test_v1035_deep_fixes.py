@@ -192,6 +192,7 @@ def test_p0_3_apple_chart_once_returns_string_playlist_id(tmp_path, monkeypatch)
 
     monkeypatch.setattr(mb, 'CHART_SUBS_FILE', tmp_path / 'chart-subs.json')
     monkeypatch.setattr(mb, 'SUB_OWNERS_FILE', tmp_path / 'sub-owners.json')
+    monkeypatch.setattr(mb, '_v1', lambda *a, **kw: (_ for _ in ()).throw(mb.MusicOpsError('404')))
     monkeypatch.setattr(mb, 'fetch_apple_chart_albums', lambda region, top: [
         {'artist': 'Taylor Swift', 'album': '1989'},
     ])

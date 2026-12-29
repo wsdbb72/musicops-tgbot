@@ -218,16 +218,20 @@ def _nav_playlist_ids(config, client, pid):
             return []
 
 
-def mirror_hot_plex(config, projection, chart_keys, preserve=True):
+def mirror_hot_plex(config, projection, chart_keys, preserve=True, active_count=None):
     """把活跃热歌榜镜像到 Plex 全部账号；本月内保留已上榜旧曲目。"""
     pin = _pin_module()
+    latest = [str(k) for k in (chart_keys or []) if k]
+    if active_count is not None and int(active_count) > 0 and not latest:
+        msg = 'projection missing: active_ids=%d but chart_keys empty; skip plex deletion' % int(active_count)
+        print('plex mirror ERROR %s' % msg)
+        return {'updated': 0, 'created': 0, 'unchanged': 0, 'errors': [msg]}
     try:
         _owner_token, tokens, _plex_db = pin.load_plex_config(config)
     except Exception as error:
         print('plex mirror warning: %s' % str(error)[:120])
         return {'updated': 0, 'created': 0, 'unchanged': 0, 'errors': [str(error)[:120]]}
     counts = {'updated': 0, 'created': 0, 'unchanged': 0, 'errors': []}
-    latest = [str(k) for k in (chart_keys or []) if k]
     canonical_title = PLEX_BASE_NAME
     for label, token in tokens:
         try:
@@ -256,16 +260,23 @@ def mirror_hot_plex(config, projection, chart_keys, preserve=True):
                     pin.plex_request(token, 'DELETE', '/playlists/' + str(item['ratingKey']))
                 counts['updated'] += 1
                 continue
-            for item in old_sources:
-                pin.plex_request(token, 'DELETE', '/playlists/' + str(item['ratingKey']))
-            rid = pin.plex_create_playlist(token, machine, canonical_title, keys)
             import urllib.parse
-            params = urllib.parse.urlencode({
-                'summary': pin.apply_presented_signature(''), 'summary.locked': '1'})
-            pin.plex_request(token, 'PUT', '/playlists/%s?%s' % (rid, params), timeout=20)
             if old_sources:
+                # 安全替换：先建临时歌单并确认全部分批追加成功，再删旧歌单并改回正式名。
+                tmp_title = '%s [tmp-%d]' % (canonical_title, int(time.time()))
+                rid = pin.plex_create_playlist(token, machine, tmp_title, keys)
+                for item in old_sources:
+                    pin.plex_request(token, 'DELETE', '/playlists/' + str(item['ratingKey']))
+                params = urllib.parse.urlencode({
+                    'title': canonical_title, 'title.locked': '1',
+                    'summary': pin.apply_presented_signature(''), 'summary.locked': '1'})
+                pin.plex_request(token, 'PUT', '/playlists/%s?%s' % (rid, params), timeout=20)
                 counts['updated'] += 1
             else:
+                rid = pin.plex_create_playlist(token, machine, canonical_title, keys)
+                params = urllib.parse.urlencode({
+                    'summary': pin.apply_presented_signature(''), 'summary.locked': '1'})
+                pin.plex_request(token, 'PUT', '/playlists/%s?%s' % (rid, params), timeout=20)
                 counts['created'] += 1
         except Exception as error:
             counts['errors'].append('%s: %s: %s' % (label, type(error).__name__, str(error)[:100]))
@@ -410,14 +421,18 @@ def main(argv=None):
     # 镜像活跃热歌榜到 Plex 全部账号（月度切换时先归档旧月副本）
     nav_tracks = (projection or {}).get('nav_tracks') or {}
     chart_keys = [str(nav_tracks.get(song_id) or '') for song_id in active_ids]
-    plex_result = mirror_hot_plex(config, projection, chart_keys, preserve=preserve)
+    plex_result = mirror_hot_plex(config, projection, chart_keys, preserve=preserve, active_count=len(active_ids))
 
     if switched:
-        entry = pin.chart_month_state(month_state, CHART_KEY)
-        entry['active_month'] = now_month
-        entry['month'] = now_month
-        month_state['active_month'] = now_month
-        pin.save_monthly_state(config, month_state)
+        if not plex_result.get('errors'):
+            entry = pin.chart_month_state(month_state, CHART_KEY)
+            entry['active_month'] = now_month
+            entry['month'] = now_month
+            month_state['active_month'] = now_month
+            pin.save_monthly_state(config, month_state)
+        else:
+            print('month switch deferred for %s: plex mirror had %d errors' % (
+                now_month, len(plex_result.get('errors') or [])))
     else:
         entry = pin.chart_month_state(month_state, CHART_KEY, now=time.time())
         month_state['active_month'] = now_month

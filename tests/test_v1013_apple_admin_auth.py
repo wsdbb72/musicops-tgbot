@@ -594,8 +594,8 @@ def test_bridge_saved_login_and_clear_credentials(monkeypatch):
     assert mb.start_apple_music_wrapper_login('user@example.com', 'pw', prefer_sms=False) == {'ok': True}
     assert mb.clear_apple_music_wrapper_credentials() == {'ok': True}
     assert calls == [
-        ('/api/applemusic/wrapper/login/start', {'use_saved': True}, None),
-        ('/api/applemusic/wrapper/login/start', {'use_saved': True}, None),
+        ('/api/applemusic/wrapper/login/start', {'use_saved': True, 'prefer_sms': True}, None),
+        ('/api/applemusic/wrapper/login/start', {'use_saved': True, 'prefer_sms': True}, None),
         ('/api/applemusic/wrapper/login/start',
          {'email': 'user@example.com', 'password': 'pw', 'prefer_sms': False}, None),
         ('/api/applemusic/wrapper/credentials', None, 'DELETE'),

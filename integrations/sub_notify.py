@@ -744,19 +744,10 @@ def _load_subscriptions_snapshot(state_dir: Path, musicops_subs: list[dict]) -> 
     return subs_by_id, job_id_to_sub
 
 
-def _fetch_all_live_root_jobs(
-    *,
-    musicops_url=None,
-    password_path=None,
-    limit: int = 100,
-    max_pages: int = 20,
-    getter=None,
-) -> list[dict]:
-    """沿 MusicOps GET /v1/jobs?roots=1&live=1 的 next 游标分页拉取全部在途与终态根任务。"""
-    fetch = getter or (lambda path: _musicops_get(path, musicops_url=musicops_url, password_path=password_path))
+def _fetch_jobs_paginated(base_query: str, fetch, *, max_pages: int = 20) -> list[dict]:
     all_jobs: list[dict] = []
     seen_cursors: set[str] = set()
-    path = f'/v1/jobs?roots=1&live=1&limit={int(limit)}'
+    path = f'/v1/jobs?{base_query}'
     for _ in range(max(1, int(max_pages))):
         page = fetch(path)
         if not isinstance(page, dict):
@@ -771,8 +762,39 @@ def _fetch_all_live_root_jobs(
         if nxt.startswith('/'):
             path = nxt
         else:
-            path = f'/v1/jobs?roots=1&live=1&limit={int(limit)}&cursor={urllib.parse.quote(nxt, safe="")}'
+            path = f'/v1/jobs?{base_query}&cursor={urllib.parse.quote(nxt, safe="")}'
     return all_jobs
+
+
+def _fetch_all_live_root_jobs(
+    *,
+    musicops_url=None,
+    password_path=None,
+    limit: int = 100,
+    max_pages: int = 20,
+    getter=None,
+    live_timeout: int = 8,
+) -> list[dict]:
+    """沿 MusicOps GET /v1/jobs?roots=1&live=1 的 next 游标分页拉取根任务；若 live 查询超时则降级为 /v1/jobs 分页。"""
+    lim = int(limit)
+    if getter is not None:
+        try:
+            return _fetch_jobs_paginated(f'roots=1&live=1&limit={lim}', getter, max_pages=max_pages)
+        except Exception as exc:
+            LOG.warning('拉取 /v1/jobs?roots=1&live=1 失败，降级为 /v1/jobs 分页: %s', exc)
+            return _fetch_jobs_paginated(f'limit={lim}', getter, max_pages=max_pages)
+
+    live_fetch = lambda path: _musicops_get(
+        path, musicops_url=musicops_url, password_path=password_path, timeout=live_timeout
+    )
+    fallback_fetch = lambda path: _musicops_get(
+        path, musicops_url=musicops_url, password_path=password_path, timeout=20
+    )
+    try:
+        return _fetch_jobs_paginated(f'roots=1&live=1&limit={lim}', live_fetch, max_pages=max_pages)
+    except Exception as exc:
+        LOG.warning('拉取 /v1/jobs?roots=1&live=1 超时或失败，降级为 /v1/jobs 游标分页: %s', exc)
+        return _fetch_jobs_paginated(f'limit={lim}', fallback_fetch, max_pages=max_pages)
 
 
 def check_and_notify(

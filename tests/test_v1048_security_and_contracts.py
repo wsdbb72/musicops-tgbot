@@ -105,6 +105,25 @@ def test_sub_notify_jobs_cursor_pagination_roots_live():
     capped = sn._fetch_all_live_root_jobs(getter=loop_get, limit=100, max_pages=3)
     assert len(capped) == 3 and len(loop_calls) == 3
 
+    # roots=1&live=1 超时时自动降级为 /v1/jobs?limit=100 游标分页
+    fb_paths = []
+
+    def fallback_get(path):
+        fb_paths.append(path)
+        if 'live=1' in path:
+            raise TimeoutError('timed out')
+        if 'cursor=' not in path:
+            return {'jobs': [{'job_id': 'fb-1'}], 'next': 'fb-c2'}
+        return {'jobs': [{'job_id': 'fb-2'}], 'next': ''}
+
+    fb_jobs = sn._fetch_all_live_root_jobs(getter=fallback_get, limit=100, max_pages=5)
+    assert [j['job_id'] for j in fb_jobs] == ['fb-1', 'fb-2']
+    assert fb_paths == [
+        '/v1/jobs?roots=1&live=1&limit=100',
+        '/v1/jobs?limit=100',
+        '/v1/jobs?limit=100&cursor=fb-c2',
+    ]
+
 
 def test_sub_notify_real_musicops_jobview_and_prefixes(tmp_path):
     now_ns = int(time.time() * 1e9)

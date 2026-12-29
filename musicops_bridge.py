@@ -4539,3 +4539,60 @@ def qobuz_direct_send_async(chat_id: int, track_id: str, title: str = '', artist
         _QDL_SEM.release()
         raise
     return {'ok': True, 'queued': True}
+
+
+def qobuz_settings_status(timeout: int = 15) -> dict:
+    """查询 MusicOps Qobuz 凭据配置状态（不含明文秘钥）。"""
+    return _v1('/v1/settings/streaming/qobuz', method='GET', timeout=timeout)
+
+
+def qobuz_settings_save(user_auth_token: str, user_id: str = '', enabled: bool = True, timeout: int = 20) -> dict:
+    """保存 Qobuz user_auth_token 到 MusicOps 加密 Vault（绝不记录明文）。"""
+    tok = str(user_auth_token or '').strip()
+    if not tok:
+        raise MusicOpsError('请提供有效的 Qobuz user_auth_token。')
+    payload = {'user_auth_token': tok, 'enabled': bool(enabled)}
+    uid = str(user_id or '').strip()
+    if uid:
+        payload['user_id'] = uid
+    return _v1('/v1/settings/streaming/qobuz', payload=payload, method='POST', timeout=timeout)
+
+
+def qobuz_settings_test(timeout: int = 25) -> dict:
+    """调用 MusicOps POST /v1/settings/streaming/qobuz/test 验证当前已保存凭据。"""
+    req = urllib.request.Request(
+        _resolve_base_url() + '/v1/settings/streaming/qobuz/test',
+        data=b'{}',
+        headers={
+            'Authorization': _auth(),
+            'Accept': 'application/json',
+            'Content-Type': 'application/json',
+        },
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode('utf-8', 'replace')
+            body = json.loads(raw) if raw.strip() else {}
+            if not isinstance(body, dict):
+                body = {}
+            body.setdefault('ok', True)
+            body.setdefault('http_status', int(getattr(resp, 'status', 200) or 200))
+            return body
+    except urllib.error.HTTPError as exc:
+        raw = ''
+        try:
+            raw = exc.read().decode('utf-8', 'replace')
+        except Exception:
+            raw = ''
+        try:
+            body = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            body = {'message': raw.strip()[:200]} if raw.strip() else {}
+        if not isinstance(body, dict):
+            body = {}
+        body['ok'] = False
+        body['http_status'] = int(getattr(exc, 'code', 0) or 0)
+        return body
+    except Exception as exc:
+        raise MusicOpsError(f'MusicOps 服务不可达：{type(exc).__name__}')

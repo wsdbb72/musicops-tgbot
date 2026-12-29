@@ -303,12 +303,27 @@ class ListeningStore:
         digest = hashlib.sha256(token.encode('utf-8')).hexdigest()
         # 鉴权主路径走只读连接，绝不与 Bot 写事务争抢 SQLite 写锁
         with self._open(self.account_db, readonly=True) as db:
-            row = db.execute(
-                'SELECT tg_id,user_id,last_used_at FROM api_tokens WHERE token_hash=?',
-                (digest,),
-            ).fetchone()
+            try:
+                row = db.execute(
+                    'SELECT tg_id,user_id,last_used_at,scopes FROM api_tokens WHERE token_hash=?',
+                    (digest,),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                row = db.execute(
+                    'SELECT tg_id,user_id,last_used_at FROM api_tokens WHERE token_hash=?',
+                    (digest,),
+                ).fetchone()
             if not row:
                 return None
+            row_dict = dict(row)
+            raw_scopes = row_dict.get('scopes')
+            if raw_scopes:
+                try:
+                    parsed_scopes = json.loads(raw_scopes) if isinstance(raw_scopes, str) else raw_scopes
+                    if isinstance(parsed_scopes, list) and 'listening:read' not in parsed_scopes:
+                        return None
+                except Exception:
+                    pass
             acct = db.execute(
                 'SELECT nav_id,plex_id,nav_username,plex_username FROM accounts WHERE tg_id=?',
                 (row['tg_id'],),
@@ -353,7 +368,7 @@ class ListeningStore:
                     try:
                         wdb.execute('PRAGMA busy_timeout=500')
                         with wdb:
-                            wdb.execute('UPDATE api_tokens SET last_used_at=? WHERE tg_id=?', (now, tg_id))
+                            wdb.execute('UPDATE api_tokens SET last_used_at=? WHERE token_hash=?', (now, digest))
                     finally:
                         wdb.close()
                 except sqlite3.Error:

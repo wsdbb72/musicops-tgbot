@@ -365,9 +365,30 @@ class AccountService:
                 attempts INTEGER DEFAULT 0, next_at REAL DEFAULT 0, created_at REAL DEFAULT 0,
                 UNIQUE(tg_id,kind));
               CREATE TABLE IF NOT EXISTS api_tokens (
-                tg_id INTEGER PRIMARY KEY, user_id TEXT UNIQUE, token_hash TEXT UNIQUE,
-                token_prefix TEXT, created_at REAL, last_used_at REAL);
+                tg_id INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'listening',
+                user_id TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL,
+                token_prefix TEXT, scopes TEXT NOT NULL DEFAULT '["listening:read"]',
+                created_at REAL, last_used_at REAL,
+                PRIMARY KEY (tg_id, kind));
+              CREATE TABLE IF NOT EXISTS user_prefs (
+                tg_id INTEGER PRIMARY KEY, sub_notify_enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at REAL);
             ''')
+            token_cols = {r[1] for r in db.execute('PRAGMA table_info(api_tokens)')}
+            if 'kind' not in token_cols or 'scopes' not in token_cols:
+                db.executescript('''
+                  CREATE TABLE IF NOT EXISTS api_tokens_v2 (
+                    tg_id INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'listening',
+                    user_id TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL,
+                    token_prefix TEXT, scopes TEXT NOT NULL DEFAULT '["listening:read"]',
+                    created_at REAL, last_used_at REAL,
+                    PRIMARY KEY (tg_id, kind));
+                  INSERT OR IGNORE INTO api_tokens_v2(tg_id,kind,user_id,token_hash,token_prefix,scopes,created_at,last_used_at)
+                    SELECT tg_id,'listening',user_id,token_hash,token_prefix,'["listening:read"]',created_at,last_used_at FROM api_tokens;
+                  DROP TABLE api_tokens;
+                  ALTER TABLE api_tokens_v2 RENAME TO api_tokens;
+                ''')
+            db.execute('CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id ON api_tokens(user_id)')
             pin_cols = {r[1] for r in db.execute('PRAGMA table_info(pins)')}
             if 'checked_at' not in pin_cols:
                 db.execute('ALTER TABLE pins ADD COLUMN checked_at REAL DEFAULT 0')
@@ -724,55 +745,233 @@ class AccountService:
     def pin_url(self, pin):
         return 'https://app.plex.tv/auth#?' + urllib.parse.urlencode({'clientID': pin['client'], 'code': pin['code'], 'context[device][product]': 'MusicOps Telegram', 'forwardUrl': 'https://t.me/' + self.config.get('bot_username', 'your_musicops_bot')})
 
-    # ── 个人只读统计 API Token（仅保存 SHA-256 摘要） ──────────────────
+    # ── 个人 API Token（仅保存 SHA-256 摘要，支持只读统计与播放器订阅两类令牌） ──
+    TOKEN_KIND_SCOPES = {
+        'listening': ['listening:read'],
+        'player': ['track_requests:read', 'track_requests:write'],
+    }
+
+    @classmethod
+    def _normalize_token_kind(cls, kind):
+        raw = str(kind or 'listening').strip().lower()
+        if raw in ('player', 'track_requests', 'sub', 'subscribe'):
+            return 'player'
+        return 'listening'
+
+    @staticmethod
+    def _parse_token_scopes(raw, kind='listening'):
+        if isinstance(raw, list):
+            return [str(s).strip() for s in raw if str(s).strip()]
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    cleaned = [str(s).strip() for s in parsed if str(s).strip()]
+                    if cleaned:
+                        return cleaned
+            except Exception:
+                pass
+        return list(AccountService.TOKEN_KIND_SCOPES.get(kind, ['listening:read']))
+
+    def _public_api_base_url(self, kind='listening'):
+        keys = (
+            ('player_api_public_url', 'musicops_public_url', 'open_api_public_url', 'listening_api_public_url')
+            if kind == 'player'
+            else ('listening_api_public_url', 'open_api_public_url', 'musicops_public_url')
+        )
+        for key in keys:
+            val = str(self.config.get(key) or '').strip().rstrip('/')
+            if val.startswith(('https://', 'http://')):
+                return val
+        img_base = str(self.config.get('public_image_base') or '').strip()
+        if img_base.startswith(('https://', 'http://')):
+            parsed = urllib.parse.urlsplit(img_base)
+            if parsed.scheme and parsed.netloc:
+                return f'{parsed.scheme}://{parsed.netloc}'
+        return ''
+
+    def _musicops_token_endpoint_config(self):
+        base = str(self.config.get('musicops_url') or os.environ.get('MUSICOPS_URL', '') or '').strip().rstrip('/')
+        pw_file = str(self.config.get('musicops_password_file') or os.environ.get('MUSICOPS_PASSWORD_FILE', '') or '').strip()
+        token_env = str(self.config.get('musicops_token') or os.environ.get('MUSICOPS_TOKEN', '') or '').strip()
+        if not base and not pw_file and not token_env:
+            return '', ''
+        if not base:
+            base = 'http://127.0.0.1:8080'
+        secret = token_env
+        if not secret and pw_file and Path(pw_file).is_file():
+            try:
+                secret = Path(pw_file).read_text(encoding='utf-8').strip()
+            except OSError:
+                secret = ''
+        if not secret:
+            default_pw = Path('/opt/stack/musicops/config/web-password')
+            if default_pw.is_file():
+                try:
+                    secret = default_pw.read_text(encoding='utf-8').strip()
+                except OSError:
+                    secret = ''
+        return base, secret
+
+    def _musicops_issue_token(self, user_id, username, display_name, scopes, rotate=False):
+        base, secret = self._musicops_token_endpoint_config()
+        if not base or not secret:
+            return None
+        import base64 as _b64
+        auth = 'Basic ' + _b64.b64encode(('musicops:' + secret).encode('utf-8')).decode('ascii')
+        payload = json.dumps({
+            'user_id': user_id,
+            'username': username or '',
+            'display_name': display_name or username or '',
+            'rotate': bool(rotate),
+            'scopes': list(scopes),
+        }, ensure_ascii=False).encode('utf-8')
+        req = urllib.request.Request(
+            base + '/v1/open/listening/tokens',
+            data=payload,
+            headers={'Authorization': auth, 'Content-Type': 'application/json', 'Accept': 'application/json'},
+            method='POST',
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                body = json.loads(resp.read().decode('utf-8', 'replace'))
+                if isinstance(body, dict) and body.get('ok') and str(body.get('token') or '').startswith('mops_'):
+                    return str(body['token']).strip()
+        except Exception as exc:
+            LOG.warning('Sync player token to MusicOps deferred: %s', type(exc).__name__)
+        return None
+
+    def _musicops_revoke_token(self, user_id, slot=''):
+        base, secret = self._musicops_token_endpoint_config()
+        if not base or not secret or not user_id:
+            return
+        import base64 as _b64
+        auth = 'Basic ' + _b64.b64encode(('musicops:' + secret).encode('utf-8')).decode('ascii')
+        path = '/v1/open/listening/tokens/' + urllib.parse.quote(str(user_id), safe='')
+        if slot:
+            path += '?' + urllib.parse.urlencode({'slot': slot})
+        req = urllib.request.Request(
+            base + path,
+            headers={'Authorization': auth, 'Accept': 'application/json'},
+            method='DELETE',
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10):
+                pass
+        except Exception as exc:
+            LOG.warning('Revoke token on MusicOps deferred: %s', type(exc).__name__)
+
     @staticmethod
     def _personal_token_hash(token):
         return hashlib.sha256(token.encode('utf-8')).hexdigest()
 
-    def personal_token_info(self, tg_id):
+    def personal_token_info(self, tg_id, kind='listening'):
+        norm_kind = self._normalize_token_kind(kind)
+        default_scopes = list(self.TOKEN_KIND_SCOPES[norm_kind])
+        service_url = self._public_api_base_url(norm_kind)
         with self.db() as db:
             row = db.execute(
-                'SELECT token_prefix, created_at, last_used_at FROM api_tokens WHERE tg_id=?', (tg_id,)
+                'SELECT token_prefix, scopes, created_at, last_used_at FROM api_tokens WHERE tg_id=? AND kind=?',
+                (tg_id, norm_kind),
             ).fetchone()
         if not row:
-            return {'configured': False, 'token_prefix': '', 'created_at': None, 'last_used_at': None}
+            return {
+                'configured': False,
+                'kind': norm_kind,
+                'scopes': default_scopes,
+                'service_url': service_url,
+                'token_prefix': '',
+                'created_at': None,
+                'last_used_at': None,
+            }
         return {
             'configured': True,
+            'kind': norm_kind,
+            'scopes': self._parse_token_scopes(row['scopes'], norm_kind),
+            'service_url': service_url,
             'token_prefix': row['token_prefix'] or '',
             'created_at': row['created_at'],
             'last_used_at': row['last_used_at'],
         }
 
-    def issue_personal_token(self, tg_id, rotate=False):
+    def issue_personal_token(self, tg_id, rotate=False, kind='listening'):
+        norm_kind = self._normalize_token_kind(kind)
+        scopes = list(self.TOKEN_KIND_SCOPES[norm_kind])
         row = self.row(tg_id)
         user_id = str(row.get('nav_id') or '').strip()
         plex_id = str(row.get('plex_id') or '').strip()
         if not user_id and not plex_id:
-            raise AccountError('binding_required', '请先绑定音乐账号，再获取统计 API 令牌。')
+            raise AccountError('binding_required', '请先绑定音乐账号，再获取个人 API 令牌。')
         user_id = user_id or ('plex_' + plex_id)
-        token = 'mops_' + secrets.token_urlsafe(32)
+        username = str(row.get('nav_username') or row.get('plex_username') or '').strip()
+
+        with self.db() as db:
+            existing = db.execute(
+                'SELECT token_hash FROM api_tokens WHERE tg_id=? AND kind=?', (tg_id, norm_kind)
+            ).fetchone()
+        if existing and not rotate:
+            raise AccountError('token_exists', '已有同类型 API 令牌，请重新生成或吊销。')
+
+        token = ''
+        if norm_kind == 'player':
+            # 同步签发到 MusicOps 共享令牌库（若已配置且可达），保证 MusicOps 1.1.35 直接鉴权
+            synced = self._musicops_issue_token(
+                user_id, username, username, scopes, rotate=bool(rotate or existing)
+            )
+            if synced:
+                token = synced
+        if not token:
+            token = 'mops_' + secrets.token_urlsafe(32)
         digest = self._personal_token_hash(token)
         prefix = token[:10] + '…'
+        scopes_json = json.dumps(scopes, ensure_ascii=False)
         now = time.time()
 
         def _issue(db):
-            existing = db.execute('SELECT token_hash FROM api_tokens WHERE tg_id=?', (tg_id,)).fetchone()
-            if existing and not rotate:
-                raise AccountError('token_exists', '已有统计 API 令牌，请重新生成或吊销。')
+            cur = db.execute(
+                'SELECT token_hash FROM api_tokens WHERE tg_id=? AND kind=?', (tg_id, norm_kind)
+            ).fetchone()
+            if cur and not rotate:
+                raise AccountError('token_exists', '已有同类型 API 令牌，请重新生成或吊销。')
             db.execute(
-                'INSERT OR REPLACE INTO api_tokens(tg_id,user_id,token_hash,token_prefix,created_at,last_used_at) VALUES (?,?,?,?,?,NULL)',
-                (tg_id, user_id, digest, prefix, now),
+                'INSERT OR REPLACE INTO api_tokens(tg_id,kind,user_id,token_hash,token_prefix,scopes,created_at,last_used_at) VALUES (?,?,?,?,?,?,?,NULL)',
+                (tg_id, norm_kind, user_id, digest, prefix, scopes_json, now),
             )
-            return bool(existing)
+            return bool(cur)
 
         rotated = self._write(_issue)
-        return {'ok': True, 'token': token, 'rotated': rotated, 'prefix': prefix}
+        return {
+            'ok': True,
+            'token': token,
+            'rotated': rotated,
+            'prefix': prefix,
+            'kind': norm_kind,
+            'scopes': scopes,
+            'service_url': self._public_api_base_url(norm_kind),
+        }
 
-    def revoke_personal_token(self, tg_id):
-        revoked = self._write(lambda db: db.execute('DELETE FROM api_tokens WHERE tg_id=?', (tg_id,)).rowcount > 0)
-        return {'ok': True, 'revoked': revoked}
+    def revoke_personal_token(self, tg_id, kind='listening'):
+        raw_kind = str(kind or 'listening').strip().lower()
+        if raw_kind == 'all':
+            with self.db() as db:
+                rows = db.execute('SELECT DISTINCT user_id FROM api_tokens WHERE tg_id=?', (tg_id,)).fetchall()
+            revoked = self._write(lambda db: db.execute('DELETE FROM api_tokens WHERE tg_id=?', (tg_id,)).rowcount > 0)
+            for r in rows:
+                self._musicops_revoke_token(r['user_id'], slot='')
+            return {'ok': True, 'revoked': revoked, 'kind': 'all'}
+        norm_kind = self._normalize_token_kind(raw_kind)
+        with self.db() as db:
+            row = db.execute(
+                'SELECT user_id FROM api_tokens WHERE tg_id=? AND kind=?', (tg_id, norm_kind)
+            ).fetchone()
+        revoked = self._write(
+            lambda db: db.execute('DELETE FROM api_tokens WHERE tg_id=? AND kind=?', (tg_id, norm_kind)).rowcount > 0
+        )
+        if row and norm_kind == 'player':
+            self._musicops_revoke_token(row['user_id'], slot='track_requests')
+        return {'ok': True, 'revoked': revoked, 'kind': norm_kind}
 
-    def authenticate_personal_token(self, token):
+    def authenticate_personal_token(self, token, required_scope=None):
         token = str(token or '').strip()
         if not token.startswith('mops_') or len(token) < 40:
             return None
@@ -780,7 +979,9 @@ class AccountService:
         now = time.time()
 
         def _auth(db):
-            row = db.execute('SELECT tg_id, user_id FROM api_tokens WHERE token_hash=?', (digest,)).fetchone()
+            row = db.execute(
+                'SELECT tg_id, kind, user_id, scopes FROM api_tokens WHERE token_hash=?', (digest,)
+            ).fetchone()
             if not row:
                 return None
             acct = db.execute(
@@ -799,15 +1000,40 @@ class AccountService:
                 allowed_uids.add('plex_' + plex_id)
             if not token_uid or token_uid not in allowed_uids:
                 return None
-            db.execute('UPDATE api_tokens SET last_used_at=? WHERE tg_id=?', (now, row['tg_id']))
+            kind = str(row['kind'] or 'listening')
+            scopes = self._parse_token_scopes(row['scopes'], kind)
+            if required_scope and required_scope not in scopes:
+                return None
+            db.execute('UPDATE api_tokens SET last_used_at=? WHERE token_hash=?', (now, digest))
             return {
                 'tg_id': row['tg_id'],
                 'user_id': row['user_id'],
+                'kind': kind,
+                'scopes': scopes,
                 'username': acct['nav_username'] or acct['plex_username'] or '',
                 'display_name': acct['nav_username'] or acct['plex_username'] or '',
             }
 
         return self._write(_auth)
+
+    # ── 用户通知开关（订阅入库完成通知，默认开启） ────────────────────
+    def get_sub_notify_enabled(self, tg_id):
+        with self.db() as db:
+            row = db.execute('SELECT sub_notify_enabled FROM user_prefs WHERE tg_id=?', (tg_id,)).fetchone()
+        if row is None:
+            return True
+        return bool(int(row['sub_notify_enabled']))
+
+    def set_sub_notify_enabled(self, tg_id, enabled):
+        val = 1 if enabled else 0
+        now = time.time()
+        self._write(
+            lambda db: db.execute(
+                'INSERT OR REPLACE INTO user_prefs(tg_id, sub_notify_enabled, updated_at) VALUES (?, ?, ?)',
+                (tg_id, val, now),
+            )
+        )
+        return {'sub_notify_enabled': bool(val)}
 
     def unbind(self, tg_id, target='all'):
         target = str(target or 'all').strip().lower()
@@ -856,6 +1082,10 @@ class AccountService:
                     db.execute('DELETE FROM api_tokens WHERE user_id=?', ('plex_' + str(old_plex_id),))
                 db.execute("DELETE FROM events WHERE tg_id=? AND kind IN ('binding_complete','plex_authorized')", (tg_id,))
             self._write(_op)
+            if target in ('navi', 'all') and old_nav_id:
+                self._musicops_revoke_token(str(old_nav_id), slot='')
+            if target in ('plex', 'all') and old_plex_id:
+                self._musicops_revoke_token('plex_' + str(old_plex_id), slot='')
 
         if old_nav_id:
             with self.integration_lock() as held:
@@ -900,7 +1130,8 @@ class AccountService:
                 'plex': {'bound': plex_ok, 'username': row.get('plex_username'), 'email': row.get('plex_email')},
                 'ready': bool(nav_ok and plex_ok and row.get('pair_state') != 'conflict'),
                 'pair_pending': bool(nav_ok and plex_ok and row.get('pair_state') != 'linked'),
-                'pair_error': row.get('pair_error'), 'daily_time': '北京时间每天 06:00'}
+                'pair_error': row.get('pair_error'), 'daily_time': '北京时间每天 06:00',
+                'sub_notify_enabled': self.get_sub_notify_enabled(tg_id)}
 
     @staticmethod
     def _enqueue_event(db, tg_id, kind):
@@ -1106,13 +1337,21 @@ class AccountService:
                     raise AccountError('binding_required', '两端绑定完成后可查看服务指南，请先 /login。')
                 return {'guide': self.config.get('service_guide', '')}
             if action == 'token_info':
-                return self.personal_token_info(tg_id)
+                return self.personal_token_info(tg_id, kind=data.get('kind', 'listening'))
             if action == 'token_issue':
-                return self.issue_personal_token(tg_id, rotate=False)
+                return self.issue_personal_token(tg_id, rotate=False, kind=data.get('kind', 'listening'))
             if action == 'token_rotate':
-                return self.issue_personal_token(tg_id, rotate=True)
+                return self.issue_personal_token(tg_id, rotate=True, kind=data.get('kind', 'listening'))
             if action == 'token_revoke':
-                return self.revoke_personal_token(tg_id)
+                return self.revoke_personal_token(tg_id, kind=data.get('kind', 'listening'))
+            if action == 'sub_notify_status':
+                return {'sub_notify_enabled': self.get_sub_notify_enabled(tg_id)}
+            if action == 'sub_notify_toggle':
+                if 'enabled' in data and data.get('enabled') is not None:
+                    nxt = bool(data.get('enabled'))
+                else:
+                    nxt = not self.get_sub_notify_enabled(tg_id)
+                return self.set_sub_notify_enabled(tg_id, nxt)
         raise AccountError('unknown_action', '无法识别该操作，请 /help 查看。')
 
     def _check_pending_pin_unlocked(self, tg_id):

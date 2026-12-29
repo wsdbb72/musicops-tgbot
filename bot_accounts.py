@@ -1162,26 +1162,30 @@ class AccountUI:
                 rows.append([{'text':'⬇️ 无损直下','callback_data':'acct:sub:direct_dl'},{'text':'🔄 歌单同步','callback_data':'acct:sync'}])
                 rows.append([{'text':'🎵 每日推荐','callback_data':'acct:daily'},{'text':'📊 收听统计','callback_data':'acct:stats'}])
                 rows.append([{'text':'🎵 Last.fm','callback_data':'acct:lastfm:status'},{'text':'🔑 API 令牌','callback_data':'acct:token'}])
-                rows.append([{'text':'🌐 服务指南','callback_data':'acct:services'},{'text':'🔄 刷新状态','callback_data':'acct:status'}])
+                notify_on = status.get('sub_notify_enabled', True)
+                rows.append([{'text':'🔔 入库通知：开' if notify_on else '🔕 入库通知：关','callback_data':'acct:notify:toggle'},{'text':'🌐 服务指南','callback_data':'acct:services'}])
+                rows.append([{'text':'🔄 刷新状态','callback_data':'acct:status'}])
             else:
+                notify_on = status.get('sub_notify_enabled', True)
                 if n.get('bound'):
                     rows.append([{'text':'📡 入库与订阅','callback_data':'acct:sub:list'},{'text':'🎵 每日推荐','callback_data':'acct:daily'}])
                     rows.append([{'text':'🎵 Last.fm','callback_data':'acct:lastfm:status'},{'text':'🔑 API 令牌','callback_data':'acct:token'}])
+                    rows.append([{'text':'🔔 入库通知：开' if notify_on else '🔕 入库通知：关','callback_data':'acct:notify:toggle'}])
                 elif p.get('bound'):
-                    rows.append([{'text':'🔑 API 令牌','callback_data':'acct:token'}])
+                    rows.append([{'text':'🔑 API 令牌','callback_data':'acct:token'},{'text':'🔔 入库通知：开' if notify_on else '🔕 入库通知：关','callback_data':'acct:notify:toggle'}])
                 rows.append([{'text':'🔄 刷新状态','callback_data':'acct:status'}])
             unbind_row=[]
             if n.get('bound'):unbind_row.append({'text':'🔓 解绑 Navi','callback_data':'acct:unbind_ask:navi'})
             if p.get('bound'):unbind_row.append({'text':'🔓 解绑 Plex','callback_data':'acct:unbind_ask:plex'})
             if unbind_row:rows.append(unbind_row)
             if is_admin:
-                rows.append([{'text':'🎧 网易云登录','callback_data':'acct:ncmauth:status'}])
+                rows.append([{'text':'🎧 网易云登录','callback_data':'acct:ncmauth:status'},{'text':'🎼 Qobuz 登录','callback_data':'acct:qobuzauth:status'}])
             return rows
         rows = [[{'text':'注册 Navidrome','callback_data':'acct:signup'}, {'text':'登录 Navidrome','callback_data':'acct:navi'}],
                 [{'text':'绑定 Plex','callback_data':'acct:plex'}],
                 [{'text':'绑定状态','callback_data':'acct:status'}, {'text':'服务指南','callback_data':'acct:services'}]]
         if is_admin:
-            rows.append([{'text':'🎧 网易云登录','callback_data':'acct:ncmauth:status'}])
+            rows.append([{'text':'🎧 网易云登录','callback_data':'acct:ncmauth:status'},{'text':'🎼 Qobuz 登录','callback_data':'acct:qobuzauth:status'}])
         return rows
     def private_link(self, chat_id):
         self.send(chat_id, '请私聊我完成操作。',
@@ -1189,19 +1193,26 @@ class AccountUI:
     def error(self, chat_id, result):
         self.send(chat_id, self.esc(_friendly_error_text(result)), keyboard=[[{'text':'查看账号状态','callback_data':'acct:status'}]])
 
-    # ── 个人只读统计 API 令牌（/token，别名 /apikey） ─────────────────────
+    # ── 个人 API 令牌（/token，别名 /apikey；支持只读统计令牌与播放器订阅令牌） ──
     _TOKEN_BUTTONS = [
         [{'text': '🔄 重新生成（旧令牌立即作废）', 'callback_data': 'acct:token:rotate'}],
         [{'text': '🗑️ 吊销令牌', 'callback_data': 'acct:token:revoke'}],
+        [{'text': '🎵 播放器订阅令牌', 'callback_data': 'acct:token:player'}],
+        [{'text': '返回账号状态', 'callback_data': 'acct:status'}],
+    ]
+    _PLAYER_TOKEN_BUTTONS = [
+        [{'text': '🔄 重新生成（旧令牌立即作废）', 'callback_data': 'acct:token:player:rotate'}],
+        [{'text': '🗑️ 吊销令牌', 'callback_data': 'acct:token:player:revoke'}],
+        [{'text': '📊 只读统计令牌', 'callback_data': 'acct:token'}],
         [{'text': '返回账号状态', 'callback_data': 'acct:status'}],
     ]
 
-    def _token_buttons(self, token=None):
+    def _token_buttons(self, token=None, kind='listening'):
         """签发/重新生成的消息额外提供一键复制按钮；状态查看与群聊不出现明文按钮。"""
         rows = []
         if token:
             rows.append([{'text': '📋 复制令牌', 'copy_text': {'text': str(token)}}])
-        rows.extend(self._TOKEN_BUTTONS)
+        rows.extend(self._PLAYER_TOKEN_BUTTONS if kind == 'player' else self._TOKEN_BUTTONS)
         return rows
 
     def _token_require_bound(self, uid):
@@ -1210,7 +1221,58 @@ class AccountUI:
         plex = (status.get('plex') or {}).get('bound')
         return bool(navi or plex), status
 
-    def render_token(self, uid):
+    def _render_player_token(self, uid):
+        bound, status = self._token_require_bound(uid)
+        if isinstance(status, dict) and status.get('ok') is False:
+            self.error(uid, status)
+            return
+        if not bound:
+            self.send(uid, '请先绑定音乐账号，再获取播放器订阅令牌。',
+                      keyboard=[[{'text': '查看绑定状态', 'callback_data': 'acct:status'}]])
+            return
+        info = self.client.call(uid, 'token_info', kind='player')
+        if info.get('ok') is False:
+            if info.get('code') == 'binding_required':
+                self.send(uid, '请先绑定音乐账号，再获取播放器订阅令牌。')
+            else:
+                self.error(uid, info)
+            return
+        service_url = str(info.get('service_url') or '').strip()
+        url_line = f'服务地址：<code>{self.esc(service_url)}</code>\n' if service_url else ''
+        if not info.get('configured'):
+            self.send(
+                uid,
+                '🎵 <b>播放器订阅令牌</b>\n'
+                f'{url_line}'
+                '权限范围：提交本人单曲入库请求、查询本人请求状态（<code>track_requests:read</code>、<code>track_requests:write</code>）。\n'
+                '适用于澄听等第三方播放器一键订阅与歌单补缺；不开放管理接口，解绑音乐账号时自动吊销。\n\n'
+                '点击下方按钮确认签发：',
+                keyboard=[
+                    [{'text': '✅ 确认签发播放器订阅令牌', 'callback_data': 'acct:token:player:issue'}],
+                    [{'text': '📊 只读统计令牌', 'callback_data': 'acct:token'}],
+                    [{'text': '返回账号状态', 'callback_data': 'acct:status'}],
+                ],
+            )
+            return
+        created = info.get('created_at')
+        used = info.get('last_used_at')
+        created_txt = time.strftime('%Y-%m-%d %H:%M', time.localtime(float(created))) if created else '未知'
+        used_txt = time.strftime('%Y-%m-%d %H:%M', time.localtime(float(used))) if used else '未使用'
+        self.send(
+            uid,
+            '🎵 <b>播放器订阅令牌</b>\n'
+            f'{url_line}'
+            f'前缀：<code>{self.esc(info.get("token_prefix") or "")}</code>\n'
+            f'权限：<code>track_requests:read</code> · <code>track_requests:write</code>\n'
+            f'创建：{created_txt} · 最近：{used_txt}\n'
+            '遗忘请点下方重新生成，解绑音乐账号自动失效。',
+            keyboard=self._token_buttons(kind='player'),
+        )
+
+    def render_token(self, uid, kind='listening'):
+        if str(kind or 'listening').strip().lower() in ('player', 'track_requests', 'sub'):
+            self._render_player_token(uid)
+            return
         bound, status = self._token_require_bound(uid)
         if isinstance(status, dict) and status.get('ok') is False:
             self.error(uid, status)
@@ -1233,25 +1295,26 @@ class AccountUI:
                 return
             token = str(result['token']).strip()
             self.send(uid,
-                      '🔑 <b>统计 API 令牌已生成</b>\n'
+                      '📊 <b>只读统计 API 令牌已生成</b>\n'
                       f'<code>{self.esc(token)}</code>\n'
-                      '仅本次显示明文，只读本人统计，解绑自动失效。',
-                      keyboard=self._token_buttons(token))
+                      '仅本次显示明文，只读本人统计，解绑自动失效。\n'
+                      '如需澄听等播放器一键订阅/补缺，请点下方「🎵 播放器订阅令牌」。',
+                      keyboard=self._token_buttons(token, kind='listening'))
             return
         created = info.get('created_at')
         used = info.get('last_used_at')
         created_txt = time.strftime('%Y-%m-%d %H:%M', time.localtime(float(created))) if created else '未知'
         used_txt = time.strftime('%Y-%m-%d %H:%M', time.localtime(float(used))) if used else '未使用'
         self.send(uid,
-                  '🔑 <b>统计 API 令牌</b>\n'
+                  '📊 <b>只读统计 API 令牌</b>\n'
                   f'前缀：<code>{self.esc(info.get("token_prefix") or "")}</code>\n'
                   f'创建：{created_txt} · 最近：{used_txt}\n'
-                  '遗忘请点下方重新生成。',
-                  keyboard=self._token_buttons())
+                  '遗忘请点下方重新生成；如需播放器单曲订阅令牌请点下方切换。',
+                  keyboard=self._token_buttons(kind='listening'))
 
     def handle_token_callback(self, uid, action, keyboard=None):
         if action == 'acct:token':
-            self.render_token(uid)
+            self.render_token(uid, kind='listening')
             return True
         if action == 'acct:token:rotate':
             self._delete_sensitive_message(uid, keyboard)
@@ -1263,7 +1326,7 @@ class AccountUI:
             self.send(uid,
                       '🔄 <b>已重新生成个人统计 API 令牌</b>，旧令牌立即作废。\n'
                       f'<code>{self.esc(token)}</code>\n\n仅本次显示明文，请妥善保存。',
-                      keyboard=self._token_buttons(token))
+                      keyboard=self._token_buttons(token, kind='listening'))
             return True
         if action == 'acct:token:revoke':
             self._delete_sensitive_message(uid, keyboard)
@@ -1272,7 +1335,66 @@ class AccountUI:
                 self.error(uid, result)
                 return True
             self.send(uid, '🗑️ 已吊销个人统计 API 令牌。如需继续使用，请重新获取。',
-                      keyboard=[[{'text': '🔑 重新获取令牌', 'callback_data': 'acct:token'}]])
+                      keyboard=[
+                          [{'text': '🔑 重新获取统计令牌', 'callback_data': 'acct:token'}],
+                          [{'text': '🎵 播放器订阅令牌', 'callback_data': 'acct:token:player'}],
+                      ])
+            return True
+        if action == 'acct:token:player':
+            self.render_token(uid, kind='player')
+            return True
+        if action in ('acct:token:player:issue', 'acct:token:player:rotate'):
+            is_rotate = action.endswith(':rotate')
+            if is_rotate:
+                self._delete_sensitive_message(uid, keyboard)
+            bound, status = self._token_require_bound(uid)
+            if isinstance(status, dict) and status.get('ok') is False:
+                self.error(uid, status)
+                return True
+            if not bound:
+                self.send(uid, '请先绑定音乐账号，再获取播放器订阅令牌。',
+                          keyboard=[[{'text': '查看绑定状态', 'callback_data': 'acct:status'}]])
+                return True
+            op = 'token_rotate' if is_rotate else 'token_issue'
+            result = self.client.call(uid, op, kind='player')
+            if not result.get('ok') or not result.get('token'):
+                if not is_rotate and result.get('code') == 'token_exists':
+                    self._render_player_token(uid)
+                    return True
+                self.error(uid, result)
+                return True
+            token = str(result['token']).strip()
+            service_url = str(result.get('service_url') or '').strip()
+            url_line = f'服务地址：<code>{self.esc(service_url)}</code>\n' if service_url else ''
+            heading = (
+                '🔄 <b>已重新生成播放器订阅令牌</b>，旧令牌立即作废。\n'
+                if is_rotate
+                else '🎵 <b>播放器订阅令牌已生成</b>\n'
+            )
+            self.send(
+                uid,
+                heading
+                + url_line
+                + f'<code>{self.esc(token)}</code>\n'
+                + '权限：<code>track_requests:read</code> · <code>track_requests:write</code>\n'
+                + '仅本次显示明文，请复制到播放器保存；解绑音乐账号自动失效。',
+                keyboard=self._token_buttons(token, kind='player'),
+            )
+            return True
+        if action == 'acct:token:player:revoke':
+            self._delete_sensitive_message(uid, keyboard)
+            result = self.client.call(uid, 'token_revoke', kind='player')
+            if result.get('ok') is False:
+                self.error(uid, result)
+                return True
+            self.send(
+                uid,
+                '🗑️ 已吊销播放器订阅令牌。如需继续使用，请重新签发。',
+                keyboard=[
+                    [{'text': '🎵 重新签发播放器订阅令牌', 'callback_data': 'acct:token:player'}],
+                    [{'text': '📊 只读统计令牌', 'callback_data': 'acct:token'}],
+                ],
+            )
             return True
         return False
 
@@ -2641,6 +2763,142 @@ class AccountUI:
         self.send(uid, '该按钮已失效，请重新 /ncm_auth。')
         return True
 
+    # ── Qobuz 管理员快捷登录与巡检校验（/qobuz_auth） ───────────────────
+    _QOBUZ_BUTTONS = [
+        [{'text': '🔑 更新 Qobuz Token', 'callback_data': 'acct:qobuzauth:paste'}],
+        [
+            {'text': '📊 立即检测', 'callback_data': 'acct:qobuzauth:test'},
+            {'text': '❌ 取消', 'callback_data': 'acct:qobuzauth:cancel'},
+        ],
+    ]
+
+    def _qobuz_has_flow(self, uid):
+        flow = self.state.get('flow:' + str(uid), allow_expired=True)
+        return isinstance(flow, dict) and flow.get('step') == 'qobuz_token'
+
+    def _qobuz_begin_token_input(self, uid):
+        self.flow(uid, 'qobuz_token', until=time.time() + 300)
+        self.send(
+            uid,
+            '🎼 <b>请粘贴 Qobuz user_auth_token</b>\n'
+            '可直接粘贴 <code>user_auth_token</code>（或 <code>user_auth_token user_id</code>）。\n'
+            '收到后会立即撤回你的消息，绝不记录明文，并自动保存校验。\n'
+            '（5 分钟内有效，发送 /cancel 取消）',
+            keyboard=[[{'text': '❌ 取消', 'callback_data': 'acct:qobuzauth:cancel'}]],
+        )
+
+    def render_qobuz_auth_status(self, uid):
+        try:
+            st = self._am_bridge().qobuz_settings_status()
+        except Exception as exc:
+            self.send(uid, '❌ 查询 Qobuz 状态失败：' + self.esc(self._am_reason(exc)),
+                      keyboard=self._QOBUZ_BUTTONS)
+            return None
+        enabled = bool(st.get('enabled'))
+        saved = bool(st.get('saved'))
+        has_token = bool(st.get('has_token'))
+        user_id = str(st.get('user_id') or '').strip()
+        lines = [
+            '🎼 <b>Qobuz 登录凭据状态</b>',
+            f'• 启用状态：{"✅ 已启用" if enabled else "⏸ 未启用"}',
+            f'• 凭据状态：{"✅ 已保存" + ("（Token）" if has_token else "") if saved else "⚠️ 未配置"}',
+        ]
+        if user_id:
+            lines.append(f'• User ID：<code>{self.esc(user_id)}</code>')
+        lines.append('\n快捷更新：直接发送 <code>/qobuz_auth 你的Token</code>（会立即撤回消息），或点击下方按钮交互粘贴。')
+        self.send(uid, '\n'.join(lines), keyboard=self._QOBUZ_BUTTONS)
+        return st
+
+    def _qobuz_save_and_verify(self, uid, raw_text):
+        parts = str(raw_text or '').strip().split()
+        if not parts:
+            self.send(uid, '⚠️ 未识别到有效的 Qobuz Token，请重新 /qobuz_auth。')
+            return
+        token = parts[0].strip().strip('"').strip("'")
+        user_id = ''
+        for extra in parts[1:]:
+            if '=' in extra:
+                k, v = extra.split('=', 1)
+                if k.strip().lower() in ('user_id', 'uid'):
+                    user_id = v.strip().strip('"').strip("'")
+            elif not user_id and extra.isdigit():
+                user_id = extra
+        if not token or len(token) < 8:
+            self.send(uid, '⚠️ Token 长度异常，请确认后重新 /qobuz_auth。')
+            return
+        bridge = self._am_bridge()
+        try:
+            bridge.qobuz_settings_save(token, user_id=user_id, enabled=True)
+        except Exception as exc:
+            self.send(uid, '❌ 保存 Qobuz Token 失败：' + self.esc(self._am_reason(exc)),
+                      keyboard=self._QOBUZ_BUTTONS)
+            return
+        try:
+            res = bridge.qobuz_settings_test()
+        except Exception as exc:
+            self.send(uid, '⚠️ Qobuz Token 已保存，但立即校验时服务异常：' + self.esc(self._am_reason(exc)),
+                      keyboard=self._QOBUZ_BUTTONS)
+            return
+        if isinstance(res, dict) and res.get('ok'):
+            qualities = []
+            if res.get('hires'):
+                qualities.append('Hi-Res')
+            if res.get('lossless'):
+                qualities.append('无损 FLAC')
+            q_txt = ' / '.join(qualities) if qualities else '已通过'
+            uid_txt = str(res.get('user_id') or user_id or '').strip()
+            extra_line = f'\n• User ID：<code>{self.esc(uid_txt)}</code>' if uid_txt else ''
+            self.send(
+                uid,
+                f'✅ <b>Qobuz Token 已更新并校验通过</b>\n• 权限：{self.esc(q_txt)}{extra_line}',
+                keyboard=self._QOBUZ_BUTTONS,
+            )
+            return
+        reason = self._am_reason(res, fallback=f'HTTP {res.get("http_status") or "error"}' if isinstance(res, dict) else '校验失败')
+        self.send(
+            uid,
+            '⚠️ <b>Qobuz Token 已保存，但校验未通过</b>\n'
+            f'• 原因：{self.esc(reason)}\n请确认 Token 是否有效后重试。',
+            keyboard=self._QOBUZ_BUTTONS,
+        )
+
+    def _handle_qobuz_callback(self, uid, action, cq, chat):
+        prefix = 'qobuzauth:' if action.startswith('qobuzauth:') else 'qobuz_auth:'
+        sub = action[len(prefix):]
+        if sub == 'status':
+            self.render_qobuz_auth_status(uid)
+            return True
+        if sub == 'paste':
+            self._qobuz_begin_token_input(uid)
+            return True
+        if sub == 'test':
+            try:
+                res = self._am_bridge().qobuz_settings_test()
+            except Exception as exc:
+                self.send(uid, '❌ 检测 Qobuz 登录态失败：' + self.esc(self._am_reason(exc)),
+                          keyboard=self._QOBUZ_BUTTONS)
+                return True
+            if isinstance(res, dict) and res.get('ok'):
+                qualities = []
+                if res.get('hires'):
+                    qualities.append('Hi-Res')
+                if res.get('lossless'):
+                    qualities.append('无损 FLAC')
+                self.send(uid, '✅ Qobuz 登录态正常（' + self.esc(' / '.join(qualities) or '可用') + '）。',
+                          keyboard=self._QOBUZ_BUTTONS)
+            else:
+                reason = self._am_reason(res, fallback='认证已失效')
+                self.send(uid, '❌ Qobuz 登录态校验失败：' + self.esc(reason),
+                          keyboard=self._QOBUZ_BUTTONS)
+            return True
+        if sub == 'cancel':
+            if self._qobuz_has_flow(uid):
+                self.clear(uid, tombstone=False)
+            self.send(uid, '已取消 Qobuz Token 更新操作。')
+            return True
+        self.send(uid, '该按钮已失效，请重新 /qobuz_auth。')
+        return True
+
     def clear(self, uid, tombstone=True):
         self._pop_password(uid)
         key = 'flow:' + str(uid)
@@ -3528,7 +3786,8 @@ class AccountUI:
                           keyboard=[[{'text':'私聊获取令牌','url':'https://t.me/'+self.bot_username+'?start=token'}]])
                 return True
             self._delete_sensitive_message(uid, msg)
-            self.render_token(uid)
+            token_kind = 'player' if args in ('player', 'sub', 'subscribe', 'track_requests') else 'listening'
+            self.render_token(uid, kind=token_kind)
             return True
         if cmd in ('/am_auth','/apple_auth'):
             if chat.get('type','private')!='private':
@@ -3555,6 +3814,23 @@ class AccountUI:
             else:
                 self.render_ncm_auth_status(uid)
             return True
+        if cmd in ('/qobuz_auth', '/qobuz'):
+            raw_args = raw.split(None, 1)[1].strip() if len(raw.split(None, 1)) > 1 else ''
+            if raw_args:
+                # 无论群聊还是私聊，含明文 token 的消息第一时间撤回，绝不残留
+                self._delete_sensitive_message(chat_id or uid, msg)
+            if chat.get('type', 'private') != 'private':
+                self.send(chat_id or uid, '请私聊机器人操作。'); return True
+            if not self._is_admin(uid):
+                self.send(uid, '仅管理员可用。'); return True
+            if raw_args:
+                if raw_args.lower() in ('paste', 'set', 'update'):
+                    self._qobuz_begin_token_input(uid)
+                else:
+                    self._qobuz_save_and_verify(uid, raw_args)
+            else:
+                self.render_qobuz_auth_status(uid)
+            return True
         if cmd == '/userid':
             if chat.get('type','private')!='private':
                 self.send(chat_id or uid,'请私聊机器人操作。');return True
@@ -3565,8 +3841,8 @@ class AccountUI:
             return True
         if chat.get('type','private')!='private':
             if cmd in commands: self.private_link(chat_id);return True
-            if self._is_admin(uid) and (self._am_has_flow(uid) or self._ncm_has_cookie_flow(uid)) and (doc or not raw.startswith('/')):
-                self._delete_sensitive_message(uid, msg)
+            if self._is_admin(uid) and (self._am_has_flow(uid) or self._ncm_has_cookie_flow(uid) or self._qobuz_has_flow(uid)) and (doc or not raw.startswith('/')):
+                self._delete_sensitive_message(chat_id or uid, msg)
                 self.send(chat_id or uid, '请私聊机器人操作。')
                 return True
             return False
@@ -3647,7 +3923,7 @@ class AccountUI:
                         '（/cancel 可随时取消输入）'
                     )
                 if self._is_admin(uid):
-                    text+='\n\n🔐 管理员：/am_auth（/apple_auth）· /ncm_auth · /userid'
+                    text+='\n\n🔐 管理员：/am_auth（/apple_auth）· /ncm_auth · /qobuz_auth · /userid'
                 self.send(uid,text,keyboard=self.buttons(status if status.get('ok') else None, is_admin=self._is_admin(uid, status if isinstance(status, dict) else None)))
             elif cmd=='/signup': self.start_navi(uid,True)
             elif cmd=='/login':
@@ -3692,6 +3968,19 @@ class AccountUI:
                     self.send(uid, '本次 Cookie 粘贴已超时，请重新 /ncm_auth。')
                     return True
                 self._handle_ncm_cookie_message(uid, msg, entered, raw, doc)
+                return True
+            qobuz_flow = self.state.get('flow:' + str(uid), allow_expired=True) if self._qobuz_has_flow(uid) else None
+            if qobuz_flow is not None:
+                self._delete_sensitive_message(uid, msg)
+                try:
+                    qobuz_expired = time.time() > float(qobuz_flow.get('until') or 0)
+                except (TypeError, ValueError):
+                    qobuz_expired = True
+                self.clear(uid, tombstone=False)
+                if qobuz_expired:
+                    self.send(uid, '本次 Qobuz Token 粘贴已超时，请重新 /qobuz_auth。')
+                    return True
+                self._qobuz_save_and_verify(uid, raw)
                 return True
             had_am_flow = self._am_has_flow(uid)
             am_flow = self._am_active_flow(uid) if had_am_flow else None
@@ -3925,17 +4214,19 @@ class AccountUI:
             action=data
         elif data.startswith(('ncmauth:','ncm_auth:')):
             action=data
+        elif data.startswith(('qobuzauth:','qobuz_auth:')):
+            action=data
         else:
             return False
         uid=(cq.get('from') or {}).get('id');chat=(cq.get('message') or {}).get('chat') or {}
         self.tg('answerCallbackQuery',callback_query_id=cq.get('id'),text='正在处理…',timeout=5)
         if not uid or chat.get('type','private')!='private':
-            if action.startswith(('amauth:','am_auth:','ncmauth:','ncm_auth:')):
+            if action.startswith(('amauth:','am_auth:','ncmauth:','ncm_auth:','qobuzauth:','qobuz_auth:')):
                 self.send(chat.get('id') or uid, '请私聊机器人操作。')
             else:
                 self.private_link(chat.get('id'))
             return True
-        if action in ('token', 'token:rotate', 'token:revoke'):
+        if action in ('token', 'token:rotate', 'token:revoke', 'token:player', 'token:player:issue', 'token:player:rotate', 'token:player:revoke'):
             return self.handle_token_callback(uid, 'acct:' + action, cq.get('message'))
         if action.startswith('mg:'):
             return self._handle_manga_callback(uid, action, cq, chat)
@@ -3949,6 +4240,11 @@ class AccountUI:
                 self.send(uid, '仅管理员可用。')
                 return True
             return self._handle_ncm_callback(uid, action, cq, chat)
+        if action.startswith(('qobuzauth:','qobuz_auth:')):
+            if not self._is_admin(uid):
+                self.send(uid, '仅管理员可用。')
+                return True
+            return self._handle_qobuz_callback(uid, action, cq, chat)
         if action.startswith('merge:'):
             return self._handle_merge_callback(cq, action, chat)
         if action.startswith('pl|'):
@@ -4054,6 +4350,18 @@ class AccountUI:
                 self.render_status(uid, res)
             else:
                 self.error(uid, res)
+        elif action=='notify:toggle':
+            res = self.client.call(uid, 'sub_notify_toggle')
+            if not res.get('ok'):
+                self.error(uid, res)
+            else:
+                enabled = bool(res.get('sub_notify_enabled', True))
+                if enabled:
+                    self.send(uid, '🔔 已开启「订阅入库完成通知」，后续订阅入库完成后会私聊汇总通知你。',
+                              keyboard=[[{'text': '查看账号状态', 'callback_data': 'acct:status'}]])
+                else:
+                    self.send(uid, '🔕 已关闭「订阅入库完成通知」（提交订阅时的入队回执仍照常发送）。',
+                              keyboard=[[{'text': '查看账号状态', 'callback_data': 'acct:status'}]])
         elif action=='sub:list':
             self.render_subscriptions(uid)
         elif action=='sub:checkall':

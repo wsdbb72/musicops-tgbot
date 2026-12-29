@@ -497,3 +497,25 @@ def test_sub_notify_is_safe_cover_url_strict_ip_and_no_false_positive():
         'file:///etc/passwd',
     ):
         assert sn._is_safe_cover_url(bad) is False, f'expected unsafe: {bad}'
+
+
+def test_musicops_endpoint_auto_discovers_default_pw_file(tmp_path, monkeypatch):
+    pw = tmp_path / 'web-password'
+    pw.write_text('auto-discovered-secret\n', encoding='utf-8')
+    monkeypatch.delenv('MUSICOPS_URL', raising=False)
+    monkeypatch.delenv('MUSICOPS_PASSWORD_FILE', raising=False)
+    monkeypatch.delenv('MUSICOPS_TOKEN', raising=False)
+    monkeypatch.setattr(AccountService, '_DEFAULT_MUSICOPS_PW_FILE', pw)
+    svc = AccountService(
+        {
+            'account_db': str(tmp_path / 'account.sqlite'),
+            'state_dir': str(tmp_path),
+            'nav_db': ':memory:',
+            'secret': 'x' * 24,
+            'trigger_daily': False,
+        },
+        require_secret=False,
+    )
+    base, secret = svc._musicops_token_endpoint_config()
+    assert base == 'http://127.0.0.1:8080'
+    assert secret == 'auto-discovered-secret'

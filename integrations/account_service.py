@@ -798,11 +798,14 @@ class AccountService:
                 return f'{parsed.scheme}://{parsed.netloc}'
         return ''
 
+    _DEFAULT_MUSICOPS_PW_FILE = Path('/opt/stack/musicops/config/web-password')
+
     def _musicops_token_endpoint_config(self):
         base = str(self.config.get('musicops_url') or os.environ.get('MUSICOPS_URL', '') or '').strip().rstrip('/')
         pw_file = str(self.config.get('musicops_password_file') or os.environ.get('MUSICOPS_PASSWORD_FILE', '') or '').strip()
         token_env = str(self.config.get('musicops_token') or os.environ.get('MUSICOPS_TOKEN', '') or '').strip()
-        if not base and not pw_file and not token_env:
+        default_pw = Path(self._DEFAULT_MUSICOPS_PW_FILE)
+        if not base and not pw_file and not token_env and not default_pw.is_file():
             return '', ''
         if not base:
             base = 'http://127.0.0.1:8080'
@@ -813,7 +816,6 @@ class AccountService:
             except OSError:
                 secret = ''
         if not secret:
-            default_pw = Path('/opt/stack/musicops/config/web-password')
             if default_pw.is_file():
                 try:
                     secret = default_pw.read_text(encoding='utf-8').strip()

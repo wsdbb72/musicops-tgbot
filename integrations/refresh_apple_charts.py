@@ -542,7 +542,7 @@ def load_nav_owner(cfg):
     creds = next((user for user in accounts(cfg) if user[1] == OWNER), None)
     if not creds:
         raise RuntimeError('Navidrome owner %s not found' % OWNER)
-    return Client(cfg.get('nav_url', NAV_URL), creds[1], creds[2], timeout=30, read_attempts=1)
+    return Client(cfg.get('nav_url', NAV_URL), creds[1], creds[2], timeout=60, read_attempts=2)
 
 
 def nav_existing_ids(cfg, playlist_id):
@@ -866,10 +866,10 @@ def acquire_lock():
 
 def run_pin():
     try:
-        completed = subprocess.run([sys.executable, str(PIN_SCRIPT)], timeout=90)
+        completed = subprocess.run([sys.executable, str(PIN_SCRIPT)], timeout=240)
         return completed.returncode
     except subprocess.TimeoutExpired:
-        log('pin_chart_playlists.py timeout after 90s')
+        log('pin_chart_playlists.py timeout after 240s')
         return 124
     except Exception as error:
         log('pin_chart_playlists.py ERROR %s: %s' % (type(error).__name__, str(error)[:120]))

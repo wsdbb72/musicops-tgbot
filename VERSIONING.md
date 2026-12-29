@@ -1,6 +1,6 @@
 # 版本号规则
 
-本仓库版本号采用语义化三段式 `MAJOR.MINOR.PATCH`（当前为 `v1.0.17`），当前版本记录在仓库根目录 `VERSION` 文件中。
+本仓库版本号采用语义化三段式 `MAJOR.MINOR.PATCH`，当前版本以仓库根目录 [`VERSION`](VERSION) 文件为准。
 
 ## 版本进位规则
 

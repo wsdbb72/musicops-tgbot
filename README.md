@@ -1,99 +1,161 @@
 # musicops-tgbot
 
-[MusicOps](https://github.com/wsdbb72/MusicOps) 的官方配套 Telegram Bot 与全栈音乐服务集成组件（涵盖 **MusicOps + Navidrome + Plex + Last.fm + 每日推荐**）。
+[MusicOps](https://github.com/wsdbb72/MusicOps) 的官方配套 Telegram Bot 与全栈音乐服务集成组件（涵盖 **MusicOps + Navidrome + Plex + Last.fm + 每日推荐 + 排行榜维护 + 漫画助手**）。
 
-通过 Telegram 聊天窗口即可完成全平台音乐入库与订阅管理、歌单合并与导入、Navidrome/Plex 双端账号绑定、Last.fm 播放记录同步、每日推荐歌单生成以及防刷屏的运维告警。
+通过 Telegram 聊天窗口即可完成全平台音乐入库与订阅管理、歌单合并与导入、Navidrome/Plex 双端账号绑定、个人 API 令牌管理、订阅入库私聊通知、排行榜自动建单与按月归档、Last.fm 播放记录同步、每日推荐歌单生成以及防刷屏的登录态与运维巡检告警。
 
-> **核心引擎项目**：本项目需配合 [wsdbb72/MusicOps](https://github.com/wsdbb72/MusicOps) 后端运行，所有入库任务均由 MusicOps 统一执行无损下载、最佳音质去重（`DSD > 24bit Hi-Res > 16bit CD > 有损`）与全量元数据/封面/带时间轴 LRC 歌词刮削，歌词与简介署名统一为 `Present by MusicOps`。
+> **核心引擎项目**：本项目需配合 [wsdbb72/MusicOps](https://github.com/wsdbb72/MusicOps) 后端运行，所有入库任务均由 MusicOps 统一执行无损下载、最佳音质去重（`DSD > 24bit Hi-Res > 16bit CD > 有损`）与全量元数据/封面/带时间轴 LRC 歌词刮削。
 
-## 最新版本（v1.0.19）
+## 最新版本（v1.0.47）
 
-- **v1.0.19**：新增私聊 `/token`（别名 `/apikey`）与「🔑 统计 API 令牌」按钮，自助签发/轮换/吊销个人只读统计令牌（服务端仅存 SHA-256 摘要，`/unbind` 解绑账号时联动吊销）；提供 `/v1/open/listening/me`、`/me/days`、`/me/history` 只读统计接口；加固 Telegram 长轮询瞬时断连重试与偏移持久化；`/am_auth` 统一为一次 6 位验证码刷新 ALAC/wrapper 与 Cookie，并明确返回各项布尔状态。
-- **v1.0.18**：过期 Telegram 回调安全忽略并降级日志，避免误报告警。
-- **v1.0.17**：为 Telegram Bot API 调用（`sendMessage`、`editMessageText`、`answerCallbackQuery`、`deleteMessage` 等）增加稳健的瞬时故障自动重试与短退避：仅重试连接错误/超时、HTTP 5xx 与 429（遵循 `retry_after` 并封顶 10s），400/401/403/404 等业务错误不重试，日志全程脱敏不泄露 Bot Token。
-- **v1.0.16**：升级 `/am_auth` 流程：检测到 MusicOps 已加密保存 Apple 凭据时，主按钮直接以 `use_saved=True` 发送 2FA 验证码（免重输账号密码），保留「更换账号密码」与「清除已保存账号」按钮；后端尚未升级时返回优雅错误提示。
-- **v1.0.15**：Apple Music Wrapper 登录与验证码请求超时调整为 130s，与 MusicOps 端 120s 超时对齐。
-- **v1.0.14**：Apple Music 登录优先展示后端返回的真实 2FA 验证提示，区分双重认证与短信验证码，不再使用写死的固定文案。
-- **v1.0.13**：新增管理员 Apple Music 授权管理 `/am_auth`（状态面板、Wrapper 登录与 APK 上传、Cookie 刷新）；Cookie/Wrapper 失效告警附带刷新按钮，敏感消息收到后立即撤回。
-- **v1.0.12**：精简用户文案，增强搜索候选展示（年份/时长/区服/曲目样例），新增 Apple Music 美/日区排行榜订阅，歌单缺失曲目后台补齐后按原顺序回填。
-- **v1.0.11**：重构交互式 `/merge`（本地歌单多选合并、在线歌单与本地歌单合并），加固权限校验与防重复点击。
-- **v1.0.10**：支持 Apple Music 公开歌单本地解析并修复链接识别、推荐曲目混入过滤、多区参数保留与不完整回退。
+- **v1.0.47**：新增订阅入库完成 Telegram 私聊通知（`integrations/sub_notify.py` + `navidrome-sub-notify.timer`）及账号面板通知开关；`/token` 升级为双轨个人令牌中心，新增「🎵 播放器订阅令牌」（`track_requests:read`、`track_requests:write`）；新增管理员 `/qobuz_auth` 与 `integrations/qobuz_guard.py` + `navidrome-qobuz-guard.timer` 掉线防抖巡检。
+- **v1.0.44 ~ v1.0.46**：排行榜全链路升级——5 大榜单（网易云热歌榜 + Apple Music 美/日区热门歌曲与热门专辑）支持 Navidrome/Plex 自动建单、无序号稳定置顶、自定义高清封面、当月增量并入新歌、跨自然月（`Asia/Shanghai`）自动归档（`xxx（YYYY年M月）`）及 Plex「先建后删」安全镜像；加固鉴权与跨仓契约。
+- **v1.0.42 ~ v1.0.43**：新增 `/manga` 漫画入口菜单、库内订阅与新话推送（含单账号限制、频控与明文密码自动撤回）；托管歌单注释署名 `- Presented by MusicOps` 按托管范围幂等维护，不触碰用户自建歌单。
+- **v1.0.36 ~ v1.0.41**：新增 `/ncm_auth` 网易云扫码登录与 Cookie 粘贴兜底、网易云 Cookie 连续失败防抖巡检；`/sub chart` 扩展支持 Apple 热门歌曲所属专辑榜与网易云热歌榜；修复每日推荐与订阅同步锁竞争及旧 RSS 域名问题。
+- **v1.0.29 ~ v1.0.35**：新增管理员 `/userid` 全量绑定查询与手动绑定；新增增量听歌同步接口 `/v1/open/listening/me/sync`；全面优化普通用户交互文案、订阅暂停/恢复/分页/二次确认管理、防 `search3` 风暴与并发锁稳定性。
+- **v1.0.19 ~ v1.0.28**：推出个人只读统计令牌 `/token`（带一键复制按钮与 `/unbind` 联动吊销）、`/v1/open/listening/me*` 接口、`/am_auth` 统一 2FA 刷新 ALAC/wrapper 与 Cookie、Telegram API 瞬时故障退避重试与 MIT-NC 许可证。
 
 > 版本号与发版规则见 [VERSIONING.md](VERSIONING.md)（小版本逢 100 进位，如 `1.0.99 -> 1.1.0`）。
 
-## 核心特性
+---
 
-### 1. 音乐入库与订阅（`/sub`）
+## 命令速查表
 
-- **Qobuz 直下（`/download 歌手 歌名`）**：直接从 Qobuz 拉取无损 / Hi-Res FLAC 并发送到当前 Telegram 对话，不入库；不带参数时进入交互检索，多条候选点选后发送到当前对话。
-- **嵌套式菜单与权限隔离**：`/sub`（别名 `/subscribe`、`/订阅`）主菜单保持清爽入口，点击管理订阅后才展开列表；管理员（`ADMIN_TG_ID`）可查看、刷新和管理全部订阅，普通用户仅操作自己的订阅。
-- **⚡ 一键刷新全部订阅**：在订阅管理中一键后台异步检查全部订阅，新内容自动入库。
-- **全平台链接直达**：支持网易云音乐、QQ 音乐、汽水音乐（含短链）、酷我、酷狗、咪咕、Apple Music、YouTube Music、Spotify、Qobuz、Deezer 的歌单 / 专辑 / 单曲链接。
-- **歌手权威目录订阅（MusicBrainz）**：`/sub artist 歌手` 搜索并展示候选，拉取正规专辑与 EP 目录（自动过滤杂烩合辑/混音），支持单次入库或周期订阅。
-- **三源专辑搜索 & 智能去重**：`/sub album 歌手 - 专辑 [年份]` 融合 iTunes + Deezer + MusicBrainz，自动补齐发行年份；合并跨地区与罗马音别名的同曲目数重复版本，保留普通版/豪华版等实质差异供选择。候选会展示后端返回的年份、曲目数、时长、区服、代表作/曲目样例等信息。
-- **🎵 单曲多版本搜索**：搜出同一首歌在不同专辑/版本中的候选，支持连续点选「仅入库单曲」或「入库全专辑」。
-- **🏆 排行榜订阅**：`/sub chart us` / `jp [数量]`（美/日区热门专辑榜）、`/sub chart us songs` / `/sub chart jp songs`（热门歌曲所属专辑榜）、`/sub chart netease`（别名 `热歌榜`，网易云热歌榜）；也可在 `/sub` 菜单一键订阅，支持单次入库。
-- **📂 歌单导入与按原顺序回填**：直接发送歌单链接或使用 `/import`（别名 `/歌单`），支持覆盖原歌单或生成新歌单（单次最多 20000 首）；缺失曲目可提交后台入库（手动单次最多 1000 首，自动补齐最多 500 首），补齐后按原顺序加入歌单。
-- **🔀 歌单合并（`/merge`，别名 `/合并`）**：发送 `/merge` 进入交互菜单，可多选已有 Navidrome 歌单合并，或将在线歌单与本地歌单合并，支持合并进目标歌单或另存新歌单；也支持快捷命令 `/merge 新歌单名 | 来源1 | 来源2`、`/merge 链接1 链接2`。结果去重保序，缺失的在线来源可一键走 `/sub` 补齐，并防止重复点击。
-- **🔐 管理员 Apple Music 授权管理（`/am_auth`，别名 `/apple_auth`）**：仅管理员私聊可用：
-  - 状态面板展示 Cookie 有效状态/区服、Wrapper / ALAC 是否就绪，以及 Vault 中是否已保存加密账号；提供统一的「刷新 ALAC 与 Cookie（2FA）」「重新检测」「取消」按钮。
-  - 刷新授权统一对接 MusicOps 内置 `wrapper-v2` 代登录流程：首次使用（`saved_credentials_configured=False`）通过私聊对话状态机采集一次 Apple ID 邮箱与密码并直接提交服务端 Vault 加密保存，随后回复 6 位 2FA 验证码即可同时刷新 ALAC/wrapper 与 Cookie；已保存凭据时直接以 `use_saved=True` 发送 2FA 验证码，无需重新输入账号密码，也不再要求发送 Cookie。另保留「更换账号密码」与「清除已保存账号」按钮。
-  - 支持上传 Apple Music Wrapper APK（可直接发送 `.apk` 文件）；APK 仅持久化到服务器配置卷，不随仓库或镜像分发。
-  - Wrapper 登录/验证码请求超时为 130s（对应 MusicOps 端 120s 超时）；账号密码、验证码等敏感消息收到后立即撤回，登录流程 10 分钟超时自动取消。
-  - Cookie / Wrapper 失效告警自动附带「刷新 Apple Music 授权（2FA）」按钮，便于管理员直接从告警处理。
-
-### 2. 常用命令
+### 普通用户命令
 
 | 命令 | 说明 |
 | --- | --- |
-| `/start`、`/help`、`/menu` | 打开音乐入口菜单与使用说明 |
+| `/start`、`/help`、`/menu` | 打开主菜单与使用说明 |
 | `/signup` | 自助注册 Navidrome 账号 |
 | `/login`（`navi` / `plex`） | 绑定已有 Navidrome 或 Plex 账号 |
-| `/sub`、`/subscribe`、`/订阅` | 打开入库与订阅中心，支持歌单/专辑/单曲、歌手目录与 Apple Music 榜单订阅 |
+| `/status`、`/bindstatus` | 查看账号绑定状态与「🔔 入库通知：开/关」开关 |
+| `/unbind`、`/解绑` | 解绑 Navidrome 或 Plex 账号（联动吊销个人 API 令牌） |
+| `/token`、`/apikey` | 私聊打开个人令牌中心（只读统计令牌 / 播放器订阅令牌；群聊仅提示私聊） |
+| `/sub`、`/subscribe`、`/订阅` | 入库与订阅中心（歌单/专辑/单曲、歌手目录、`/sub chart` 榜单订阅、暂停/恢复/管理） |
 | `/download [歌手 歌名]` | Qobuz 无损直下到当前对话（不入库），不带参数进入交互检索 |
+| `/import`、`/歌单` | 查看歌单导入说明，直接发送歌单链接即可导入并按原顺序回填缺曲 |
 | `/merge`、`/合并` | 交互式合并已有歌单或在线歌单 + 本地歌单 |
-| `/import`、`/歌单` | 查看歌单导入说明，直接发送歌单链接即可导入 |
-| `/song` | 点歌并交给 DJ 安排播放 |
-| `/queue` | 查看当前播放与待播队列 |
+| `/manga`、`/漫画` | 打开漫画助手菜单（注册账号 / 绑定账号 / 订阅漫画与新话推送） |
+| `/find 歌名或歌手` | 查歌并打开 Navidrome / Plex 双端入口 |
 | `/daily` | 查看每日推荐歌单 |
 | `/sync` | 双端收藏与个人歌单同步状态 |
-| `/find 歌名或歌手` | 查歌并打开 Navidrome / Plex 双端入口 |
-| `/health` | 查看服务健康状态 |
-| `/status`、`/bindstatus` | 查看账号绑定状态 |
-| `/stats` | 查看过去 24 小时收听统计 |
-| `/services` | 查看服务地址与使用指南 |
 | `/lastfm` | 绑定 Last.fm、同步听歌记录与查看榜单 |
-| `/unbind`、`/解绑` | 解绑 Navidrome 或 Plex 账号 |
-| `/cancel` | 取消当前输入或操作 |
-| `/token`、`/apikey` | 私聊自助获取/轮换/吊销个人只读统计 API 令牌（群聊仅提示私聊） |
-| `/am_auth`、`/apple_auth` | 管理员私聊专用：Apple Music 授权状态与刷新（一次 6 位验证码同时刷新 ALAC/wrapper 与 Cookie） |
+| `/stats` | 查看过去 24 小时收听统计 |
+| `/song` / `/queue` | 点歌交给 DJ 安排播放 / 查看当前播放与待播队列 |
+| `/health` / `/services` | 查看服务健康状态 / 服务地址与使用指南 |
+| `/cancel` | 取消当前输入或进行中的交互操作 |
 
-### 3. Navidrome / Plex / Last.fm 全栈集成（`integrations/`）
+### 管理员运维命令（仅 `ADMIN_TG_ID` 可用）
 
-- `integrations/account_service.py`：Navidrome 账号自助注册、登录与统一网关服务。
-- `integrations/bindings.py`：Plex 官方授权绑定、音乐库邀请与状态同步。
-- `integrations/lastfm_bridge.py`：Last.fm 播放记录（Scrobble）自动同步桥接。
-- `integrations/daily.py`：基于 Last.fm 与曲库的每日推荐歌单自动生成。
-- `integrations/activity.py`：活动统计与告警防抖（6 小时同类告警冷却 + 单用户 `TimeoutError` 连续 3 次防抖），支持 Apple Music 失效告警按钮与恢复投递。
-- `integrations/listening_api.py`：个人只读统计 HTTP 服务（`LISTENING_API_PORT` 开启，默认仅监听 `127.0.0.1`），提供 `/v1/open/listening/me`、`/me/days`、`/me/history`；令牌仅以 SHA-256 摘要保存，支持时区、366 天区间、游标分页、安全封面路径与限流。
+| 命令 | 说明 |
+| --- | --- |
+| `/userid` | 查询 TG / Navidrome / Plex 全量绑定信息，支持手动绑定（`/userid bind ...`） |
+| `/am_auth`、`/apple_auth` | Apple Music 授权状态检测、Wrapper 2FA 统一刷新 ALAC 与 Cookie、上传 APK |
+| `/ncm_auth`、`/netease_auth` | 网易云音乐扫码登录（风控自动中止）与聊天内粘贴 Cookie 一键更新 |
+| `/qobuz_auth`、`/qobuz` | 快捷更新 Qobuz `user_auth_token`（自动撤回明文消息并实时校验） |
+
+---
+
+## 核心功能模块
+
+### 1. 音乐入库与订阅（`/sub`）
+
+- **嵌套式菜单与权限隔离**：`/sub`（别名 `/subscribe`、`/订阅`）保持清爽入口，支持分页管理、暂停/恢复、删除二次确认、一键后台异步刷新全部订阅与失败项重试；管理员可管理全部订阅，普通用户仅操作本人订阅。
+- **全平台链接直达**：支持网易云音乐（含 `#/` 路由）、QQ 音乐、汽水音乐（含短链）、酷我、酷狗、咪咕、Apple Music、YouTube Music、Spotify、Qobuz、Deezer 的歌单 / 专辑 / 单曲链接。
+- **歌手权威目录订阅（MusicBrainz）**：`/sub artist 歌手` 检索候选并拉取正规专辑与 EP 目录（自动过滤杂烩合辑/混音），支持单次入库或周期追更。
+- **三源专辑搜索 & 单曲多版本**：`/sub album 歌手 - 专辑 [年份]` 融合 iTunes + Deezer + MusicBrainz，跨区智能去重并展示年份、曲目数、时长、区服与曲目样例；单曲搜索支持连续点选「仅入库单曲」或「入库全专辑」。
+- **🏆 快捷排行榜订阅（`/sub chart`）**：支持 `/sub chart us` / `jp [数量]`（Apple Music 美/日区热门专辑榜）、`/sub chart us songs` / `jp songs`（热门歌曲所属专辑榜）、`/sub chart netease`（别名 `热歌榜`，网易云热歌榜），也可在 `/sub` 菜单一键订阅或单次入库。
+- **📂 歌单导入与合并（`/import`、`/merge`）**：支持导入新歌单或覆盖原歌单（单次最多 20000 首），缺失曲目后台补齐后按原顺序回填；`/merge` 支持多选本地歌单或在线 + 本地歌单去重保序合并。
+- **Qobuz 无损直下（`/download`）**：直接拉取无损 / Hi-Res FLAC 发送到当前对话，不入库。
+
+### 2. 个人令牌中心（`/token`，双轨权限隔离）
+
+私聊发送 `/token`（别名 `/apikey`）或在账号面板进入，服务端仅持久化令牌的 SHA-256 摘要，提供两类独立签发、互不覆盖的个人令牌：
+
+- **「📊 只读统计令牌」**（权限：`listening:read`）：
+  - 供外部客户端只读拉取个人听歌统计与增量同步，对应接口 `/v1/open/listening/me`、`/me/days`、`/me/history`、`/me/sync`（支持时区、366 天区间、游标分页、安全封面路径与限流）。
+- **「🎵 播放器订阅令牌」**（权限：`track_requests:read`、`track_requests:write`）：
+  - 供第三方播放器（如澄听）直接向 MusicOps 提交单曲一键订阅、批量补齐歌单缺曲及查询处理进度；仅限本人作用域，不授予统计读取或管理权限。
+- **统一体验与安全联动**：两类令牌均支持 **「📋 复制令牌」** 一键复制按钮、签发状态查看、轮换与吊销；执行 `/unbind` 解绑音乐账号时自动联动吊销名下令牌。
+
+### 3. 订阅入库完成 Telegram 私聊通知
+
+由 `integrations/sub_notify.py` 配合 systemd 定时器 `navidrome-sub-notify.timer` 运行：
+
+- **按批次终态汇总**：专辑/歌单订阅在该批曲目全部到达终态后发送 1 条汇总通知（不逐首刷屏）；歌手订阅/歌单追更仅在有新增曲目入库时按批次发送，无新增不打扰。
+- **部分失败清晰标注**：存在失败或未匹配曲目时标记为「部分完成」，展示已入库数 / 总数、失败数及脱敏后的简要原因。
+- **私聊定向投递 & 防重**：多人订阅同一内容时分别私聊发给每位订阅者（绝不发往群聊）；基于 SQLite 持久化记录已通知批次，服务重启或重复扫描不重复推送；通知卡片附带 **「📋 查看订阅」** 快捷按钮。
+- **独立用户开关**：账号状态面板新增 **「🔔 入库通知：开 / 关」** 按钮（默认开启），关闭后停止入库完成推送，不影响提交订阅时的入队回执。
+
+### 4. 排行榜自动建单、置顶、高清封面、托管署名与月度归档
+
+由 `integrations/refresh_apple_charts.py`、`integrations/refresh_hot_playlist.py` 与 `integrations/pin_chart_playlists.py` 协同维护：
+
+- **覆盖 5 个核心榜单**：网易云热歌榜、Apple Music 美区热门歌曲、Apple Music 日区热门歌曲、Apple Music 美区热门专辑、Apple Music 日区热门专辑，自动同步至 Navidrome 公共歌单并镜像到 Plex 全部已绑定账号。
+- **无序号稳定置顶与高清封面**：Navidrome 与 Plex 双端均采用无数字序号的稳定排序置顶，并自动生成/维护统一风格的高清自定义封面。
+- **托管范围幂等署名**：仅对上述 5 个排行榜歌单及 Bot 导入/同步歌单幂等维护注释署名 `- Presented by MusicOps`，严格不修改用户自建歌单。
+- **当月增量合并与自然月自动归档**：
+  - 同月内每次定时刷新将新上榜曲目增量并入当月榜单（保持最新排名在前，保留本月已上榜曲目）；
+  - 跨自然月（按 `Asia/Shanghai` 时区判定）自动将上月歌单归档为 `xxx（YYYY年M月）`——归档歌单取消置顶但保留封面与署名，活跃榜单切入新月继续置顶；
+  - Plex 侧镜像更新采用「先建后删」机制，防止网络或服务抖动导致歌单丢失。
+
+### 5. 漫画助手与订阅推送（`/manga`）
+
+直接私聊发送 `/manga`（别名 `/漫画`）展示交互式选择菜单：**「📝 注册漫画账号」「🔗 绑定已有账号」「🔔 订阅漫画」**。
+
+- **账号与权限约束**：仅已绑定音乐账号的用户或管理员可自助注册漫画账号；普通用户最多注册并绑定 1 个漫画账号（管理员豁免）；管理类子命令严格鉴权。
+- **风控与隐私保护**：`/manga bind` 内置连续失败频控防暴力尝试；快捷命令中携带的明文密码收到后立即自动撤回。
+- **库内订阅与新话推送**：支持搜索漫画库、查看/取消个人订阅，新话入库后自动私聊推送通知（通过宿主机受限 API `integrations/manga_api.py` 与漫画服务联动）。
+
+### 6. 管理员运维与登录态巡检工具
+
+仅 `ADMIN_TG_ID` 私聊可用，敏感输入（账号密码、验证码、Cookie、Token）收到后均自动撤回：
+
+- **`/userid`**：查询全部或指定用户的 TG / Navidrome / Plex 绑定状态，支持管理员手动补绑（`/userid bind <tg_id> navi <nav_user>`、`/userid bind <tg_id> plex <plex_email> [plex_user] [plex_id]`、`/userid bind <tg_id> <nav_user> <plex_email>`）。
+- **`/am_auth`（别名 `/apple_auth`）**：Apple Music 授权状态面板与 Wrapper 2FA 统一刷新。检测到服务端 Vault 已加密保存凭据时，直接触发 2FA 验证码并一次 6 位验证码同时刷新 ALAC/wrapper 与 Cookie；支持更换/清除凭据及上传 Wrapper APK，失效告警附带一键刷新按钮。
+- **`/ncm_auth`（别名 `/netease_auth`）**：支持本地生成二维码扫码登录网易云音乐（遇风控自动中止提示）以及聊天内直接粘贴 Cookie 兜底更新；配合 `integrations/netease_cookie_guard.py` 定时巡检，单次失败先短间隔复检，连续 ≥ 2 轮确认掉线才触发防抖告警。
+- **`/qobuz_auth`（别名 `/qobuz`）**：支持快捷命令 `/qobuz_auth <user_auth_token>` 或交互粘贴更新 Qobuz 凭据，自动撤回明文消息并实时调用后端校验；配合 `integrations/qobuz_guard.py` + `navidrome-qobuz-guard.timer` 定时巡检（忽略未配置 400 与 5xx/网络瞬断，连续 ≥ 2 轮 401/认证失效才私聊告警管理员）。
+
+---
+
+## 集成组件与定时服务一览（`integrations/`）
+
+| 组件 / 服务 | 类型 | 职责说明 |
+| --- | --- | --- |
+| `integrations/account_service.py` | 常驻 API | Navidrome 账号自助注册、登录、令牌签发/吊销与通知偏好存储网关 |
+| `integrations/listening_api.py` | 常驻 API | 个人只读统计 HTTP 服务（`LISTENING_API_PORT`，默认 `127.0.0.1`），提供 `/v1/open/listening/me`、`/me/days`、`/me/history`、`/me/sync` |
+| `integrations/manga_api.py` | 常驻 API | 宿主机受限漫画 API 服务（`127.0.0.1:9700`），提供建号、绑定、检索与库内订阅检查 |
+| `integrations/bindings.py` | 集成库 | Plex 官方授权绑定、音乐库邀请与状态同步 |
+| `integrations/playlist_import.py` | 集成库 | 多平台歌单解析、导入、缺曲回填与托管署名维护 |
+| `integrations/sub_notify.py` + `navidrome-sub-notify.timer` | 定时任务 | 追踪订阅任务终态与新增批次，向订阅者私聊发送入库完成通知（SQLite 防重） |
+| `integrations/refresh_apple_charts.py` | 定时任务 | 刷新 4 个 Apple Music 排行榜歌单并安全镜像至 Plex 全账号 |
+| `integrations/refresh_hot_playlist.py` | 定时任务 | 刷新网易云热歌榜公共歌单与月度增量合并/归档 |
+| `integrations/pin_chart_playlists.py` | 定时任务 | 维护 5 个排行榜双端置顶排序、高清自定义封面、托管署名与跨自然月归档 |
+| `integrations/netease_cookie_guard.py` | 定时任务 | 网易云 Cookie 登录态健康巡检与连续失败防抖告警 |
+| `integrations/qobuz_guard.py` + `navidrome-qobuz-guard.timer` | 定时任务 | Qobuz 登录凭据健康巡检与连续失败防抖告警 |
+| `integrations/lastfm_bridge.py` | 定时任务 | Last.fm 播放记录（Scrobble）自动同步桥接 |
+| `integrations/daily.py` | 定时任务 | 基于 Last.fm 与曲库的每日推荐歌单自动生成 |
+| `integrations/activity.py` | 公共模块 | 活动统计与防刷屏告警框架（6 小时同类告警冷却 + 连续失败防抖 + 恢复通知） |
+
+---
 
 ## 环境变量配置
 
-参考 `.env.example`：
+参考 [`.env.example`](.env.example)：
 
 ```env
 MUSICOPS_URL=http://127.0.0.1:8080
-MUSICOPS_TOKEN=your_musicops_api_token
-MUSIC_TELEGRAM_TOKEN=your_telegram_bot_token
+MUSICOPS_TOKEN=replace_with_your_musicops_token
+MUSIC_TELEGRAM_TOKEN=replace_with_your_telegram_bot_token
 ADMIN_TG_ID=123456789
 STATE_DIR=/opt/navidrome-plex/state
 ```
 
-> `MUSICOPS_TOKEN` 留空时自动回退读取 `/opt/stack/musicops/config/web-password`；`MUSIC_TELEGRAM_TOKEN` 兼容 `TG_TOKEN` / `TELEGRAM_BOT_TOKEN`，并会回退读取 `/opt/navidrome-plex/telegram.env`；`ADMIN_TG_ID` 支持逗号、空格或分号分隔多个管理员 UID（告警恢复投递也支持负数群组 chat_id）。
->
-> 可选环境变量：`BOT_STATE_DB`（Bot 状态 SQLite 路径，默认 `/data/bot-state.sqlite`）、`ACCOUNT_API_URL`（账号服务地址，默认 `http://127.0.0.1:4538/account`）、`ACCOUNT_API_KEY`（账号服务共享密钥，默认空）。
->
-> 配置文件（如 config.json）可选键：`admin_username`（指定用于后台管理操作的 Navidrome 管理员用户名，未配置时自动取任一 `is_admin=1` 管理员）、`nav_public_url` / `plex_public_url`（`/find` 跳转链接使用的对外地址，缺省按 `nav_url` / `plex_url` 推导）。
+> - `MUSICOPS_TOKEN` 留空时自动回退读取 `/opt/stack/musicops/config/web-password`；
+> - `MUSIC_TELEGRAM_TOKEN` 兼容 `TG_TOKEN` / `TELEGRAM_BOT_TOKEN`，并会回退读取 `/opt/navidrome-plex/telegram.env`；
+> - `ADMIN_TG_ID` 支持逗号、空格或分号分隔多个管理员 UID（告警通知也支持负数群组 chat_id）；
+> - 可选环境变量：`BOT_STATE_DB`（Bot 状态 SQLite 路径，默认 `/data/bot-state.sqlite`）、`ACCOUNT_API_URL`（账号服务地址，默认 `http://127.0.0.1:4538/account`）、`ACCOUNT_API_KEY`（账号服务共享密钥，默认空）；
+> - 配置文件（`account-config.json` / `config.json`）可选键：`admin_username`（指定后台管理操作的 Navidrome 管理员用户名，未配置时自动取任一 `is_admin=1` 管理员）、`nav_public_url` / `plex_public_url`（`/find` 跳转使用的对外地址，缺省按 `nav_url` / `plex_url` 推导）。
 
 ## 相关项目
 

@@ -618,6 +618,12 @@ def update_navidrome_charts(cfg, payloads, client, preserve=None):
             log('navidrome %-28s kept (0 matched, keep existing)' % chart['name'])
             continue
         current = nav_existing_ids(cfg, pid) if pid else None
+        if pid and keep_existing and current is None:
+            results.append({'key': chart['key'], 'name': chart['name'], 'action': 'error',
+                            'playlist_id': pid, 'count': 0, 'retryable': True,
+                            'error': '无法读取原歌单，已跳过替换，请稍后重试'})
+            log('navidrome %s ERROR %s' % (chart['name'], results[-1]['error']))
+            continue
         if pid and keep_existing and current:
             nav_ids = merge_unique(nav_ids, current)
         if pid and current is not None and current == nav_ids:

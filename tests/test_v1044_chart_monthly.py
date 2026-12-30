@@ -210,10 +210,21 @@ def test_refresh_apple_incremental_merge_within_month_and_reset_on_switch(monkey
     client.songs = ['old1', 'new1']
     rac.update_navidrome_charts({'state_dir': str(tmp_path)}, payloads, client)
     assert client.songs == ['new1', 'old1']
+    # A failed read is not an empty playlist. Never replace it in preserve mode.
+    client.calls.clear()
+    monkeypatch.setattr(rac, 'nav_existing_ids', lambda cfg, pid: None)
+    result = rac.update_navidrome_charts({}, payloads, client, preserve={chart['key']: True})
+    assert result[0]['action'] == 'error' and result[0]['retryable']
+    assert client.songs == ['new1', 'old1']
+    assert not any(action in ('createPlaylist', 'updatePlaylist') for action, _ in client.calls)
     # 跨月：不保留旧月曲目
     client.calls.clear()
     rac.update_navidrome_charts({'state_dir': str(tmp_path)}, payloads, client, preserve={chart['key']: False})
     assert client.songs == ['new1']
+    client.songs = []
+    monkeypatch.setattr(rac, 'nav_existing_ids', lambda cfg, pid: [])
+    result = rac.update_navidrome_charts({}, payloads, client)
+    assert result[0]['action'] == 'updated' and client.songs == ['new1']
 
 
 def test_record_archive_state_advances_active_month_and_keeps_archives(tmp_path):

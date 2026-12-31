@@ -401,3 +401,72 @@ def test_month_switch_detection_initializes_missing_entries():
     for chart in rac.CHARTS:
         entry = state['charts'][rac._chart_state_key(chart)]
         assert entry['active_month'] == '2027-01'
+
+
+# ── 6: 归档路径自身被瞬时超时打崩的防线（03:31 事故：getPlaylists 超时炸掉整轮归档）──
+
+class FlakyListClient:
+    """getPlaylists 永远超时；其余调用记录。"""
+
+    def __init__(self):
+        self.calls = []
+
+    def call(self, method, **params):
+        self.calls.append((method, params))
+        if method == 'getPlaylists':
+            raise TimeoutError('timed out')
+        return {}
+
+
+def test_nav_active_playlist_list_failure_returns_sentinel(monkeypatch):
+    monkeypatch.setattr(rac.time, 'sleep', lambda s: None)
+    client = FlakyListClient()
+    chart = rac.CHARTS[0]
+    row = rac.nav_active_playlist(client, chart)
+    assert isinstance(row, dict) and row.get('_list_error')
+    assert rac.archive_navidrome_chart({}, client, chart, '2026-12')['action'] == 'error'
+
+
+def test_nav_active_playlist_graceful_paths(monkeypatch):
+    chart = rac.CHARTS[0]
+    hit = {'owner': 'madun', 'name': chart['name'], 'id': 'pl-1', 'comment': ''}
+    ok_client = type('C', (), {'call': lambda self, m, **p: {
+        'playlists': {'playlist': [{'owner': 'someone-else', 'name': 'x'}, hit]}}})()
+    assert rac.nav_active_playlist(ok_client, chart) is hit
+    none_client = type('C', (), {'call': lambda self, m, **p: {
+        'playlists': {'playlist': [{'owner': 'madun', 'name': '无关歌单'}]}}})()
+    assert rac.nav_active_playlist(none_client, chart) is None
+
+
+def test_archive_navidrome_chart_read_failure_is_error_not_crash(monkeypatch):
+    monkeypatch.setattr(rac.time, 'sleep', lambda s: None)
+    chart = rac.CHARTS[0]
+    hit = {'owner': 'madun', 'name': chart['name'], 'id': 'pl-1', 'comment': ''}
+
+    class ReadFailClient:
+        def call(self, method, **params):
+            if method == 'getPlaylists':
+                return {'playlists': {'playlist': [hit]}}
+            if method == 'getPlaylist':
+                raise TimeoutError('timed out')
+            return {}
+
+    # nav_existing_ids 返回 None 时回退 getPlaylist，超时应转为 action=error
+    monkeypatch.setattr(rac, 'nav_existing_ids', lambda cfg, pid: None)
+    res = rac.archive_navidrome_chart({}, ReadFailClient(), chart, '2026-12')
+    assert res['action'] == 'error'
+
+
+def test_hot_playlist_find_active_row_graceful(monkeypatch):
+    import refresh_hot_playlist as rh
+    monkeypatch.setattr(rh.time, 'sleep', lambda s: None)
+
+    class DeadClient:
+        def call(self, method, **params):
+            raise TimeoutError('timed out')
+
+    assert rh._find_active_row(DeadClient()) is None
+    hit = {'name': rh.PLAYLIST_NAME, 'owner': rh.OWNER, 'id': 'pl-2'}
+    ok_client = type('C', (), {'call': lambda self, m, **p: {
+        'playlists': {'playlist': [hit]}}})()
+    assert rh._find_active_row(ok_client) is hit

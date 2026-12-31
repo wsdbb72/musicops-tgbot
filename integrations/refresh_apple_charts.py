@@ -990,8 +990,26 @@ def _chart_cover_path(chart, covers=None):
     return pin.COVER_DIR / target['cover']
 
 
-def nav_active_playlist(client, chart):
-    rows = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
+def nav_active_playlist(client, chart, attempts=3):
+    """定位 owner 名下的活跃榜歌单。
+
+    getPlaylists 瞬时超时按指数退避重试；重试耗尽返回 {'_list_error': ...} 哨兵
+    （调用方转为 action=error，本轮保留旧月状态、下轮幂等补档），绝不炸掉整轮归档；
+    列表成功但无匹配返回 None（真实 missing）。
+    """
+    rows = None
+    last_err = None
+    for attempt in range(attempts):
+        try:
+            rows = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
+            break
+        except Exception as err:
+            last_err = err
+            if attempt + 1 < attempts:
+                time.sleep(2.0 * (2 ** attempt))
+    if rows is None:
+        log('nav_active_playlist list failed after %d attempts: %s' % (attempts, str(last_err)[:120]))
+        return {'_list_error': str(last_err or 'unknown')[:160]}
     for row in rows:
         if row.get('owner') == OWNER and chart_for_playlist_name(row.get('name') or '') == chart:
             return row
@@ -1001,12 +1019,19 @@ def nav_active_playlist(client, chart):
 def archive_navidrome_chart(cfg, client, chart, month, cover_path=None):
     import pin_chart_playlists as pin
     row = nav_active_playlist(client, chart)
+    if isinstance(row, dict) and row.get('_list_error'):
+        return {'action': 'error', 'error': 'nav list failed: %s' % row['_list_error'],
+                'name': pin.archive_playlist_name(chart['plex_name'], month)}
     if not row:
         return {'action': 'missing', 'name': pin.archive_playlist_name(chart['plex_name'], month)}
     pid = row.get('id')
     ids = nav_existing_ids(cfg, pid)
     if ids is None:
-        data = client.call('getPlaylist', id=pid).get('playlist') or {}
+        try:
+            data = client.call('getPlaylist', id=pid).get('playlist') or {}
+        except Exception as error:
+            return {'action': 'error', 'error': 'nav read failed: %s' % str(error)[:120],
+                    'name': pin.archive_playlist_name(chart['plex_name'], month)}
         ids = [str(entry.get('id')) for entry in (data.get('entry') or []) if entry.get('id')]
     if not ids:
         return {'action': 'skip_empty', 'playlist_id': pid,
@@ -1030,8 +1055,13 @@ def archive_month_charts(cfg, month, client=None, covers=None):
     results = {}
     for chart in CHARTS:
         cover_path = _chart_cover_path(chart, covers)
-        nav_result = archive_navidrome_chart(cfg, client, chart, month, cover_path)
-        plex_result = archive_plex_chart(cfg, chart, month, cover_path)
+        try:
+            nav_result = archive_navidrome_chart(cfg, client, chart, month, cover_path)
+            plex_result = archive_plex_chart(cfg, chart, month, cover_path)
+        except Exception as error:
+            # 单个榜单归档异常不得炸掉整轮补档；记为 error，下轮幂等重做
+            nav_result = {'action': 'error', 'error': '%s: %s' % (type(error).__name__, str(error)[:120])}
+            plex_result = {'errors': [str(error)[:120]]}
         results[chart['key']] = {'navidrome': nav_result, 'plex': plex_result}
         log('archive %s -> %s nav=%s plex_created=%d plex_existing=%d errors=%d' % (
             chart['name'], pin.archive_playlist_name(chart['plex_name'], month),
@@ -1319,10 +1349,20 @@ def main(argv=None):
                 old_month = switch_old_months.get(chart['key'])
                 if not old_month:
                     continue
-                cover_path = _chart_cover_path(chart, covers)
-                nav_res = ({'action': 'error', 'error': 'nav client unavailable'} if nav_client_archive is None
-                           else archive_navidrome_chart(cfg, nav_client_archive, chart, old_month, cover_path))
-                plex_res = archive_plex_chart(cfg, chart, old_month, cover_path)
+                try:
+                    cover_path = _chart_cover_path(chart, covers)
+                    nav_res = ({'action': 'error', 'error': 'nav client unavailable'} if nav_client_archive is None
+                               else archive_navidrome_chart(cfg, nav_client_archive, chart, old_month, cover_path))
+                    plex_res = archive_plex_chart(cfg, chart, old_month, cover_path)
+                except Exception as error:
+                    # 单榜归档异常不得炸掉整轮刷新；记为 error 下轮幂等补档
+                    log('month switch %s archive ERROR %s: %s' % (
+                        chart['name'], type(error).__name__, str(error)[:120]))
+                    archive_results[chart['key']] = {
+                        'navidrome': {'action': 'error', 'error': str(error)[:120]},
+                        'plex': {'errors': [str(error)[:120]]},
+                    }
+                    continue
                 result = {'navidrome': nav_res, 'plex': plex_res}
                 archive_results[chart['key']] = result
                 if archive_result_ok(result):

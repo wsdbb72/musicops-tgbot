@@ -214,8 +214,18 @@ def retry_pending(config):
     ingest_missing(config, [{'id': x.split(':', 1)[1]} for x in pending if ':' in x])
 
 
-def _find_active_row(client):
-    rows = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
+def _find_active_row(client, attempts=3):
+    """定位活跃热歌榜；getPlaylists 瞬时超时按指数退避重试，耗尽返回 None（本轮保留旧月状态）。"""
+    rows = None
+    for attempt in range(attempts):
+        try:
+            rows = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
+            break
+        except Exception as error:
+            if attempt + 1 >= attempts:
+                print('getPlaylists failed after %d attempts: %s' % (attempts, str(error)[:120]))
+                return None
+            time.sleep(2.0 * (2 ** attempt))
     for row in rows:
         if row.get('name') in ({PLAYLIST_NAME} | LEGACY_NAMES) and row.get('owner') == OWNER:
             return row

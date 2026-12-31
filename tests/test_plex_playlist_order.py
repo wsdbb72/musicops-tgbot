@@ -154,3 +154,68 @@ def test_pin_create_playlist_cleans_temp_on_append_failure(monkeypatch):
     with pytest.raises(RuntimeError):
         pin.plex_create_playlist('tok', 'mach', 'T', [str(i) for i in range(101)])
     assert ('DELETE', '/playlists/tmp-1') in ops
+
+
+def test_apple_chart_mirror_exact_order_ignores_per_user_stale_items(monkeypatch):
+    import refresh_apple_charts as rac
+
+    ops = []
+
+    def fake_xml(token, path, method='GET'):
+        if path == '/playlists?playlistType=audio':
+            return ET.fromstring(
+                '<MediaContainer><Playlist ratingKey="old-us" title="Apple Music 美区热门专辑"/></MediaContainer>')
+        if path == '/playlists/old-us/items':
+            return ET.fromstring(
+                '<MediaContainer><Track ratingKey="9"/><Track ratingKey="1"/></MediaContainer>')
+        if path == '/playlists/tmp-99/items':
+            return ET.fromstring(
+                '<MediaContainer><Track ratingKey="10"/><Track ratingKey="20"/></MediaContainer>')
+        return None
+
+    def fake_req(token, method, path, timeout=25):
+        ops.append((method, path))
+        if method == 'POST' and path.startswith('/playlists?'):
+            return 200, b'<MediaContainer><Playlist ratingKey="tmp-99"/></MediaContainer>'
+        return 200, b''
+
+    monkeypatch.setattr(rac, 'plex_xml', fake_xml)
+    monkeypatch.setattr(rac, 'plex_request', fake_req)
+    monkeypatch.setattr(rac, 'PLEX_BATCH', 1)
+    res = rac.mirror_plex_for_user(
+        {}, 'tk', 'u1', 'mach-1',
+        {'us_albums': ['10', '20']}, {}, {}, preserve={'us_albums': True}, exact_order=True,
+    )
+    assert res['updated'] == 1 and not res['errors']
+    from urllib.parse import parse_qs, urlparse, unquote
+    post_path = next(path for method, path in ops if method == 'POST' and 'uri=' in path)
+    uri = parse_qs(urlparse(post_path).query)['uri'][0]
+    assert unquote(uri).endswith('/metadata/10')
+    assert not any(op == ('DELETE', '/playlists/tmp-99') for op in ops)
+
+
+def test_update_navidrome_charts_returns_final_ordered_nav_ids(monkeypatch):
+    import refresh_apple_charts as rac
+
+    chart = rac.CHARTS[0]
+    rows = [{'id': 'pid1', 'name': chart['name'], 'owner': rac.OWNER, 'comment': '- Presented by MusicOps'}]
+
+    class FakeClient:
+        def __init__(self):
+            self.songs = ['new1', 'old1']
+
+        def call(self, action, **params):
+            if action == 'getPlaylists':
+                return {'playlists': {'playlist': rows}}
+            if action == 'createPlaylist':
+                if 'songId' in params:
+                    self.songs = list(params.get('songId') or [])
+                return {'playlist': {'id': 'pid1'}}
+            return {}
+
+    client = FakeClient()
+    monkeypatch.setattr(rac, 'nav_existing_ids', lambda cfg, pid: list(client.songs))
+    result = rac.update_navidrome_charts(
+        {}, {chart['key']: {'entries': 1, 'nav_ids': ['new1'], 'tracks': []}}, client)
+    assert result[0]['action'] == 'unchanged'
+    assert result[0]['nav_ids'] == ['new1', 'old1']

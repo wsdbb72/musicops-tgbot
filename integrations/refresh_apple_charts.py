@@ -614,7 +614,7 @@ def update_navidrome_charts(cfg, payloads, client, preserve=None):
         if pid and not nav_ids and keep_existing:
             ensure_comment(pid, (existing_rows.get(pid) or {}).get('comment') or '')
             results.append({'key': chart['key'], 'name': chart['name'], 'action': 'kept_empty_guard',
-                            'playlist_id': pid, 'count': 0})
+                            'playlist_id': pid, 'count': 0, 'nav_ids': []})
             log('navidrome %-28s kept (0 matched, keep existing)' % chart['name'])
             continue
         current = nav_existing_ids(cfg, pid) if pid else None
@@ -656,7 +656,7 @@ def update_navidrome_charts(cfg, payloads, client, preserve=None):
         current_comment = (existing_rows.get(pid) or {}).get('comment') or ''
         ensure_comment(pid, current_comment, force=(action != 'unchanged'))
         results.append({'key': chart['key'], 'name': chart['name'], 'action': action,
-                        'playlist_id': pid, 'count': len(nav_ids)})
+                        'playlist_id': pid, 'count': len(nav_ids), 'nav_ids': list(nav_ids)})
         log('navidrome %-28s %-9s id=%s tracks=%d' % (chart['name'], action, pid, len(nav_ids)))
     return results
 
@@ -703,7 +703,7 @@ def set_plex_playlist_summary(token, rid):
         log('plex summary %s HTTP %s %s' % (rid, status, body[:80].decode('utf-8', 'replace')))
 
 
-def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, items, preserve=None):
+def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, items, preserve=None, exact_order=False):
     """为一个 Plex 账号创建/更新 4 个 Apple 榜单歌单，返回 (created, updated, unchanged, errors, failed_charts)。"""
     preserve = preserve or {}
     counts = {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': [], 'failed_charts': set()}
@@ -727,7 +727,7 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
                 if found_items:
                     current_items = found_items
                     break
-            if preserve_flag and current_items:
+            if preserve_flag and current_items and not exact_order:
                 keys = merge_unique(keys, current_items)
             if len(old_ids) == 1:
                 if current_items == keys:
@@ -829,7 +829,7 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
     return counts
 
 
-def mirror_plex_all(cfg, chart_keys, projection, preserve=None):
+def mirror_plex_all(cfg, chart_keys, projection, preserve=None, exact_order=False):
     preserve = preserve or {}
     bindings_data = {}
     try:
@@ -871,7 +871,7 @@ def mirror_plex_all(cfg, chart_keys, projection, preserve=None):
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         futures = {
             pool.submit(mirror_plex_for_user, cfg, token, label, machine, chart_keys, nav_tracks, items,
-                        preserve): label
+                        preserve, exact_order): label
             for token, label in bindings_data.values()
         }
         for future in concurrent.futures.as_completed(futures):
@@ -1218,7 +1218,15 @@ def main(argv=None):
         except Exception as error:
             nav_results = []
             log('navidrome ERROR %s: %s' % (type(error).__name__, str(error)[:120]))
-        plex_results = mirror_plex_all(cfg, chart_keys, projection, preserve=preserve)
+        # Plex 镜像以 Navidrome 最终歌单顺序为准，避免各账号保留旧曲目导致双端数量/顺序漂移。
+        final_keys = dict(chart_keys)
+        for item in nav_results:
+            if item.get('playlist_id') and item.get('nav_ids') is not None:
+                mapped = [str(projection['nav_tracks'][nid]) for nid in item['nav_ids']
+                          if nid in projection.get('nav_tracks', {})]
+                if mapped or item.get('nav_ids') == []:
+                    final_keys[item.get('key')] = mapped
+        plex_results = mirror_plex_all(cfg, final_keys, projection, preserve=preserve, exact_order=True)
         # 2.5) 对仍有未入库条目的榜单触发 MusicOps 补下入库。
         if os.environ.get('MUSICOPS_SKIP_INGEST') != '1':
             try:

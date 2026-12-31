@@ -63,7 +63,7 @@ def load_projection(config):
 
 
 def _load_nav_db_projection(nav_db):
-    """只读加载 Navidrome 最新入库曲目，补齐 catalog-map 尚未刷新的新歌。"""
+    """只读加载 Navidrome 最新入库的 3000 首曲目，补齐 catalog-map 尚未刷新的新歌（避免全表扫描拖慢定时任务）。"""
     if not nav_db or not Path(nav_db).exists():
         return {}
     try:
@@ -72,7 +72,7 @@ def _load_nav_db_projection(nav_db):
         try:
             rows = db.execute(
                 'SELECT id,title,artist,album,album_artist,compilation,duration '
-                'FROM media_file WHERE missing=0').fetchall()
+                'FROM media_file WHERE missing=0 ORDER BY rowid DESC LIMIT 3000').fetchall()
         finally:
             db.close()
     except Exception:
@@ -93,11 +93,34 @@ def _load_nav_db_projection(nav_db):
     return projection
 
 
+def merge_live_nav_projection(projection, nav_db):
+    """Overlay read-only Navidrome rows onto catalog-map projection."""
+    projection = projection or {}
+    base_nav = projection.get('nav_tracks') or {}
+    base_items = projection.get('items') or {}
+    live = _load_nav_db_projection(nav_db)
+    live_nav = live.get('nav_tracks') or {}
+    if not live_nav:
+        return projection
+    nav_tracks = dict(base_nav)
+    items = dict(base_items)
+    added = 0
+    for nav_id, key in live_nav.items():
+        if nav_tracks.get(nav_id):
+            continue
+        nav_tracks[nav_id] = key
+        items[key] = live['items'][key]
+        added += 1
+    if not added:
+        return projection
+    return dict(projection, nav_tracks=nav_tracks, items=items)
+
+
 def match_hot_tracks(tracks, projection, client=None, nav_db=None):
     """用共享 catalog-map 做归一化匹配（标题/歌手/日文/括号/专辑/时长）；
     仅当 catalog-map 缺失/为空时回退 search3，避免慢盘全表扫描或每首打爆 Navidrome。"""
     rac = _rac_module()
-    projection = projection or {}
+    projection = merge_live_nav_projection(projection, nav_db)
     index = rac.build_catalog_index(projection)
     has_catalog = bool(index.get('tracks'))
     used_guids = set()
@@ -147,7 +170,7 @@ def ingest_missing(config, missing):
         before_threads = {t.ident for t in threading.enumerate()}
         result = musicops_bridge.process_playlist(
             SOURCE, subscribe=False, platform='netease',
-            interval_hours=24, complete_album=True)
+            interval_hours=24, complete_album=True, priority=2)
         # 大歌单在音乐桥内会启动后台分批 enqueue 线程；短进程必须等待它完成，避免任务未真正入队。
         deadline = time.time() + 300
         for thread in list(threading.enumerate()):
@@ -221,6 +244,7 @@ def _nav_playlist_ids(config, client, pid):
 def mirror_hot_plex(config, projection, chart_keys, preserve=True, active_count=None):
     """把活跃热歌榜镜像到 Plex 全部账号；本月内保留已上榜旧曲目。"""
     pin = _pin_module()
+    cleanup_stale_tmp_playlists(config)
     latest = [str(k) for k in (chart_keys or []) if k]
     if active_count is not None and int(active_count) > 0 and not latest:
         msg = 'projection missing: active_ids=%d but chart_keys empty; skip plex deletion' % int(active_count)
@@ -355,6 +379,62 @@ def run_archive_month_cli(config, month):
     return 0 if ok else 1
 
 
+def cleanup_stale_tmp_playlists(config, stale_seconds=1800):
+    """删除历史中断运行遗留的 ' [tmp-<ts>]' / ' [sync-tmp-<ns>]' Plex 临时歌单（仅清理过期残留）。"""
+    import re as _re
+    import xml.etree.ElementTree as _ET
+    stale_re = _re.compile(r' \[tmp-(\d+)\]\s*$| \[sync-tmp-(\d+)\]\s*$')
+    cutoff_s = time.time() - stale_seconds
+    cutoff_ns = time.time_ns() - stale_seconds * 10 ** 9
+    _pin = _pin_module()
+    tokens = []
+    try:
+        _prefs = _ET.parse(config['plex_preferences']).getroot()
+        if _prefs.get('PlexOnlineToken'):
+            tokens.append(('owner', _prefs.get('PlexOnlineToken')))
+    except Exception:
+        pass
+    try:
+        import bindings as _bindings
+        for _nid, _ent in (_bindings.load(config) or {}).items():
+            _enc = _ent.get('token_enc')
+            if not _enc:
+                continue
+            try:
+                tokens.append((str(_ent.get('plex_name') or _nid), _bindings.decrypt_token(config, _nid, _enc)))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    removed = 0
+    for _label, _token in tokens:
+        try:
+            _status, _body = _pin.plex_request(_token, 'GET', '/playlists', timeout=20)
+            if _status != 200:
+                continue
+            for _pl in _ET.fromstring(_body).iter('Playlist'):
+                _m = stale_re.search(_pl.attrib.get('title') or '')
+                if not _m:
+                    continue
+                _digits = _m.group(1) or _m.group(2)
+                try:
+                    _stale = (float(_digits) > cutoff_ns) if len(_digits) > 12 else (float(_digits) < cutoff_s)
+                except Exception:
+                    continue
+                if not _stale:
+                    continue
+                try:
+                    _pin.plex_request(_token, 'DELETE', '/playlists/' + str(_pl.attrib.get('ratingKey')), timeout=20)
+                    removed += 1
+                except Exception:
+                    pass
+        except Exception:
+            continue
+    if removed:
+        print(time.strftime('%Y-%m-%d %H:%M:%S'), 'stale tmp playlist janitor removed=%d' % removed, flush=True)
+    return removed
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     config = json.loads(Path(CONFIG).read_text(encoding='utf-8'))
@@ -436,7 +516,7 @@ def main(argv=None):
 
     # 镜像活跃热歌榜到 Plex 全部账号（月度切换时先归档旧月副本）
     nav_tracks = (projection or {}).get('nav_tracks') or {}
-    chart_keys = [str(nav_tracks.get(song_id) or '') for song_id in active_ids]
+    chart_keys = [str(nav_tracks[song_id]) for song_id in active_ids if nav_tracks.get(song_id)]
     plex_result = mirror_hot_plex(config, projection, chart_keys, preserve=preserve, active_count=len(active_ids))
 
     if switched:

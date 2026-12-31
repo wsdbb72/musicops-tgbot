@@ -239,6 +239,61 @@ def _track_identity(track):
     return str(track.get('guid') or '') or ('nav:' + str(track.get('nav') or ''))
 
 
+def merge_live_nav_projection(projection, nav_db):
+    """Overlay read-only Navidrome rows onto catalog-map projection.
+
+    Newly ingested tracks that have not reached catalog-map.json yet are still
+    matched and written back to Navidrome; Plex-only keys remain untouched so
+    callers can keep mirroring the subset Plex already knows."""
+    projection = projection or {}
+    base_nav = projection.get('nav_tracks') or {}
+    base_items = projection.get('items') or {}
+    live = _load_nav_live_projection(nav_db)
+    live_nav = live.get('nav_tracks') or {}
+    if not live_nav:
+        return projection
+    nav_tracks = dict(base_nav)
+    items = dict(base_items)
+    added = 0
+    for nav_id, key in live_nav.items():
+        if nav_tracks.get(nav_id):
+            continue
+        nav_tracks[nav_id] = key
+        items[key] = live['items'][key]
+        added += 1
+    if not added:
+        return projection
+    return dict(projection, nav_tracks=nav_tracks, items=items)
+
+
+def _load_nav_live_projection(nav_db):
+    if not nav_db or not Path(nav_db).exists():
+        return {'nav_tracks': {}, 'items': {}}
+    try:
+        import sqlite3
+        db = sqlite3.connect('file:' + str(nav_db) + '?mode=ro', uri=True, timeout=5)
+        try:
+            rows = db.execute(
+                'SELECT id,title,artist,album,album_artist,compilation,duration '
+                'FROM media_file WHERE missing=0 ORDER BY rowid DESC LIMIT 3000').fetchall()
+        finally:
+            db.close()
+    except Exception:
+        return {'nav_tracks': {}, 'items': {}}
+    projection = {'nav_tracks': {}, 'items': {}}
+    for sid, title, artist, album, album_artist, compilation, duration in rows:
+        if not title:
+            continue
+        key = 'nav:' + str(sid)
+        projection['nav_tracks'][str(sid)] = key
+        projection['items'][key] = {
+            'title': title, 'artist': artist or album_artist or '',
+            'album': album or '', 'duration': duration or 0,
+            'guid': key, 'compilation': compilation or 0,
+        }
+    return projection
+
+
 def build_catalog_index(projection):
     """从 catalog-map.json 构建按标题/专辑分组的可匹配曲目列表。"""
     nav_tracks = projection.get('nav_tracks') or {}
@@ -619,10 +674,10 @@ def update_navidrome_charts(cfg, payloads, client, preserve=None):
             continue
         current = nav_existing_ids(cfg, pid) if pid else None
         if pid and keep_existing and current is None:
-            results.append({'key': chart['key'], 'name': chart['name'], 'action': 'error',
-                            'playlist_id': pid, 'count': 0, 'retryable': True,
-                            'error': '无法读取原歌单，已跳过替换，请稍后重试'})
-            log('navidrome %s ERROR %s' % (chart['name'], results[-1]['error']))
+            results.append({"key": chart["key"], "name": chart["name"], "action": "error",
+                            "playlist_id": pid, "count": 0, "retryable": True,
+                            "error": "无法读取原歌单，已跳过替换，请稍后重试"})
+            log("navidrome %s ERROR %s" % (chart["name"], results[-1]["error"]))
             continue
         if pid and keep_existing and current:
             nav_ids = merge_unique(nav_ids, current)
@@ -1069,7 +1124,7 @@ def ingest_missing_charts(cfg, payloads, state_path=None):
                 lines = sanitize_apple_chart_lines(albums)
                 saved = mb._save_and_enqueue_lines(
                     'Apple Music %s 热门歌曲所属专辑榜 Top %d' % (chart['region'].upper(), len(lines)),
-                    lines, 'applemusic-chart', subscribe=False, interval_hours=24)
+                    lines, 'applemusic-chart', subscribe=False, interval_hours=24, priority=2)
                 result = {
                     'playlist_id': (saved or {}).get('playlist_id'),
                     'queued': (saved or {}).get('queued'),
@@ -1111,6 +1166,63 @@ def run_archive_month_cli(cfg, month):
     return 0 if ok else 1
 
 
+def cleanup_stale_tmp_playlists(cfg, stale_seconds=1800):
+    """删除历史中断运行遗留的 ' [tmp-<ts>]' / ' [sync-tmp-<ns>]' Plex 临时歌单。
+
+    只清理时间戳早于 stale_seconds 的残留；并发运行中的新临时歌单不会被误删。
+    覆盖 owner 与全部绑定账户，同时兜底 library_sync 的 [sync-tmp-...] 残留。
+    """
+    stale_re = re.compile(r' \[tmp-(\d+)\]\s*$| \[sync-tmp-(\d+)\]\s*$')
+    cutoff_s = time.time() - stale_seconds
+    cutoff_ns = time.time_ns() - stale_seconds * 10 ** 9
+    tokens = []
+    try:
+        _prefs = ET.parse(cfg['plex_preferences']).getroot()
+        if _prefs.get('PlexOnlineToken'):
+            tokens.append(('owner', _prefs.get('PlexOnlineToken')))
+    except Exception:
+        pass
+    try:
+        from bindings import load as _load_bindings, decrypt_token as _decrypt_token
+        for _nid, _ent in (_load_bindings(cfg) or {}).items():
+            _enc = _ent.get('token_enc')
+            if not _enc:
+                continue
+            try:
+                tokens.append((str(_ent.get('plex_name') or _nid), _decrypt_token(cfg, _nid, _enc)))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    removed = 0
+    for _label, _token in tokens:
+        try:
+            _status, _body = plex_request(_token, 'GET', '/playlists', timeout=20)
+            if _status != 200:
+                continue
+            for _pl in ET.fromstring(_body).iter('Playlist'):
+                _m = stale_re.search(_pl.attrib.get('title') or '')
+                if not _m:
+                    continue
+                _digits = _m.group(1) or _m.group(2)
+                try:
+                    _stale = (float(_digits) > cutoff_ns) if len(_digits) > 12 else (float(_digits) < cutoff_s)
+                except Exception:
+                    continue
+                if not _stale:
+                    continue
+                try:
+                    plex_request(_token, 'DELETE', '/playlists/' + str(_pl.attrib.get('ratingKey')), timeout=20)
+                    removed += 1
+                except Exception:
+                    pass
+        except Exception:
+            continue
+    if removed:
+        log('stale tmp playlist janitor removed=%d' % removed)
+    return removed
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     started = time.time()
@@ -1120,6 +1232,7 @@ def main(argv=None):
         return 0
     try:
         cfg = json.loads(CONFIG_PATH.read_text(encoding='utf-8'))
+        cleanup_stale_tmp_playlists(cfg)
         if '--archive-month' in argv:
             idx = argv.index('--archive-month')
             if idx + 1 >= len(argv):
@@ -1143,8 +1256,11 @@ def main(argv=None):
         fetched = fetch_all_charts()
         projection_path = Path(cfg['state_dir']) / 'catalog-map.json'
         projection = json.loads(projection_path.read_text(encoding='utf-8'))
-        index = build_catalog_index(projection)
-        log('catalog tracks=%d' % len(index['tracks']))
+        base_nav_tracks = projection.get('nav_tracks') or {}
+        live_projection = merge_live_nav_projection(projection, cfg.get('nav_db'))
+        index = build_catalog_index(live_projection)
+        log('catalog tracks=%d (catalog=%d live=%d)' % (
+            len(index['tracks']), len(projection.get('nav_tracks') or {}), len(live_projection.get('nav_tracks') or {})))
         payloads = {}
         chart_keys = {}
         for chart in CHARTS:
@@ -1171,7 +1287,10 @@ def main(argv=None):
                 'plex_ids': [track['plex'] for track in tracks],
                 'album_count': len(albums),
             }
-            chart_keys[chart['key']] = [track['plex'] for track in tracks]
+            chart_keys[chart['key']] = [
+                str(base_nav_tracks[track['nav']]) for track in tracks
+                if base_nav_tracks.get(track['nav'])
+            ]
             log('%s matched=%d/%d%s' % (
                 chart['name'], len(tracks), len(entries),
                 (' albums=%d' % len(albums)) if chart['kind'] == 'albums' else ''))

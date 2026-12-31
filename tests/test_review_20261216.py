@@ -143,12 +143,26 @@ def test_restore_playlist_after_failure_replays_original_ids(monkeypatch):
     calls = []
 
     class FakeClient:
+        """有状态替身：恢复后的回读校验需要 getPlaylist 反映 create/append 的实际效果。"""
+
+        def __init__(self):
+            self.state = []
+
         def call(self, ep, **kw):
             calls.append((ep, kw))
+            if ep == 'createPlaylist':
+                self.state = list(kw.get('songId') or [])
+                return {'playlist': {'id': kw.get('playlistId') or 'new-pl'}}
+            if ep == 'updatePlaylist' and kw.get('songIdToAdd'):
+                self.state = self.state + list(kw['songIdToAdd'])
+                return {'status': 'ok'}
+            if ep == 'getPlaylist':
+                return {'playlist': {'id': kw.get('id'), 'entry': [{'id': sid} for sid in self.state]}}
             return {}
 
     ids = [f'id-{i}' for i in range(205)]
-    assert pi._restore_playlist_after_failure(FakeClient(), 'pl-1', 'Old', ids) is True
+    client = FakeClient()
+    assert pi._restore_playlist_after_failure(client, 'pl-1', 'Old', ids) is True
     assert calls[0][0] == 'createPlaylist' and calls[0][1].get('playlistId') == 'pl-1'
     assert calls[0][1].get('songId') == ids[:200]
     assert calls[1][0] == 'updatePlaylist' and calls[1][1].get('songIdToAdd') == ids[200:]

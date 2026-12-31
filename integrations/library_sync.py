@@ -211,6 +211,44 @@ class Sync:
             return True
         return playlist_base_name(snapshot.get('name')) in names
 
+    def pending_write_intent_keys(self):
+        """读取未完成的 Navidrome 写入意图（playlist-write-intents/），返回 (nav_ids, names)。
+
+        意图存在说明该歌单正处于写入中断态（Navidrome 侧可能残缺），同步必须跳过它。
+        """
+        cached = getattr(self, '_write_intent_cache', None)
+        if cached is not None:
+            return cached
+        state_dir = Path((self.cfg or {}).get('state_dir') or '') / 'playlist-write-intents'
+        nav_ids, names = set(), set()
+        try:
+            paths = list(state_dir.glob('*.json'))
+        except OSError:
+            paths = []
+        for path in paths:
+            if path.name.endswith('.tmp'):
+                continue
+            try:
+                data = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if data.get('nav_pl_id'):
+                nav_ids.add(str(data['nav_pl_id']))
+            name = str(data.get('name') or '').strip()
+            if name:
+                names.add(name)
+        self._write_intent_cache = (nav_ids, names)
+        return self._write_intent_cache
+
+    def has_pending_write_intent(self, nav_id, snapshot=None):
+        intent_nav_ids, intent_names = self.pending_write_intent_keys()
+        if nav_id and str(nav_id) in intent_nav_ids:
+            return True
+        name = str((snapshot or {}).get('name') or '').strip()
+        return bool(name) and name in intent_names
+
     def check_budget(self):
         if time.monotonic() > self.deadline:
             raise SyncBudgetExceeded('Account synchronization budget reached; durable operations resume next run')
@@ -696,6 +734,10 @@ class Sync:
                 pair['conflict'] = {'nav': ns, 'plex': ps, 'time': time.time()};self.save()
                 # Preserve both live originals. User-facing status exposes this conflict for explicit choice.
                 self.report['conflicts'] += 1;continue
+            if plan == 'to_plex' and self.has_pending_write_intent(pair.get('nav'), ns):
+                # Navidrome 侧存在未完成写入意图（可能残缺），禁止把缩水结果同步覆盖 Plex，
+                # 等订阅同步自愈补全后（意图清除）再恢复正常镜像。
+                self.report['write_intent_deferred'] += 1;continue
             if not pending:
                 if plan == 'to_plex':
                     if not ns_mapped['songs']:
@@ -736,6 +778,9 @@ class Sync:
                 if key in used or not snapshot['songs'] or snapshot['name'].startswith('已删除 · '):
                     continue
                 if source=='nav' and key in unsupported:continue
+                if source == 'nav' and self.has_pending_write_intent(key, snapshot):
+                    # 同上：Navidrome 侧写入中断态的新镜像也不建立，防止残缺态扩散到 Plex。
+                    self.report['write_intent_deferred'] += 1;continue
                 if source == 'nav':
                     sync_snapshot = self.mapped_snapshot(snapshot)
                     if not sync_snapshot['songs']:

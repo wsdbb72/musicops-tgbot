@@ -649,6 +649,9 @@ def test_sync_single_subscription_preserves_remote_order_and_user_extras(tmp_pat
     calls = []
 
     class FakeClient:
+        def __init__(self):
+            self.state = ['s3', 's1', 'manual-9']
+
         def call(self, op, **kwargs):
             calls.append((op, kwargs))
             if op == 'getPlaylist':
@@ -657,15 +660,15 @@ def test_sync_single_subscription_preserves_remote_order_and_user_extras(tmp_pat
                         'id': 'pl-1',
                         'name': 'My Sub',
                         'public': False,
-                        'entry': [
-                            {'id': 's3', 'title': 'Song C', 'artist': 'Artist C'},
-                            {'id': 's1', 'title': 'Song A', 'artist': 'Artist A'},
-                            {'id': 'manual-9', 'title': 'Manual Extra', 'artist': 'Other'},
-                        ],
+                        'entry': [{'id': sid} for sid in self.state],
                     }
                 }
             if op == 'createPlaylist':
+                self.state = list(kwargs.get('songId') or [])
                 return {'playlist': {'id': kwargs.get('playlistId', 'pl-1')}}
+            if op == 'updatePlaylist' and kwargs.get('songIdToAdd'):
+                self.state = self.state + list(kwargs['songIdToAdd'])
+                return {'status': 'ok'}
             return {}
 
     monkeypatch.setattr(pi, 'client_for', lambda service, uid: FakeClient())
@@ -779,12 +782,22 @@ def test_sync_single_subscription_reads_existing_playlist_via_nav_db_without_htt
     calls = []
 
     class FakeClient:
+        def __init__(self):
+            self.state = []
+
         def call(self, op, **kwargs):
             calls.append((op, kwargs))
-            if op in ('getPlaylist', 'getPlaylists'):
+            if op == 'getPlaylists':
                 raise AssertionError(f'nav_db 可直读时不应调用 HTTP {op}')
+            if op == 'getPlaylist':
+                # 仅用于重写后的写后校验回读，非歌单查找回退
+                return {'playlist': {'id': kwargs.get('id'), 'entry': [{'id': sid} for sid in self.state]}}
             if op == 'createPlaylist':
+                self.state = list(kwargs.get('songId') or [])
                 return {'playlist': {'id': kwargs.get('playlistId', 'pl-db')}}
+            if op == 'updatePlaylist' and kwargs.get('songIdToAdd'):
+                self.state = self.state + list(kwargs['songIdToAdd'])
+                return {'status': 'ok'}
             return {}
 
     monkeypatch.setattr(pi, 'client_for', lambda service, uid: FakeClient())

@@ -93,10 +93,18 @@ def test_rematch_falls_back_to_nav_db_when_catalog_map_incomplete(tmp_path, monk
     calls = []
 
     class FakeClient:
+        """有状态替身：重写后的回读校验需要 getPlaylist 反映 createPlaylist 的实际效果。"""
+
+        def __init__(self):
+            self.state = []
+
         def call(self, ep, **kw):
             calls.append((ep, kw))
             if ep == 'createPlaylist':
+                self.state = list(kw.get('songId') or [])
                 return {'playlist': {'id': kw.get('playlistId', 'pl-1')}}
+            if ep == 'getPlaylist':
+                return {'playlist': {'id': kw.get('id'), 'entry': [{'id': sid} for sid in self.state]}}
             return {}
 
     monkeypatch.setattr(pi, 'client_for', lambda service, uid_arg: FakeClient())

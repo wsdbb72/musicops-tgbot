@@ -1223,6 +1223,23 @@ def cleanup_stale_tmp_playlists(cfg, stale_seconds=1800):
     return removed
 
 
+def detect_month_switch_charts(month_state, now_month, charts):
+    """跨月归档错过窗口的幂等自愈检测：任何一轮刷新发现某榜单 active_month 落后于
+    当前自然月（无论落后几个月、也不管 00:20 窗口是否错过），都返回该榜单需要补做的
+    归档月份 {chart_key: old_month}；归档与切换本身幂等，失败下轮自动重试。"""
+    import pin_chart_playlists as pin
+    switch_old_months = {}
+    for chart in charts:
+        key = _chart_state_key(chart)
+        entry = (month_state.get('charts') or {}).get(key)
+        prev_month = entry.get('active_month') if isinstance(entry, dict) else None
+        if not prev_month:
+            pin.chart_month_state(month_state, key, now=time.time())
+        elif prev_month < now_month:
+            switch_old_months[chart['key']] = prev_month
+    return switch_old_months
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     started = time.time()
@@ -1242,15 +1259,7 @@ def main(argv=None):
         import pin_chart_playlists as pin
         now_month = pin.current_month()
         month_state = pin.load_monthly_state(cfg)
-        switch_old_months = {}
-        for chart in CHARTS:
-            key = _chart_state_key(chart)
-            entry = (month_state.get('charts') or {}).get(key)
-            prev_month = entry.get('active_month') if isinstance(entry, dict) else None
-            if not prev_month:
-                pin.chart_month_state(month_state, key, now=time.time())
-            elif prev_month < now_month:
-                switch_old_months[chart['key']] = prev_month
+        switch_old_months = detect_month_switch_charts(month_state, now_month, CHARTS)
 
         # 1) 拉取 + 匹配阶段：不占用 integration.lock，也不长时间占用任何数据库写事务。
         fetched = fetch_all_charts()

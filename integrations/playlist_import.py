@@ -34,6 +34,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from pathlib import Path
 
+import write_intent
+
 try:
     import fcntl
 except ImportError:
@@ -2460,33 +2462,66 @@ def _sync_single_subscription(service, record, prefetched_playlist=None):
         )
         if is_pure_tail_append:
             tail_ids = desired_ids[len(existing_ids):]
+            base_len = len(existing_ids)
             for offset in range(0, len(tail_ids), WRITE_BATCH_SIZE):
                 chunk = tail_ids[offset:offset + WRITE_BATCH_SIZE]
                 if chunk:
-                    client.call('updatePlaylist', playlistId=nav_pl_id, songIdToAdd=chunk)
+                    _append_chunk_with_retry(client, nav_pl_id, chunk, desired_ids, base_len + offset)
         else:
             reordered = playlist_exists and bool(existing_ids)
-            first_chunk = desired_ids[:WRITE_BATCH_SIZE]
-            create_args = {'name': pl_name, 'songId': first_chunk, 'public': 'false'}
-            if playlist_exists and nav_pl_id:
-                create_args['playlistId'] = nav_pl_id
             rewrite_existing_id = nav_pl_id if (playlist_exists and nav_pl_id) else ''
+            intent_key = None
+            if rewrite_existing_id and write_intent is not None:
+                # 写入前持久化恢复意图：中途被杀（如 systemd 超时 SIGTERM）时下轮启动自愈补全
+                intent_key = str(record.get('playlist_id') or rewrite_existing_id)
+                write_intent.save_intent(service.config, intent_key, {
+                    'nav_pl_id': rewrite_existing_id,
+                    'name': pl_name,
+                    'expected_ids': list(desired_ids),
+                    'previous_ids': list(existing_ids),
+                    'owner_uid': nav_uid,
+                    'source': 'subscription-sync',
+                })
             try:
-                res = client.call('createPlaylist', **create_args)
-                created_pl = (res or {}).get('playlist') or {}
-                returned_id = str(created_pl.get('id') or nav_pl_id or '')
-                if not returned_id:
-                    raise AccountError('write_failed', 'Navidrome 未确认歌单创建或重写。')
-                nav_pl_id = returned_id
-                for offset in range(WRITE_BATCH_SIZE, len(desired_ids), WRITE_BATCH_SIZE):
-                    chunk = desired_ids[offset:offset + WRITE_BATCH_SIZE]
-                    if chunk:
-                        client.call('updatePlaylist', playlistId=nav_pl_id, songIdToAdd=chunk)
+                if rewrite_existing_id:
+                    if not _rewrite_playlist_inplace(client, rewrite_existing_id, pl_name, desired_ids):
+                        raise AccountError('temporary', '歌单重写后回读校验未通过 %s（恢复意图已保留）' % rewrite_existing_id)
+                else:
+                    first_chunk = desired_ids[:WRITE_BATCH_SIZE]
+                    res = client.call('createPlaylist', name=pl_name, songId=list(first_chunk), public='false')
+                    created_pl = (res or {}).get('playlist') or {}
+                    returned_id = str(created_pl.get('id') or '')
+                    if not returned_id:
+                        raise AccountError('write_failed', 'Navidrome 未确认歌单创建或重写。')
+                    nav_pl_id = returned_id
+                    for offset in range(WRITE_BATCH_SIZE, len(desired_ids), WRITE_BATCH_SIZE):
+                        chunk = desired_ids[offset:offset + WRITE_BATCH_SIZE]
+                        if chunk:
+                            _append_chunk_with_retry(client, nav_pl_id, chunk, desired_ids, offset)
+                    # 新建歌单没有旧内容可破坏：回读校验尽力而为（失败仅告警），
+                    # 万一残缺由下一轮增量同步的重写路径（带恢复意图）自动补齐
+                    try:
+                        actual_ids = _nav_playlist_ids(client, nav_pl_id)
+                        if actual_ids is not None and actual_ids != list(desired_ids):
+                            logger.warning('歌单新建后回读校验不一致 %s: 实际 %d 首, 期望 %d 首',
+                                           nav_pl_id, len(actual_ids), len(desired_ids))
+                    except Exception as verify_err:
+                        logger.warning('歌单新建后回读校验异常 %s: %s（下一轮增量同步自动补齐）',
+                                       nav_pl_id, verify_err)
             except Exception:
                 # 首块 createPlaylist(playlistId=...) 已清空旧内容时，分批追加失败不能留下被截断的歌单。
                 if rewrite_existing_id:
-                    _restore_playlist_after_failure(client, rewrite_existing_id, pl_name, existing_ids)
+                    restored = False
+                    try:
+                        restored = _rewrite_playlist_inplace(client, rewrite_existing_id, pl_name, list(existing_ids))
+                    except Exception as err:
+                        logger.warning('歌单重写失败后恢复原曲目失败 %s: %s', rewrite_existing_id, err)
+                    if restored and intent_key:
+                        # 即时恢复成功才清除意图；恢复也失败时保留意图等待下轮自愈
+                        write_intent.clear_intent(service.config, intent_key)
                 raise
+            if intent_key:
+                write_intent.clear_intent(service.config, intent_key)
             comment_sent = False
             try:
                 update_kwargs = {'playlistId': nav_pl_id, 'public': 'false'}
@@ -2545,22 +2580,166 @@ def _parse_song_count(value):
     return None
 
 
+# ── 写入意图（recovery journal）+ 幂等重写 + 超时自愈 ──
+# 与 daily.Client.call 一致的瞬态网络错误集合；Subsonic 业务失败（status=failed）除
+# 明确 code=70 外同样按瞬态处理（服务端高负载下常表现为 5xx/内部超时）。
+_TRANSIENT_WRITE_ERRORS = (TimeoutError, urllib.error.URLError, ConnectionError, OSError)
+WRITE_RETRY_MAX_ATTEMPTS = 4    # 分批写入整轮重试上限（每轮之间指数退避）
+WRITE_RETRY_BASE_DELAY = 2.0
+
+
+def _is_transient_write_error(err):
+    if isinstance(err, _TRANSIENT_WRITE_ERRORS):
+        return True
+    if isinstance(err, RuntimeError) and not _is_explicit_playlist_missing(err):
+        return True
+    return False
+
+
+def _nav_playlist_ids(client, playlist_id):
+    """回读歌单当前完整曲目顺序（读请求自带重试）。歌单明确不存在返回 None。"""
+    try:
+        pl = (client.call('getPlaylist', id=playlist_id) or {}).get('playlist') or {}
+    except Exception as err:
+        if _is_explicit_playlist_missing(err):
+            return None
+        raise
+    return [str(x.get('id')) for x in (pl.get('entry') or []) if x.get('id')]
+
+
+def _append_chunk_with_retry(client, playlist_id, chunk, desired_ids, base_len):
+    """追加一个分块。瞬时失败先回读实际内容确认上一请求是否已在服务端生效，
+    未生效才退避重试（幂等）；已生效则直接继续，绝不盲目重试造成重复追加。"""
+    target_len = base_len + len(chunk)
+    delay = WRITE_RETRY_BASE_DELAY
+    last_err = None
+    for attempt in range(WRITE_RETRY_MAX_ATTEMPTS):
+        try:
+            client.call('updatePlaylist', playlistId=playlist_id, songIdToAdd=list(chunk))
+            return True
+        except Exception as err:
+            if not _is_transient_write_error(err):
+                raise
+            last_err = err
+            actual = _nav_playlist_ids(client, playlist_id) or []
+            if actual and actual == [str(x) for x in desired_ids[:len(actual)]] and len(actual) >= target_len:
+                return True  # 客户端超时但服务端实际已写入完整块
+            if attempt + 1 < WRITE_RETRY_MAX_ATTEMPTS:
+                time.sleep(delay)
+                delay *= 2
+    if last_err is not None:
+        raise last_err
+    return False
+
+
+def _rewrite_playlist_inplace(client, playlist_id, name, desired_ids):
+    """原地重写歌单为 desired_ids：首块 createPlaylist(playlistId=...) 覆盖式替换 +
+    分批追加；瞬时网络错误按指数退避重试，任何一轮失败都从头重写（首块替换保证幂等），
+    全部写入后回读校验完整顺序。返回 True=校验通过；False=重试耗尽仍未通过。
+
+    首块替换是破坏性操作：调用方必须在调用前持久化恢复意图（write_intent.save_intent）。
+    """
+    desired_ids = [str(x) for x in desired_ids]
+    if not playlist_id or not desired_ids:
+        return False
+    last_error = None
+    for attempt in range(WRITE_RETRY_MAX_ATTEMPTS):
+        try:
+            client.call('createPlaylist', playlistId=playlist_id, name=name or 'playlist',
+                        songId=list(desired_ids[:WRITE_BATCH_SIZE]), public='false')
+            base = WRITE_BATCH_SIZE
+            while base < len(desired_ids):
+                chunk = desired_ids[base:base + WRITE_BATCH_SIZE]
+                _append_chunk_with_retry(client, playlist_id, chunk, desired_ids, base)
+                base += len(chunk)
+            if _nav_playlist_ids(client, playlist_id) == desired_ids:
+                return True
+            last_error = RuntimeError('重写后回读校验不一致')
+        except Exception as err:
+            if not _is_transient_write_error(err):
+                raise
+            last_error = err
+        if attempt + 1 < WRITE_RETRY_MAX_ATTEMPTS:
+            time.sleep(WRITE_RETRY_BASE_DELAY * (2 ** attempt))
+    if last_error is not None:
+        logger.error('歌单原地重写重试 %d 次后仍未通过校验 %s: %s',
+                     WRITE_RETRY_MAX_ATTEMPTS, playlist_id, last_error)
+    return False
+
+
 def _restore_playlist_after_failure(client, playlist_id, name, original_ids):
-    """歌单被原地重写后，后续分块追加失败时尽量恢复原曲目，避免留下被截断的歌单。"""
+    """歌单被原地重写后，后续分块追加失败时尽量恢复原曲目，避免留下被截断的歌单。
+
+    带分批退避重试与写后校验；恢复失败时由调用方保留写入意图，等待下轮启动自愈。
+    """
     if not playlist_id or not original_ids:
         return False
     try:
-        first = list(original_ids[:WRITE_BATCH_SIZE])
-        client.call('createPlaylist', playlistId=playlist_id, name=name or 'playlist', songId=first, public='false')
-        for offset in range(WRITE_BATCH_SIZE, len(original_ids), WRITE_BATCH_SIZE):
-            chunk = list(original_ids[offset:offset + WRITE_BATCH_SIZE])
-            if chunk:
-                client.call('updatePlaylist', playlistId=playlist_id, songIdToAdd=chunk)
-        _ensure_nav_playlist_signature(client, playlist_id)
-        return True
+        restored = _rewrite_playlist_inplace(client, playlist_id, name, list(original_ids))
+        if restored:
+            _ensure_nav_playlist_signature(client, playlist_id)
+        return restored
     except Exception as err:
         logger.warning('歌单重写失败后恢复原曲目失败 %s: %s', playlist_id, err)
         return False
+
+
+def heal_pending_write_intents(service, lock_wait_seconds: float = 0.0):
+    """启动时自愈：扫描未完成写入意图，把残缺歌单补全/恢复到 expected_ids。
+
+    歌单已等于 expected_ids（上次其实写完但没来得及校验/清意图）时直接清除意图；
+    重写成功并通过回读校验后清除意图；失败保留意图等待下一轮，绝不静默删除意图。
+    """
+    config = getattr(service, 'config', None) or {}
+    if write_intent is None:
+        return {'checked': 0, 'healed': 0, 'failed': 0, 'details': [], 'skipped': True}
+    intents = write_intent.load_intents(config)
+    summary = {'checked': 0, 'healed': 0, 'failed': 0, 'details': []}
+    if not intents:
+        return summary
+    state_dir = config.get('state_dir') or '.'
+    with _integration_lock(state_dir, wait_seconds=lock_wait_seconds) as acquired:
+        if not acquired:
+            logger.info('integration.lock 占用，跳过本轮写入意图自愈，下一轮重试')
+            summary['skipped'] = True
+            return summary
+        for key, intent in sorted(intents.items()):
+            summary['checked'] += 1
+            detail = {'key': key}
+            nav_pl_id = str(intent.get('nav_pl_id') or '').strip()
+            expected = [str(x) for x in (intent.get('expected_ids') or []) if x]
+            name = str(intent.get('name') or 'playlist')
+            owner_uid = str(intent.get('owner_uid') or '').strip()
+            try:
+                if not nav_pl_id or not expected or not owner_uid:
+                    raise RuntimeError('意图缺少 nav_pl_id/expected_ids/owner_uid，无法自愈')
+                client = client_for(service, owner_uid)
+                current = _nav_playlist_ids(client, nav_pl_id)
+                if current is not None and current == expected:
+                    write_intent.clear_intent(config, key)
+                    summary['healed'] += 1
+                    detail.update(status='already_ok')
+                elif current is None:
+                    # 歌单已不存在（如被手动删除）：保留意图并暴露，不做破坏性重建
+                    summary['failed'] += 1
+                    detail.update(status='nav_missing')
+                else:
+                    if _rewrite_playlist_inplace(client, nav_pl_id, name, expected):
+                        write_intent.clear_intent(config, key)
+                        summary['healed'] += 1
+                        detail.update(status='healed', nav_count=len(expected))
+                    else:
+                        summary['failed'] += 1
+                        detail.update(status='rewrite_unverified')
+            except Exception as err:
+                summary['failed'] += 1
+                detail.update(status='error', error=str(err)[:120])
+            summary['details'].append(detail)
+            if detail.get('status') in ('healed', 'already_ok'):
+                logger.info('写入意图自愈完成 %s: %s', key, detail['status'])
+            else:
+                logger.warning('写入意图自愈未完成 %s: %s', key, detail)
+    return summary
 
 
 @contextmanager
@@ -2630,6 +2809,12 @@ def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None, l
     state_dir = (getattr(service, 'config', None) or {}).get('state_dir')
     sync_path = sub_sync_store_path(service)
     lock_root = state_dir or str(sync_path.parent)
+    # 启动时优先自愈上一轮写入中断留下的残缺歌单（恢复意图持久化在 playlist-write-intents/）
+    try:
+        heal = heal_pending_write_intents(service, lock_wait_seconds=lock_wait_seconds)
+    except Exception as err:
+        heal = {'checked': 0, 'healed': 0, 'failed': 0, 'error': str(err)[:160]}
+        logger.warning('写入意图自愈异常 %s', err)
     with _locked_store(sync_path):
         store = _read_store_unlocked(sync_path)
     items = store.get('items') if isinstance(store.get('items'), dict) else {}
@@ -2654,16 +2839,18 @@ def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None, l
                     'errors': 0,
                     'skipped': True,
                     'reason': 'busy',
+                    'write_intent_heal': heal,
                     'details': [],
                 }
-        return {'checked': 0, 'updated': 0, 'total_added': 0, 'errors': 0, 'details': []}
+        return {'checked': 0, 'updated': 0, 'total_added': 0, 'errors': 0, 'write_intent_heal': heal, 'details': []}
 
     try:
         supports_prefetch = 'prefetched_playlist' in inspect.signature(_sync_single_subscription).parameters
     except (TypeError, ValueError):
         supports_prefetch = False
 
-    summary = {'checked': 0, 'updated': 0, 'total_added': 0, 'errors': 0, 'details': []}
+    summary = {'checked': 0, 'updated': 0, 'total_added': 0, 'errors': 0,
+               'write_intent_heal': heal, 'details': []}
     for key, rec in targets:
         prefetched = None
         prefetch_failed = False
@@ -2698,6 +2885,7 @@ def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None, l
                         'errors': 0,
                         'skipped': True,
                         'reason': 'busy',
+                        'write_intent_heal': heal,
                         'details': [],
                     }
                 summary['skipped'] = True
@@ -3710,6 +3898,22 @@ def handle(service, tg, data):
     raise AccountError('invalid', '未知的导入操作。')
 
 
+def _install_sigterm_handler():
+    """systemd 超时杀进程时把 SIGTERM 转成 SystemExit，让 finally/锁释放正常执行。
+
+    写入意图在重写开始前已落盘，所以即使这里来不及清理，下一轮启动自愈也能补全。
+    """
+    import signal
+
+    def _convert(signum, frame):
+        raise SystemExit(128 + int(signum))
+
+    try:
+        signal.signal(signal.SIGTERM, _convert)
+    except (ValueError, OSError):  # pragma: no cover - 非主线程等环境限制
+        pass
+
+
 def _cli_main(argv=None):
     """CLI 入口：供 systemd timer 定期执行订阅歌单增量同步。"""
     import argparse
@@ -3721,6 +3925,7 @@ def _cli_main(argv=None):
     parser.add_argument('--playlist-id', default=None, help='仅同步指定订阅 playlist_id')
     parser.add_argument('--lock-wait-seconds', type=float, default=180.0, help='等待 integration.lock 的最大秒数')
     args = parser.parse_args(argv)
+    _install_sigterm_handler()
 
     cfg_path = Path(args.sync_subscribed)
     cfg = json.loads(cfg_path.read_text(encoding='utf-8'))

@@ -70,7 +70,7 @@ _AUTO_FILL_GUARD = threading.Lock()
 _AUTO_FILL_INFLIGHT = set()
 _NAV_DB_INDEX_GUARD = threading.Lock()
 _NAV_DB_INDEX_CACHE = {}  # (nav_db, uid) -> (expire_monotonic, index)
-_NAV_DB_INDEX_TTL = 30.0
+_NAV_DB_INDEX_TTL = 300.0
 _CATALOG_MAP_GUARD = threading.Lock()
 _CATALOG_MAP_CACHE = {}  # resolved path -> (mtime_ns, size, parsed dict)
 
@@ -2505,6 +2505,15 @@ def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None, l
             if not prefetched or not prefetched.get('tracks'):
                 prefetch_failed = True
 
+        # 预热曲库索引（可能读取大库）必须在拿 integration.lock 之前完成，
+        # 避免全库索引扫描长时间占锁导致其他 Navidrome/Plex 同步超时。
+        nav_uid_prewarm = str(rec.get('nav_uid') or '').strip()
+        if nav_uid_prewarm:
+            try:
+                _load_nav_db_index(service, nav_uid_prewarm)
+                _load_nav_db_index(service, nav_uid_prewarm, prefer_catalog_map=False)
+            except Exception as err:
+                logger.warning('订阅歌单索引预热失败 %s: %s', key, str(err)[:120])
         with _integration_lock(lock_root, wait_seconds=lock_wait_seconds) as acquired:
             if not acquired:
                 logger.info('integration.lock 已被其他任务占用，跳过本轮订阅歌单同步')

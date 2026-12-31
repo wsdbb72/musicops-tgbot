@@ -6,9 +6,10 @@
 
 > **核心引擎项目**：本项目需配合 [wsdbb72/MusicOps](https://github.com/wsdbb72/MusicOps) 后端运行，所有入库任务均由 MusicOps 统一执行无损下载、最佳音质去重（`DSD > 24bit Hi-Res > 16bit CD > 有损`）与全量元数据/封面/带时间轴 LRC 歌词刮削。
 
-## 最新版本（v1.0.47）
+## 最新版本（v1.0.50）
 
-- **v1.0.47**：新增订阅入库完成 Telegram 私聊通知（`integrations/sub_notify.py` + `navidrome-sub-notify.timer`）及账号面板通知开关；`/token` 升级为双轨个人令牌中心，新增「🎵 播放器订阅令牌」（`track_requests:read`、`track_requests:write`）；新增管理员 `/qobuz_auth` 与 `integrations/qobuz_guard.py` + `navidrome-qobuz-guard.timer` 掉线防抖巡检。
+- **v1.0.50**：订阅歌单曲库索引改为 `catalog-map.json` + `navidrome.db` 单列索引增量合并（`catalog-map+delta`）与按主键按需补全，避免机械盘全表扫描 800MB+ 数据库导致 30 分钟超时；加固托管/订阅歌单防墓碑误改名保护与防截断 guard（仅拦截真实缩减），补全 `[tmp-*]` 自清理与 Plex 严格原序同步。
+- **v1.0.47 ~ v1.0.49**：新增订阅入库完成 Telegram 私聊通知（`integrations/sub_notify.py` + `navidrome-sub-notify.timer`）及账号面板通知开关；`/token` 升级为双轨个人令牌中心，新增「🎵 播放器订阅令牌」（`track_requests:read`、`track_requests:write`）；新增管理员 `/qobuz_auth` 与 `integrations/qobuz_guard.py` + `navidrome-qobuz-guard.timer` 掉线防抖巡检。
 - **v1.0.44 ~ v1.0.46**：排行榜全链路升级——5 大榜单（网易云热歌榜 + Apple Music 美/日区热门歌曲与热门专辑）支持 Navidrome/Plex 自动建单、无序号稳定置顶、自定义高清封面、当月增量并入新歌、跨自然月（`Asia/Shanghai`）自动归档（`xxx（YYYY年M月）`）及 Plex「先建后删」安全镜像；加固鉴权与跨仓契约。
 - **v1.0.42 ~ v1.0.43**：新增 `/manga` 漫画入口菜单、库内订阅与新话推送（含单账号限制、频控与明文密码自动撤回）；托管歌单注释署名 `- Presented by MusicOps` 按托管范围幂等维护，不触碰用户自建歌单。
 - **v1.0.36 ~ v1.0.41**：新增 `/ncm_auth` 网易云扫码登录与 Cookie 粘贴兜底、网易云 Cookie 连续失败防抖巡检；`/sub chart` 扩展支持 Apple 热门歌曲所属专辑榜与网易云热歌榜；修复每日推荐与订阅同步锁竞争及旧 RSS 域名问题。

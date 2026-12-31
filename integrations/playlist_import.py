@@ -13,6 +13,7 @@
   * Plex 侧不直接写 —— library_sync 每 5 分钟会把用户新歌单同步过去
 """
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 import hashlib
 import inspect
 import ipaddress
@@ -1067,8 +1068,108 @@ def load_catalog_map_cached(state_dir):
     return dict(data)
 
 
-def _load_catalog_map_index(state_dir: str):
-    """优先从轻量 state_dir/catalog-map.json 构建全库标题索引，避免扫描数百万字歌词的大体积 navidrome.db。"""
+def _load_nav_db_delta_tracks(db, is_admin: bool, libs, since_epoch: float):
+    """按 updated_at / created_at 单列索引分别拉取 catalog-map 之后的新增/变更曲目，
+    避免 OR 条件触发 SQLite 全表扫描大体积 navidrome.db。"""
+    if db is None or not since_epoch or since_epoch <= 0:
+        return None
+    since_dt = datetime.fromtimestamp(max(0.0, float(since_epoch) - 3600.0), tz=timezone.utc)
+    since_iso = since_dt.strftime('%Y-%m-%d %H:%M:%S')
+    allowed_libs = None if is_admin else set(libs or ())
+    modes = (
+        ('id, title, artist, album, album_artist, compilation, duration, missing, library_id', True, True, True),
+        ('id, title, artist, album, album_artist, compilation, duration, missing', True, True, False),
+        ('id, title, artist, album, duration, missing', True, False, False),
+        ('id, title, artist, album, missing', False, False, False),
+    )
+    for query_cols, with_duration, with_compilation, with_lib in modes:
+        try:
+            seen = {}
+            for ts_col in ('updated_at', 'created_at'):
+                for row in db.execute(
+                    f'SELECT {query_cols} FROM media_file WHERE {ts_col} >= ?',
+                    (since_iso,),
+                ).fetchall():
+                    seen[str(row[0])] = row
+            out = []
+            for row in seen.values():
+                album_artist = ''
+                compilation = 0
+                lib_id = None
+                if with_lib:
+                    sid, title, artist, album, album_artist, compilation, duration, missing, lib_id = row
+                elif with_compilation:
+                    sid, title, artist, album, album_artist, compilation, duration, missing = row
+                elif with_duration:
+                    sid, title, artist, album, duration, missing = row
+                else:
+                    sid, title, artist, album, missing = row
+                    duration = 0
+                if missing:
+                    continue
+                if allowed_libs is not None and with_lib and lib_id not in allowed_libs:
+                    continue
+                out.append({
+                    'id': str(sid),
+                    'title': title or '',
+                    'artist': artist or '',
+                    'album': album or '',
+                    'album_artist': album_artist or '',
+                    'compilation': compilation or 0,
+                    'duration': _as_duration(duration),
+                })
+            return out
+        except sqlite3.Error:
+            continue
+    return None
+
+
+def _hydrate_candidates_from_nav_db(service, candidates):
+    """按主键 IN (...) 批量补全少量候选曲目的 album_artist / compilation，避免重匹配时全表扫 nav_db。"""
+    if not candidates:
+        return candidates
+    need_ids = [
+        str(c['id']) for c in candidates
+        if isinstance(c, dict) and c.get('id') and ('album_artist' not in c or 'compilation' not in c)
+    ]
+    if not need_ids:
+        return candidates
+    cfg = getattr(service, 'config', None) or {}
+    nav_db = cfg.get('nav_db')
+    if not nav_db or not Path(nav_db).exists():
+        return candidates
+    meta_by_id = {}
+    try:
+        db_uri = Path(nav_db).resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(db_uri, uri=True, timeout=5)) as db:
+            for start in range(0, len(need_ids), 200):
+                chunk = need_ids[start:start + 200]
+                ph = ','.join('?' for _ in chunk)
+                for row in db.execute(
+                    f'SELECT id, album_artist, compilation FROM media_file WHERE id IN ({ph})',
+                    chunk,
+                ).fetchall():
+                    meta_by_id[str(row[0])] = (row[1] or '', row[2] or 0)
+    except Exception:
+        return candidates
+    if not meta_by_id:
+        return candidates
+    enriched = []
+    for c in candidates:
+        if isinstance(c, dict) and str(c.get('id') or '') in meta_by_id:
+            aa, comp = meta_by_id[str(c['id'])]
+            nc = dict(c)
+            nc.setdefault('album_artist', aa)
+            nc.setdefault('compilation', comp)
+            enriched.append(nc)
+        else:
+            enriched.append(c)
+    return enriched
+
+
+def _load_catalog_map_index(state_dir: str, db=None, is_admin: bool = True, libs=None):
+    """优先从轻量 state_dir/catalog-map.json 构建全库标题索引，并在提供只读 db 时按 updated_at 索引合并增量曲目，
+    避免扫描数百万字歌词的大体积 navidrome.db。"""
     if not state_dir:
         return None
     catalog_path = Path(state_dir) / 'catalog-map.json'
@@ -1084,6 +1185,7 @@ def _load_catalog_map_index(state_dir: str):
             return None
         index = _NavIndex(complete=False, source='catalog-map')
         unmapped = 0
+        seen_ids = set()
         for nav_id, plex_id in nav_tracks.items():
             item = items.get(str(plex_id)) if plex_id is not None else None
             if not isinstance(item, dict):
@@ -1093,8 +1195,10 @@ def _load_catalog_map_index(state_dir: str):
             t_norm = norm(title)
             if not t_norm:
                 continue
+            sid = str(nav_id)
+            seen_ids.add(sid)
             index.setdefault(t_norm, []).append({
-                'id': str(nav_id),
+                'id': sid,
                 'title': title,
                 'artist': item.get('artist') or '',
                 'album': item.get('album') or '',
@@ -1104,6 +1208,32 @@ def _load_catalog_map_index(state_dir: str):
         # 只有投影显式声明完整且不存在未映射项时，才能把“未命中”当成“确定不在库中”。
         explicit_complete = data.get('complete') is True or data.get('index_complete') is True
         index.complete = bool(explicit_complete and unmapped == 0)
+
+        # 若 catalog-map.json 带近期 updated_at（<=48h）且提供了只读 db，通过索引拉取增量变更合并，
+        # 合并后即可作为完整索引使用，避免机械盘上全表扫描 800MB+ navidrome.db 导致 30 分钟超时。
+        updated_at = data.get('updated_at')
+        if db is not None and isinstance(updated_at, (int, float)) and updated_at > 0:
+            age_sec = time.time() - float(updated_at)
+            if -3600 <= age_sec <= 48 * 3600 and len(nav_tracks) > 0:
+                delta = _load_nav_db_delta_tracks(db, is_admin, libs, float(updated_at))
+                if delta is not None:
+                    for item in delta:
+                        t_norm = norm(item.get('title') or '')
+                        if not t_norm:
+                            continue
+                        sid = item['id']
+                        bucket = index.setdefault(t_norm, [])
+                        if sid in seen_ids:
+                            for idx_pos, existing in enumerate(bucket):
+                                if existing.get('id') == sid:
+                                    bucket[idx_pos] = item
+                                    break
+                        else:
+                            seen_ids.add(sid)
+                            bucket.append(item)
+                    if unmapped <= max(50, int(len(nav_tracks) * 0.02)):
+                        index.complete = True
+                        index.source = 'catalog-map+delta'
         return index or None
     except Exception as err:
         logger.debug('读取 catalog-map.json 建索引失败，将回退 nav_db: %s', err)
@@ -1150,7 +1280,12 @@ def _load_nav_db_index(service, uid, prefer_catalog_map: bool = True):
 
             index = None
             if prefer_catalog_map and (is_admin or has_all_libs):
-                index = _load_catalog_map_index(str(cfg.get('state_dir') or '').strip())
+                index = _load_catalog_map_index(
+                    str(cfg.get('state_dir') or '').strip(),
+                    db=db,
+                    is_admin=is_admin,
+                    libs=libs,
+                )
 
             if index is None:
                 with_duration = True
@@ -2240,9 +2375,13 @@ def _sync_single_subscription(service, record, prefetched_playlist=None):
 
     def _rematch_library_index():
         index = _local_library_index()
-        # catalog-map 索引可能不完整且没有 album_artist/compilation 字段；
-        # 重匹配原专辑版本时优先回退到按权限读取的 nav_db 索引。
-        if index is not None and getattr(index, 'source', '') == 'catalog-map':
+        # catalog-map+delta 已具备增量完整性，候选条目可通过主键按需补全 album_artist/compilation，
+        # 无需全表扫描 800MB+ navidrome.db；仅当 catalog-map 未合并增量（complete=False）时才回退 nav_db。
+        if (
+            index is not None
+            and getattr(index, 'source', '') == 'catalog-map'
+            and not getattr(index, 'complete', False)
+        ):
             fallback = _load_nav_db_index(service, nav_uid, prefer_catalog_map=False)
             if fallback is not None:
                 return fallback
@@ -2265,6 +2404,7 @@ def _sync_single_subscription(service, record, prefetched_playlist=None):
                         if str(candidate.get('id') or '') != str(matched_sid):
                             candidates.append(candidate)
                     if candidates:
+                        candidates = _hydrate_candidates_from_nav_db(service, candidates)
                         better = pick(
                             candidates,
                             t.get('title') or '',
@@ -2539,13 +2679,12 @@ def sync_subscribed_playlists(service, only_tg_id=None, only_playlist_id=None, l
             if not prefetched or not prefetched.get('tracks'):
                 prefetch_failed = True
 
-        # 预热曲库索引（可能读取大库）必须在拿 integration.lock 之前完成，
-        # 避免全库索引扫描长时间占锁导致其他 Navidrome/Plex 同步超时。
+        # 预热曲库索引（优先 catalog-map + 索引增量，毫秒级）在拿 integration.lock 之前完成，
+        # 避免全表扫描大体积 navidrome.db 拖慢磁盘或占锁超时。
         nav_uid_prewarm = str(rec.get('nav_uid') or '').strip()
         if nav_uid_prewarm:
             try:
                 _load_nav_db_index(service, nav_uid_prewarm)
-                _load_nav_db_index(service, nav_uid_prewarm, prefer_catalog_map=False)
             except Exception as err:
                 logger.warning('订阅歌单索引预热失败 %s: %s', key, str(err)[:120])
         with _integration_lock(lock_root, wait_seconds=lock_wait_seconds) as acquired:

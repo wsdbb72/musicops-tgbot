@@ -64,6 +64,25 @@ def is_pure_tail_append_intent(desired_ids, existing_ids):
     """待写入序列是现有歌单的纯尾部追加时不会截断任何已有曲目，无需防截断保护。"""
     return (bool(existing_ids) and len(desired_ids) > len(existing_ids)
             and desired_ids[:len(existing_ids)] == existing_ids)
+
+
+def truncation_guard_block(existing_ids, desired_ids, order_changed, allow_truncate, playlist_exists):
+    """防截断保护判定：返回拒绝重写的说明文案，None 表示放行。
+
+    只有「确认在缩减」(待写入数量少于现有数量) 且降幅明显低于阈值、又不是纯尾部追加时才拦截；
+    歌单增长或小幅重排永远放行，避免小歌单因 MIN_FLOOR 误伤正常增改。
+    """
+    if not (playlist_exists and existing_ids and order_changed
+            and len(desired_ids) < len(existing_ids)):
+        return None
+    if is_pure_tail_append_intent(desired_ids, existing_ids) or allow_truncate:
+        return None
+    guard_floor = max(TRUNCATION_GUARD_MIN_FLOOR, int(len(existing_ids) * TRUNCATION_GUARD_RATIO))
+    if len(desired_ids) < guard_floor:
+        return (f'防截断保护中止订阅歌单写入: 现有 {len(existing_ids)} 首, 待写入仅 {len(desired_ids)} 首 '
+                f'(阈值 {guard_floor}), 远程歌单疑似部分拉取。可设置 allow_truncate 显式放行。')
+    return None
+
 MAX_INGEST = 1000          # 手动单次提交 MusicOps 的缺失曲目上限
 AUTO_FILL_LIMIT = 500      # 创建/覆盖歌单后后台自动补齐提交上限（最多 500 首）
 QQ_PAGE_SIZE = 100         # QQ 音乐每页拉取曲目数
@@ -2285,15 +2304,10 @@ def _sync_single_subscription(service, record, prefetched_playlist=None):
 
     # 防截断保护：待写入曲目数明显低于现有歌单（且非显式清空/归档）时拒绝重写，防止远程歌单
     # 部分拉取（如接口超时只返回几百首）被误当成用户大幅删歌，把 2500+ 首歌单覆盖成 800 首。
-    if (playlist_exists and existing_ids and order_changed
-            and not is_pure_tail_append_intent(desired_ids, existing_ids)
-            and not record.get('allow_truncate')):
-        guard_floor = max(TRUNCATION_GUARD_MIN_FLOOR, int(len(existing_ids) * TRUNCATION_GUARD_RATIO))
-        if len(desired_ids) < guard_floor:
-            raise AccountError(
-                'temporary',
-                f'防截断保护中止订阅歌单写入: 现有 {len(existing_ids)} 首, 待写入仅 {len(desired_ids)} 首 '
-                f'(阈值 {guard_floor}), 远程歌单疑似部分拉取。可设置 allow_truncate 显式放行。')
+    guard_message = truncation_guard_block(
+        existing_ids, desired_ids, order_changed, record.get('allow_truncate'), playlist_exists)
+    if guard_message:
+        raise AccountError('temporary', guard_message)
 
     # 4. 写入 Navidrome 私有歌单：纯尾部追加用 updatePlaylist，中间插入或乱序时用 createPlaylist(playlistId=...) 原地保序重写。
     comment_sent = False

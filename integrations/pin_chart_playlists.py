@@ -599,14 +599,22 @@ def nav_admin_credentials(cfg):
 def nav_login(cfg):
     username, password = nav_admin_credentials(cfg)
     body = json.dumps({'username': username, 'password': password}).encode()
-    request = urllib.request.Request(NAV_URL + '/auth/login', data=body,
-                                     headers={'Content-Type': 'application/json'}, method='POST')
-    with urllib.request.urlopen(request, timeout=20) as response:
-        payload = json.load(response)
-    token = payload.get('token')
-    if not token:
-        raise RuntimeError('Navidrome login returned no token')
-    return token
+    last_error = None
+    for attempt in range(4):
+        try:
+            request = urllib.request.Request(NAV_URL + '/auth/login', data=body,
+                                             headers={'Content-Type': 'application/json'}, method='POST')
+            with urllib.request.urlopen(request, timeout=30) as response:
+                payload = json.load(response)
+            token = payload.get('token')
+            if token:
+                return token
+            last_error = RuntimeError('Navidrome login returned no token')
+        except Exception as error:
+            last_error = error
+        if attempt < 3:
+            time.sleep(2 * (attempt + 1))
+    raise last_error
 
 
 def nav_request(token, method, path, data=None, headers=None, timeout=20):
@@ -624,7 +632,13 @@ def nav_request(token, method, path, data=None, headers=None, timeout=20):
 
 
 def nav_list_playlists(token):
-    status, body = nav_request(token, 'GET', '/api/playlist?_sort=name&_order=ASC&_start=0&_end=1000')
+    status, body = 0, b''
+    for attempt in range(3):
+        status, body = nav_request(token, 'GET', '/api/playlist?_sort=name&_order=ASC&_start=0&_end=1000', timeout=30)
+        if status == 200:
+            break
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
     if status != 200:
         raise RuntimeError('Navidrome playlist list failed HTTP %s' % status)
     payload = json.loads(body.decode('utf-8', 'replace'))
@@ -1113,6 +1127,10 @@ def plex_create_playlist(token, machine, title, keys):
             token, 'PUT', '/playlists/%s/items?uri=%s' % (
                 rid, urllib.parse.quote(uri(keys[start:start + 100]), safe='')), timeout=25)
         if put_status not in (200, 201):
+            try:
+                plex_request(token, 'DELETE', '/playlists/' + str(rid), timeout=20)
+            except Exception:
+                pass
             raise RuntimeError('plex append HTTP %s' % put_status)
     return rid
 

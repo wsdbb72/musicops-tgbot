@@ -262,9 +262,17 @@ def mirror_hot_plex(config, projection, chart_keys, preserve=True, active_count=
                 continue
             import urllib.parse
             if old_sources:
-                # 安全替换：先建临时歌单并确认全部分批追加成功，再删旧歌单并改回正式名。
+                # 安全替换：先建临时歌单并严格确认曲目顺序完全一致，再删旧歌单并改回正式名。
                 tmp_title = '%s [tmp-%d]' % (canonical_title, int(time.time()))
                 rid = pin.plex_create_playlist(token, machine, tmp_title, keys)
+                verified = pin.plex_item_ids(token, rid)
+                if [str(x) for x in verified] != [str(k) for k in keys]:
+                    counts['errors'].append('%s: order verification failed' % label)
+                    try:
+                        pin.plex_request(token, 'DELETE', '/playlists/' + str(rid), timeout=20)
+                    except Exception:
+                        pass
+                    continue
                 for item in old_sources:
                     pin.plex_request(token, 'DELETE', '/playlists/' + str(item['ratingKey']))
                 params = urllib.parse.urlencode({
@@ -274,6 +282,14 @@ def mirror_hot_plex(config, projection, chart_keys, preserve=True, active_count=
                 counts['updated'] += 1
             else:
                 rid = pin.plex_create_playlist(token, machine, canonical_title, keys)
+                verified = pin.plex_item_ids(token, rid)
+                if [str(x) for x in verified] != [str(k) for k in keys]:
+                    counts['errors'].append('%s: order verification failed' % label)
+                    try:
+                        pin.plex_request(token, 'DELETE', '/playlists/' + str(rid), timeout=20)
+                    except Exception:
+                        pass
+                    continue
                 params = urllib.parse.urlencode({
                     'summary': pin.apply_presented_signature(''), 'summary.locked': '1'})
                 pin.plex_request(token, 'PUT', '/playlists/%s?%s' % (rid, params), timeout=20)

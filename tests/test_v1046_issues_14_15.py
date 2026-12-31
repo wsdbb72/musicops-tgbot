@@ -345,7 +345,7 @@ def test_issue15_1_hot_plex_safe_replace_and_empty_projection_guard(monkeypatch)
 
         @staticmethod
         def plex_item_ids(token, rid):
-            return ['10']
+            return ['10'] if rid == 'old-1' else ['20']
 
         @staticmethod
         def plex_machine_identifier(token):

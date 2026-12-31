@@ -799,6 +799,16 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
                 except Exception:
                     pass
                 continue
+            # 严格顺序校验：新歌单曲目与顺序必须完全等于目标序列后才替换旧歌单。
+            verified_items = plex_playlist_item_ids(token, new_id)
+            if verified_items is None or verified_items != [str(k) for k in keys]:
+                counts['errors'].append('%s %s: order verification failed' % (label, chart['plex_name']))
+                counts['failed_charts'].add(chart['key'])
+                try:
+                    plex_request(token, 'DELETE', '/playlists/' + str(new_id))
+                except Exception:
+                    pass
+                continue
             if old_ids:
                 for rid in old_ids:
                     plex_request(token, 'DELETE', '/playlists/' + str(rid))

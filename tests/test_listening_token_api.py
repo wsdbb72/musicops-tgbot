@@ -236,9 +236,16 @@ def _issued_token(text):
     return token
 
 
-def test_token_private_only_and_buttons(tmp_path):
+def test_token_private_only_and_buttons(tmp_path, monkeypatch):
+    """统一 /token 入口：只保留个人订阅令牌（不再提供只读令牌入口）。"""
     account, _, _ = _make_db(tmp_path)
     sent = []
+    from account_service import AccountService
+    monkeypatch.setattr(
+        AccountService, '_musicops_issue_token',
+        lambda self, user_id, username, display_name, scopes, rotate=False: ('mops_' + ('c' * 43)) if rotate else ('mops_' + ('b' * 43)),
+    )
+    monkeypatch.setattr(AccountService, '_musicops_revoke_token', lambda self, user_id, slot='', enqueue_on_failure=True: True)
     ui = ba.AccountUI(lambda chat, text, **kw: sent.append((chat, text, kw)),
                       lambda *a, **kw: {}, 'test_bot', '',
                       state=ba.State(str(tmp_path / 'state.sqlite')),
@@ -250,7 +257,19 @@ def test_token_private_only_and_buttons(tmp_path):
     sent.clear()
     ui.handle_message({'text': '/apikey', 'from': {'id': 5097154800},
                        'chat': {'id': 5097154800, 'type': 'private'}})
+    # 首次进入统一令牌页：展示个人订阅令牌说明与确认签发按钮（不含明文、无只读令牌入口）
+    assert sent and '个人订阅令牌' in sent[0][1] and 'mops_' not in sent[0][1]
+    assert '只读' not in sent[0][1]
+    kb_texts = [b.get('text', '') for row in sent[0][2].get('keyboard', []) for b in row]
+    assert any('确认签发个人订阅令牌' in t for t in kb_texts)
+    assert not any('只读' in t for t in kb_texts)
+    callbacks = [b.get('callback_data') for row in sent[0][2].get('keyboard', []) for b in row]
+    assert 'acct:token:issue' in callbacks
+    # 确认签发 -> 明文仅显示一次 + 复制按钮 + 门户地址提示
+    sent.clear()
+    assert ui.handle_token_callback(5097154800, 'acct:token:issue') is True
     assert sent and 'mops_' in sent[0][1] and '仅本次显示明文' in sent[0][1]
+    assert 'https://mop.julao.de/user' in sent[0][1] and 'https://mop.julao.de/report' in sent[0][1]
     issued = _issued_token(sent[0][1])
     copied = _copy_buttons(sent[0][2].get('keyboard'))
     assert len(copied) == 1
@@ -264,11 +283,13 @@ def test_token_private_only_and_buttons(tmp_path):
     assert rotated != issued
     copied = _copy_buttons(sent[0][2].get('keyboard'))
     assert len(copied) == 1 and copied[0]['copy_text'] == {'text': rotated}
-    # 状态查看（不含明文）不得出现复制按钮
+    # 状态查看（不含明文）不得出现复制按钮，也不再出现只读令牌入口
     sent.clear()
     ui.render_token(5097154800)
     assert len(sent) == 1
     assert rotated not in sent[0][1]
     assert not _copy_buttons(sent[0][2].get('keyboard'))
+    texts = [b.get('text', '') for row in sent[0][2].get('keyboard', []) for b in row]
+    assert not any('只读' in t for t in texts)
     buttons = ui.buttons({'navi': {'bound': True}, 'plex': {'bound': False}, 'ready': False})
     assert any(b.get('callback_data') == 'acct:token' for row in buttons for b in row)

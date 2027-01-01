@@ -1193,26 +1193,20 @@ class AccountUI:
     def error(self, chat_id, result):
         self.send(chat_id, self.esc(_friendly_error_text(result)), keyboard=[[{'text':'查看账号状态','callback_data':'acct:status'}]])
 
-    # ── 个人 API 令牌（/token，别名 /apikey；支持只读统计令牌与播放器订阅令牌） ──
+    # ── 个人订阅令牌（/token，别名 /apikey；统一入口，取消只读令牌概念） ──
     _TOKEN_BUTTONS = [
         [{'text': '🔄 重新生成（旧令牌立即作废）', 'callback_data': 'acct:token:rotate'}],
         [{'text': '🗑️ 吊销令牌', 'callback_data': 'acct:token:revoke'}],
-        [{'text': '🎵 播放器订阅令牌', 'callback_data': 'acct:token:player'}],
         [{'text': '返回账号状态', 'callback_data': 'acct:status'}],
     ]
-    _PLAYER_TOKEN_BUTTONS = [
-        [{'text': '🔄 重新生成（旧令牌立即作废）', 'callback_data': 'acct:token:player:rotate'}],
-        [{'text': '🗑️ 吊销令牌', 'callback_data': 'acct:token:player:revoke'}],
-        [{'text': '📊 只读统计令牌', 'callback_data': 'acct:token'}],
-        [{'text': '返回账号状态', 'callback_data': 'acct:status'}],
-    ]
+    _TOKEN_PORTAL_HINT = '同时可用于音乐广场与年度报告：https://mop.julao.de/user 、https://mop.julao.de/report'
 
-    def _token_buttons(self, token=None, kind='listening'):
+    def _token_buttons(self, token=None, kind='player'):
         """签发/重新生成的消息额外提供一键复制按钮；状态查看与群聊不出现明文按钮。"""
         rows = []
         if token:
             rows.append([{'text': '📋 复制令牌', 'copy_text': {'text': str(token)}}])
-        rows.extend(self._PLAYER_TOKEN_BUTTONS if kind == 'player' else self._TOKEN_BUTTONS)
+        rows.extend(self._TOKEN_BUTTONS)
         return rows
 
     def _token_require_bound(self, uid):
@@ -1222,18 +1216,19 @@ class AccountUI:
         return bool(navi or plex), status
 
     def _render_player_token(self, uid):
+        """展示统一的个人订阅令牌状态/签发入口（保留函数名兼容旧调用）。"""
         bound, status = self._token_require_bound(uid)
         if isinstance(status, dict) and status.get('ok') is False:
             self.error(uid, status)
             return
         if not bound:
-            self.send(uid, '请先绑定音乐账号，再获取播放器订阅令牌。',
+            self.send(uid, '请先绑定音乐账号，再获取个人订阅令牌。',
                       keyboard=[[{'text': '查看绑定状态', 'callback_data': 'acct:status'}]])
             return
         info = self.client.call(uid, 'token_info', kind='player')
         if info.get('ok') is False:
             if info.get('code') == 'binding_required':
-                self.send(uid, '请先绑定音乐账号，再获取播放器订阅令牌。')
+                self.send(uid, '请先绑定音乐账号，再获取个人订阅令牌。')
             else:
                 self.error(uid, info)
             return
@@ -1242,14 +1237,14 @@ class AccountUI:
         if not info.get('configured'):
             self.send(
                 uid,
-                '🎵 <b>播放器订阅令牌</b>\n'
+                '🎵 <b>个人订阅令牌</b>\n'
                 f'{url_line}'
-                '权限范围：提交本人单曲入库请求、查询本人请求状态（<code>track_requests:read</code>、<code>track_requests:write</code>）。\n'
-                '适用于澄听等第三方播放器一键订阅与歌单补缺；不开放管理接口，解绑音乐账号时自动吊销。\n\n'
+                '权限范围：<code>track_requests:read</code>、<code>track_requests:write</code>（提交本人单曲入库请求、查询本人请求状态）。\n'
+                f'{self._TOKEN_PORTAL_HINT}\n'
+                '同样适用于澄听等第三方播放器一键订阅与歌单补缺；不开放管理接口，解绑音乐账号时自动吊销。\n\n'
                 '点击下方按钮确认签发：',
                 keyboard=[
-                    [{'text': '✅ 确认签发播放器订阅令牌', 'callback_data': 'acct:token:player:issue'}],
-                    [{'text': '📊 只读统计令牌', 'callback_data': 'acct:token'}],
+                    [{'text': '✅ 确认签发个人订阅令牌', 'callback_data': 'acct:token:issue'}],
                     [{'text': '返回账号状态', 'callback_data': 'acct:status'}],
                 ],
             )
@@ -1260,90 +1255,25 @@ class AccountUI:
         used_txt = time.strftime('%Y-%m-%d %H:%M', time.localtime(float(used))) if used else '未使用'
         self.send(
             uid,
-            '🎵 <b>播放器订阅令牌</b>\n'
+            '🎵 <b>个人订阅令牌</b>\n'
             f'{url_line}'
             f'前缀：<code>{self.esc(info.get("token_prefix") or "")}</code>\n'
-            f'权限：<code>track_requests:read</code> · <code>track_requests:write</code>\n'
+            '权限：<code>track_requests:read</code> · <code>track_requests:write</code>\n'
+            f'{self._TOKEN_PORTAL_HINT}\n'
             f'创建：{created_txt} · 最近：{used_txt}\n'
             '遗忘请点下方重新生成，解绑音乐账号自动失效。',
             keyboard=self._token_buttons(kind='player'),
         )
 
-    def render_token(self, uid, kind='listening'):
-        if str(kind or 'listening').strip().lower() in ('player', 'track_requests', 'sub'):
-            self._render_player_token(uid)
-            return
-        bound, status = self._token_require_bound(uid)
-        if isinstance(status, dict) and status.get('ok') is False:
-            self.error(uid, status)
-            return
-        if not bound:
-            self.send(uid, '请先绑定音乐账号，再获取个人统计 API 令牌。',
-                      keyboard=[[{'text': '查看绑定状态', 'callback_data': 'acct:status'}]])
-            return
-        info = self.client.call(uid, 'token_info')
-        if info.get('ok') is False:
-            if info.get('code') == 'binding_required':
-                self.send(uid, '请先绑定音乐账号，再获取个人统计 API 令牌。')
-            else:
-                self.error(uid, info)
-            return
-        if not info.get('configured'):
-            result = self.client.call(uid, 'token_issue')
-            if not result.get('ok') or not result.get('token'):
-                self.error(uid, result)
-                return
-            token = str(result['token']).strip()
-            self.send(uid,
-                      '📊 <b>只读统计 API 令牌已生成</b>\n'
-                      f'<code>{self.esc(token)}</code>\n'
-                      '仅本次显示明文，只读本人统计，解绑自动失效。\n'
-                      '如需澄听等播放器一键订阅/补缺，请点下方「🎵 播放器订阅令牌」。',
-                      keyboard=self._token_buttons(token, kind='listening'))
-            return
-        created = info.get('created_at')
-        used = info.get('last_used_at')
-        created_txt = time.strftime('%Y-%m-%d %H:%M', time.localtime(float(created))) if created else '未知'
-        used_txt = time.strftime('%Y-%m-%d %H:%M', time.localtime(float(used))) if used else '未使用'
-        self.send(uid,
-                  '📊 <b>只读统计 API 令牌</b>\n'
-                  f'前缀：<code>{self.esc(info.get("token_prefix") or "")}</code>\n'
-                  f'创建：{created_txt} · 最近：{used_txt}\n'
-                  '遗忘请点下方重新生成；如需播放器单曲订阅令牌请点下方切换。',
-                  keyboard=self._token_buttons(kind='listening'))
+    def render_token(self, uid, kind='player'):
+        # 统一为个人订阅令牌：无论旧参数传 listening 还是 player，都进入同一入口。
+        self._render_player_token(uid)
 
     def handle_token_callback(self, uid, action, keyboard=None):
-        if action == 'acct:token':
-            self.render_token(uid, kind='listening')
+        if action in ('acct:token', 'acct:token:player'):
+            self.render_token(uid)
             return True
-        if action == 'acct:token:rotate':
-            self._delete_sensitive_message(uid, keyboard)
-            result = self.client.call(uid, 'token_rotate')
-            if not result.get('ok') or not result.get('token'):
-                self.error(uid, result)
-                return True
-            token = str(result['token']).strip()
-            self.send(uid,
-                      '🔄 <b>已重新生成个人统计 API 令牌</b>，旧令牌立即作废。\n'
-                      f'<code>{self.esc(token)}</code>\n\n仅本次显示明文，请妥善保存。',
-                      keyboard=self._token_buttons(token, kind='listening'))
-            return True
-        if action == 'acct:token:revoke':
-            self._delete_sensitive_message(uid, keyboard)
-            result = self.client.call(uid, 'token_revoke')
-            if result.get('ok') is False:
-                self.error(uid, result)
-                return True
-            self.send(uid, '🗑️ 已吊销个人统计 API 令牌。如需继续使用，请重新获取。',
-                      keyboard=[
-                          [{'text': '🔑 重新获取统计令牌', 'callback_data': 'acct:token'}],
-                          [{'text': '🎵 播放器订阅令牌', 'callback_data': 'acct:token:player'}],
-                      ])
-            return True
-        if action == 'acct:token:player':
-            self.render_token(uid, kind='player')
-            return True
-        if action in ('acct:token:player:issue', 'acct:token:player:rotate'):
+        if action in ('acct:token:issue', 'acct:token:player:issue', 'acct:token:rotate', 'acct:token:player:rotate'):
             is_rotate = action.endswith(':rotate')
             if is_rotate:
                 self._delete_sensitive_message(uid, keyboard)
@@ -1352,7 +1282,7 @@ class AccountUI:
                 self.error(uid, status)
                 return True
             if not bound:
-                self.send(uid, '请先绑定音乐账号，再获取播放器订阅令牌。',
+                self.send(uid, '请先绑定音乐账号，再获取个人订阅令牌。',
                           keyboard=[[{'text': '查看绑定状态', 'callback_data': 'acct:status'}]])
                 return True
             op = 'token_rotate' if is_rotate else 'token_issue'
@@ -1367,9 +1297,9 @@ class AccountUI:
             service_url = str(result.get('service_url') or '').strip()
             url_line = f'服务地址：<code>{self.esc(service_url)}</code>\n' if service_url else ''
             heading = (
-                '🔄 <b>已重新生成播放器订阅令牌</b>，旧令牌立即作废。\n'
+                '🔄 <b>已重新生成个人订阅令牌</b>，旧令牌立即作废。\n'
                 if is_rotate
-                else '🎵 <b>播放器订阅令牌已生成</b>\n'
+                else '🎵 <b>个人订阅令牌已生成</b>\n'
             )
             self.send(
                 uid,
@@ -1377,11 +1307,12 @@ class AccountUI:
                 + url_line
                 + f'<code>{self.esc(token)}</code>\n'
                 + '权限：<code>track_requests:read</code> · <code>track_requests:write</code>\n'
-                + '仅本次显示明文，请复制到播放器保存；解绑音乐账号自动失效。',
+                + f'{self._TOKEN_PORTAL_HINT}\n'
+                + '仅本次显示明文，请复制保存；解绑音乐账号自动失效。',
                 keyboard=self._token_buttons(token, kind='player'),
             )
             return True
-        if action == 'acct:token:player:revoke':
+        if action in ('acct:token:revoke', 'acct:token:player:revoke'):
             self._delete_sensitive_message(uid, keyboard)
             result = self.client.call(uid, 'token_revoke', kind='player')
             if result.get('ok') is False:
@@ -1389,10 +1320,9 @@ class AccountUI:
                 return True
             self.send(
                 uid,
-                '🗑️ 已吊销播放器订阅令牌。如需继续使用，请重新签发。',
+                '🗑️ 已吊销个人订阅令牌。如需继续使用，请重新获取。',
                 keyboard=[
-                    [{'text': '🎵 重新签发播放器订阅令牌', 'callback_data': 'acct:token:player'}],
-                    [{'text': '📊 只读统计令牌', 'callback_data': 'acct:token'}],
+                    [{'text': '🔑 重新获取个人订阅令牌', 'callback_data': 'acct:token'}],
                 ],
             )
             return True
@@ -3786,8 +3716,8 @@ class AccountUI:
                           keyboard=[[{'text':'私聊获取令牌','url':'https://t.me/'+self.bot_username+'?start=token'}]])
                 return True
             self._delete_sensitive_message(uid, msg)
-            token_kind = 'player' if args in ('player', 'sub', 'subscribe', 'track_requests') else 'listening'
-            self.render_token(uid, kind=token_kind)
+            # 统一入口：只提供个人订阅令牌（旧参数 player/sub 等继续兼容并映射到同一令牌）
+            self.render_token(uid)
             return True
         if cmd in ('/am_auth','/apple_auth'):
             if chat.get('type','private')!='private':
@@ -4226,7 +4156,7 @@ class AccountUI:
             else:
                 self.private_link(chat.get('id'))
             return True
-        if action in ('token', 'token:rotate', 'token:revoke', 'token:player', 'token:player:issue', 'token:player:rotate', 'token:player:revoke'):
+        if action in ('token', 'token:issue', 'token:rotate', 'token:revoke', 'token:player', 'token:player:issue', 'token:player:rotate', 'token:player:revoke'):
             return self.handle_token_callback(uid, 'acct:' + action, cq.get('message'))
         if action.startswith('mg:'):
             return self._handle_manga_callback(uid, action, cq, chat)

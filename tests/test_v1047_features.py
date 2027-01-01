@@ -428,9 +428,11 @@ def test_bot_token_ui_player_flow_copy_button_and_revoke(tmp_path):
         'message': {'chat': {'id': 5097154800, 'type': 'private'}},
     })
     assert len(sent) == 1
-    assert '播放器订阅令牌' in sent[0][1] and 'https://music.example.com' in sent[0][1]
+    assert '个人订阅令牌' in sent[0][1] and 'https://music.example.com' in sent[0][1]
     assert 'track_requests:write' in sent[0][1]
-    assert any(b.get('callback_data') == 'acct:token:player:issue' for row in sent[0][2]['keyboard'] for b in row)
+    assert 'https://mop.julao.de/user' in sent[0][1] and 'https://mop.julao.de/report' in sent[0][1]
+    assert '只读' not in sent[0][1]
+    assert any(b.get('callback_data') == 'acct:token:issue' for row in sent[0][2]['keyboard'] for b in row)
 
     # 确认签发 -> 返回公网地址 + 仅显示一次明文 + 一键复制按钮
     sent.clear()
@@ -469,7 +471,7 @@ def test_bot_token_ui_player_flow_copy_button_and_revoke(tmp_path):
         'message': {'message_id': 77, 'chat': {'id': 5097154800, 'type': 'private'}},
     })
     assert any(m == 'deleteMessage' and kw.get('message_id') == 77 for m, kw in deleted)
-    assert '已吊销播放器订阅令牌' in sent[0][1]
+    assert '已吊销个人订阅令牌' in sent[0][1]
     assert svc.authenticate_personal_token(issued_tok) is None
 
 

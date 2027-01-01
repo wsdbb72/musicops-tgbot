@@ -6,8 +6,9 @@
 
 > **核心引擎项目**：本项目需配合 [wsdbb72/MusicOps](https://github.com/wsdbb72/MusicOps) 后端运行，所有入库任务均由 MusicOps 统一执行无损下载、最佳音质去重（`DSD > 24bit Hi-Res > 16bit CD > 有损`）与全量元数据/封面/带时间轴 LRC 歌词刮削。
 
-## 最新版本（v1.0.50）
+## 最新版本（v1.0.55）
 
+- **v1.0.55**：`/token` 移除「只读统计令牌」概念与入口，统一为唯一的「🎵 个人订阅令牌」（可同时登录 `mop.julao.de/user` 与 `mop.julao.de/report` 及调用 MusicOps 个人订阅接口）；既有已签发的个人订阅令牌不受影响，历史只读令牌仍向下兼容但不再签发。
 - **v1.0.50**：订阅歌单曲库索引改为 `catalog-map.json` + `navidrome.db` 单列索引增量合并（`catalog-map+delta`）与按主键按需补全，避免机械盘全表扫描 800MB+ 数据库导致 30 分钟超时；加固托管/订阅歌单防墓碑误改名保护与防截断 guard（仅拦截真实缩减），补全 `[tmp-*]` 自清理与 Plex 严格原序同步。
 - **v1.0.47 ~ v1.0.49**：新增订阅入库完成 Telegram 私聊通知（`integrations/sub_notify.py` + `navidrome-sub-notify.timer`）及账号面板通知开关；`/token` 升级为双轨个人令牌中心，新增「🎵 播放器订阅令牌」（`track_requests:read`、`track_requests:write`）；新增管理员 `/qobuz_auth` 与 `integrations/qobuz_guard.py` + `navidrome-qobuz-guard.timer` 掉线防抖巡检。
 - **v1.0.44 ~ v1.0.46**：排行榜全链路升级——5 大榜单（网易云热歌榜 + Apple Music 美/日区热门歌曲与热门专辑）支持 Navidrome/Plex 自动建单、无序号稳定置顶、自定义高清封面、当月增量并入新歌、跨自然月（`Asia/Shanghai`）自动归档（`xxx（YYYY年M月）`）及 Plex「先建后删」安全镜像；加固鉴权与跨仓契约。
@@ -31,7 +32,7 @@
 | `/login`（`navi` / `plex`） | 绑定已有 Navidrome 或 Plex 账号 |
 | `/status`、`/bindstatus` | 查看账号绑定状态与「🔔 入库通知：开/关」开关 |
 | `/unbind`、`/解绑` | 解绑 Navidrome 或 Plex 账号（联动吊销个人 API 令牌） |
-| `/token`、`/apikey` | 私聊打开个人令牌中心（只读统计令牌 / 播放器订阅令牌；群聊仅提示私聊） |
+| `/token`、`/apikey` | 私聊打开统一的个人订阅令牌中心（可登录 `mop.julao.de/user` 与 `/report`；群聊仅提示私聊） |
 | `/sub`、`/subscribe`、`/订阅` | 入库与订阅中心（歌单/专辑/单曲、歌手目录、`/sub chart` 榜单订阅、暂停/恢复/管理） |
 | `/download [歌手 歌名]` | Qobuz 无损直下到当前对话（不入库），不带参数进入交互检索 |
 | `/import`、`/歌单` | 查看歌单导入说明，直接发送歌单链接即可导入并按原顺序回填缺曲 |
@@ -69,15 +70,16 @@
 - **📂 歌单导入与合并（`/import`、`/merge`）**：支持导入新歌单或覆盖原歌单（单次最多 20000 首），缺失曲目后台补齐后按原顺序回填；`/merge` 支持多选本地歌单或在线 + 本地歌单去重保序合并。
 - **Qobuz 无损直下（`/download`）**：直接拉取无损 / Hi-Res FLAC 发送到当前对话，不入库。
 
-### 2. 个人令牌中心（`/token`，双轨权限隔离）
+### 2. 个人订阅令牌中心（`/token`，统一入口）
 
-私聊发送 `/token`（别名 `/apikey`）或在账号面板进入，服务端仅持久化令牌的 SHA-256 摘要，提供两类独立签发、互不覆盖的个人令牌：
+私聊发送 `/token`（别名 `/apikey`）或在账号面板进入，服务端仅持久化令牌的 SHA-256 摘要。**现已移除「只读令牌」概念，只保留唯一的「🎵 个人订阅令牌」**：
 
-- **「📊 只读统计令牌」**（权限：`listening:read`）：
-  - 供外部客户端只读拉取个人听歌统计与增量同步，对应接口 `/v1/open/listening/me`、`/me/days`、`/me/history`、`/me/sync`（支持时区、366 天区间、游标分页、安全封面路径与限流）。
-- **「🎵 播放器订阅令牌」**（权限：`track_requests:read`、`track_requests:write`）：
-  - 供第三方播放器（如澄听）直接向 MusicOps 提交单曲一键订阅、批量补齐歌单缺曲及查询处理进度；仅限本人作用域，不授予统计读取或管理权限。
-- **统一体验与安全联动**：两类令牌均支持 **「📋 复制令牌」** 一键复制按钮、签发状态查看、轮换与吊销；执行 `/unbind` 解绑音乐账号时自动联动吊销名下令牌。
+- **统一个人订阅令牌**（权限：`track_requests:read`、`track_requests:write`）：
+  - 供第三方播放器（如澄听）直接向 MusicOps 提交单曲一键订阅、批量补齐歌单缺曲及查询处理进度；
+  - 同时可用于登录 **MusicOps 音乐广场与年度报告**：`https://mop.julao.de/user`、`https://mop.julao.de/report`；
+  - 仅限本人作用域，不授予管理接口权限。既有已签发的个人订阅令牌完全不受影响。
+- **既有历史令牌兼容**：此前签发的「只读统计令牌」仍可继续通过 `/v1/open/listening/me*` 与音乐广场只读浏览使用，但 `/token` 不再提供其签发/切换入口。
+- **统一体验与安全联动**：支持 **「📋 复制令牌」** 一键复制按钮、签发状态查看、轮换与吊销；执行 `/unbind` 解绑音乐账号时自动联动吊销名下令牌。
 
 ### 3. 订阅入库完成 Telegram 私聊通知
 
@@ -124,7 +126,7 @@
 | 组件 / 服务 | 类型 | 职责说明 |
 | --- | --- | --- |
 | `integrations/account_service.py` | 常驻 API | Navidrome 账号自助注册、登录、令牌签发/吊销与通知偏好存储网关 |
-| `integrations/listening_api.py` | 常驻 API | 个人只读统计 HTTP 服务（`LISTENING_API_PORT`，默认 `127.0.0.1`），提供 `/v1/open/listening/me`、`/me/days`、`/me/history`、`/me/sync` |
+| `integrations/listening_api.py` | 常驻 API | 个人统计 HTTP 服务（`LISTENING_API_PORT`，默认 `127.0.0.1`），提供 `/v1/open/listening/me`、`/me/days`、`/me/history`、`/me/sync`（历史令牌兼容） |
 | `integrations/manga_api.py` | 常驻 API | 宿主机受限漫画 API 服务（`127.0.0.1:9700`），提供建号、绑定、检索与库内订阅检查 |
 | `integrations/bindings.py` | 集成库 | Plex 官方授权绑定、音乐库邀请与状态同步 |
 | `integrations/playlist_import.py` | 集成库 | 多平台歌单解析、导入、缺曲回填与托管署名维护 |

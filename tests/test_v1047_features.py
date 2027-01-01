@@ -430,7 +430,7 @@ def test_bot_token_ui_player_flow_copy_button_and_revoke(tmp_path):
     assert len(sent) == 1
     assert '个人订阅令牌' in sent[0][1] and 'https://music.example.com' in sent[0][1]
     assert 'track_requests:write' in sent[0][1]
-    assert 'https://mop.julao.de/user' in sent[0][1] and 'https://mop.julao.de/report' not in sent[0][1]
+    assert 'https://musicops.example.com/user' in sent[0][1] and '/report' not in sent[0][1]
     assert '只读' not in sent[0][1]
     assert any(b.get('callback_data') == 'acct:token:issue' for row in sent[0][2]['keyboard'] for b in row)
 

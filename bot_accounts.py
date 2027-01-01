@@ -351,7 +351,8 @@ def tg_poll_updates(token=None, offset=0, timeout=30, http_timeout=40,
 
 MANGA_API_BASE = 'http://127.0.0.1:9700'
 MANGA_TOKEN_FILE = '/data/manga-api-token'
-MANGA_PUBLIC_HOST = 'https://mmanga.julao.de/'
+MANGA_PUBLIC_HOST = os.environ.get('MANGA_PUBLIC_HOST', 'https://manga.example.com/')
+PORTAL_PUBLIC_URL = os.environ.get('PORTAL_PUBLIC_URL', 'https://musicops.example.com').rstrip('/')
 MANGA_POLL_INTERVAL = 180
 MANGA_USERNAME_RE = re.compile(r'[A-Za-z0-9_.\-]{3,20}')
 
@@ -1199,7 +1200,7 @@ class AccountUI:
         [{'text': '🗑️ 吊销令牌', 'callback_data': 'acct:token:revoke'}],
         [{'text': '返回账号状态', 'callback_data': 'acct:status'}],
     ]
-    _TOKEN_PORTAL_HINT = '同时可用于音乐广场与报告中心（日报 / 周报 / 月报 / 季报 / 年报）：https://mop.julao.de/user'
+    _TOKEN_PORTAL_HINT = '同时可用于音乐广场与报告中心（日报 / 周报 / 月报 / 季报 / 年报）：' + PORTAL_PUBLIC_URL + '/user'
 
     def _token_buttons(self, token=None, kind='player'):
         """签发/重新生成的消息额外提供一键复制按钮；状态查看与群聊不出现明文按钮。"""

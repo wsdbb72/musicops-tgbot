@@ -269,7 +269,7 @@ def test_token_private_only_and_buttons(tmp_path, monkeypatch):
     sent.clear()
     assert ui.handle_token_callback(5097154800, 'acct:token:issue') is True
     assert sent and 'mops_' in sent[0][1] and '仅本次显示明文' in sent[0][1]
-    assert 'https://mop.julao.de/user' in sent[0][1] and 'https://mop.julao.de/report' not in sent[0][1]
+    assert 'https://musicops.example.com/user' in sent[0][1] and '/report' not in sent[0][1]
     issued = _issued_token(sent[0][1])
     copied = _copy_buttons(sent[0][2].get('keyboard'))
     assert len(copied) == 1

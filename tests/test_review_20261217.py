@@ -334,7 +334,7 @@ def test_issue1_6_no_hardcoded_admin_and_public_urls(tmp_path, monkeypatch):
     links2 = out2['songs'][0]['links']
     assert links2['navi'].startswith('https://music.example.com/app/#/album/')
     assert links2['plex'].startswith('https://plex.example.com/web/index.html')
-    assert 'julao.de' not in (ROOT / 'account_extras.py').read_text(encoding='utf-8')
+    assert 'mop.' not in (ROOT / 'account_extras.py').read_text(encoding='utf-8')
 
 
 # Issue1 #7: 扫码/Cookie 死链路清理并降级为网页端登录提示

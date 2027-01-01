@@ -434,7 +434,7 @@ def test_bot_token_ui_player_flow_copy_button_and_revoke(tmp_path):
     assert '只读' not in sent[0][1]
     assert any(b.get('callback_data') == 'acct:token:issue' for row in sent[0][2]['keyboard'] for b in row)
 
-    # 确认签发 -> 返回公网地址 + 仅显示一次明文 + 一键复制按钮
+    # 确认签发 -> 返回公网地址 + 完整令牌 + 一键复制按钮
     sent.clear()
     ui.handle_callback({
         'id': 'cb-p2',
@@ -445,13 +445,14 @@ def test_bot_token_ui_player_flow_copy_button_and_revoke(tmp_path):
     assert len(sent) == 1
     txt = sent[0][1]
     kb = sent[0][2]['keyboard']
-    assert 'https://music.example.com' in txt and 'mops_' in txt and '仅本次显示明文' in txt
+    assert 'https://music.example.com' in txt and 'mops_' in txt
+    assert '播放器订阅' in txt and '后台登录' in txt
     copy_btns = [b for row in kb for b in row if b.get('copy_text')]
-    assert len(copy_btns) == 1 and copy_btns[0]['text'] == '📋 复制令牌'
+    assert len(copy_btns) == 1 and copy_btns[0]['text'] == '📋 一键复制令牌'
     issued_tok = copy_btns[0]['copy_text']['text']
-    assert issued_tok.startswith('mops_') and issued_tok in txt
+    assert issued_tok.startswith('mops_') and f'<code>{issued_tok}</code>' in txt
 
-    # 再次查看状态 -> 不含明文、无复制按钮
+    # 再次 /token 查看 -> 仍返回完整令牌 + 一键复制按钮
     sent.clear()
     ui.handle_callback({
         'id': 'cb-p3',
@@ -459,8 +460,9 @@ def test_bot_token_ui_player_flow_copy_button_and_revoke(tmp_path):
         'from': {'id': 5097154800},
         'message': {'chat': {'id': 5097154800, 'type': 'private'}},
     })
-    assert issued_tok not in sent[0][1]
-    assert not [b for row in sent[0][2]['keyboard'] for b in row if b.get('copy_text')]
+    assert f'<code>{issued_tok}</code>' in sent[0][1]
+    copy_btns = [b for row in sent[0][2]['keyboard'] for b in row if b.get('copy_text')]
+    assert len(copy_btns) == 1 and copy_btns[0]['copy_text'] == {'text': issued_tok}
 
     # 吊销 -> 删除原消息并失效
     sent.clear()

@@ -12,9 +12,13 @@ for p in (str(ROOT), str(ROOT / 'integrations')):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-if 'requests' not in sys.modules:
+try:
+    import requests  # noqa: F401
+except ImportError:
     sys.modules['requests'] = types.SimpleNamespace(post=mock.MagicMock())
-if 'cryptography' not in sys.modules:
+try:
+    import cryptography.hazmat.primitives.ciphers.aead  # noqa: F401
+except ImportError:
     c_mod = types.ModuleType('cryptography')
     c_haz = types.ModuleType('cryptography.hazmat')
     c_prim = types.ModuleType('cryptography.hazmat.primitives')

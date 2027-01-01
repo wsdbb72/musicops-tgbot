@@ -71,14 +71,17 @@ def test_account_service_token_hash_rotate_and_unbind_revoke(tmp_path):
     token = issued['token']
     assert token.startswith('mops_') and len(token) > 40
     with sqlite3.connect(account) as db:
-        stored = db.execute('SELECT token_hash,token_prefix FROM api_tokens').fetchone()
+        stored = db.execute('SELECT token_hash,token_prefix,token_enc FROM api_tokens').fetchone()
     assert stored[0] == hashlib.sha256(token.encode()).hexdigest()
-    assert token not in str(stored)
+    assert token not in str(stored[:2])
+    assert stored[2] and token not in str(stored[2])  # 完整令牌加密落库，不存明文
     auth = svc.authenticate_personal_token(token)
     assert auth['user_id'] == 'nav-1' and auth['tg_id'] == 5097154800
-    assert svc.action(5097154800, 'token_info', {})['configured'] is True
+    info = svc.action(5097154800, 'token_info', {})
+    assert info['configured'] is True and info['token'] == token and info['full_token_available'] is True
     rotated = svc.action(5097154800, 'token_rotate', {})
     assert rotated['token'] != token and svc.authenticate_personal_token(token) is None
+    assert svc.action(5097154800, 'token_info', {})['token'] == rotated['token']
     assert svc.action(5097154800, 'token_revoke', {})['revoked'] is True
     assert svc.authenticate_personal_token(rotated['token']) is None
     # /unbind all revokes token
@@ -265,31 +268,104 @@ def test_token_private_only_and_buttons(tmp_path, monkeypatch):
     assert not any('只读' in t for t in kb_texts)
     callbacks = [b.get('callback_data') for row in sent[0][2].get('keyboard', []) for b in row]
     assert 'acct:token:issue' in callbacks
-    # 确认签发 -> 明文仅显示一次 + 复制按钮 + 门户地址提示
+    # 确认签发 -> 完整令牌 <code> 展示 + 一键复制按钮 + 播放器/后台登录引导
     sent.clear()
     assert ui.handle_token_callback(5097154800, 'acct:token:issue') is True
-    assert sent and 'mops_' in sent[0][1] and '仅本次显示明文' in sent[0][1]
+    assert sent and 'mops_' in sent[0][1]
+    assert '<code>' in sent[0][1] and '播放器订阅' in sent[0][1] and '后台登录' in sent[0][1]
     assert 'https://musicops.example.com/user' in sent[0][1] and '/report' not in sent[0][1]
     issued = _issued_token(sent[0][1])
     copied = _copy_buttons(sent[0][2].get('keyboard'))
     assert len(copied) == 1
-    assert copied[0]['text'] == '📋 复制令牌'
+    assert copied[0]['text'] == '📋 一键复制令牌'
     assert copied[0]['copy_text'] == {'text': issued}
-    # 重新生成：新消息同样带复制按钮，内容是新的 48 位无空白令牌
+    # 重新生成：新消息同样返回完整新令牌 + 一键复制按钮
     sent.clear()
     assert ui.handle_token_callback(5097154800, 'acct:token:rotate') is True
     assert len(sent) == 1
     rotated = _issued_token(sent[0][1])
     assert rotated != issued
     copied = _copy_buttons(sent[0][2].get('keyboard'))
-    assert len(copied) == 1 and copied[0]['copy_text'] == {'text': rotated}
-    # 状态查看（不含明文）不得出现复制按钮，也不再出现只读令牌入口
+    assert len(copied) == 1 and copied[0]['text'] == '📋 一键复制令牌'
+    assert copied[0]['copy_text'] == {'text': rotated}
+    # 再次 /token 仍返回完整令牌（不再只显示前缀）+ 一键复制按钮
     sent.clear()
     ui.render_token(5097154800)
     assert len(sent) == 1
-    assert rotated not in sent[0][1]
-    assert not _copy_buttons(sent[0][2].get('keyboard'))
+    assert rotated in sent[0][1]
+    assert f'<code>{rotated}</code>' in sent[0][1]
+    copied = _copy_buttons(sent[0][2].get('keyboard'))
+    assert len(copied) == 1 and copied[0]['copy_text'] == {'text': rotated}
     texts = [b.get('text', '') for row in sent[0][2].get('keyboard', []) for b in row]
     assert not any('只读' in t for t in texts)
+    callbacks = [b.get('callback_data') for row in sent[0][2].get('keyboard', []) for b in row]
+    assert 'acct:token:rotate' in callbacks and 'acct:token:revoke' in callbacks
     buttons = ui.buttons({'navi': {'bound': True}, 'plex': {'bound': False}, 'ready': False})
     assert any(b.get('callback_data') == 'acct:token' for row in buttons for b in row)
+
+
+def test_token_legacy_hash_only_auto_reissues_full_token_once(tmp_path, monkeypatch):
+    """历史只存 hash 的记录首次 /token 自动重新签发并加密保存完整令牌，后续直接返回同一令牌。"""
+    account, _, _ = _make_db(tmp_path)
+    from account_service import AccountService
+    svc = AccountService({'account_db': str(account), 'state_dir': str(tmp_path),
+                          'nav_db': ':memory:', 'secret': 'x' * 24}, require_secret=False)
+    old_token = 'mops_' + ('z' * 43)
+    digest = hashlib.sha256(old_token.encode()).hexdigest()
+    with sqlite3.connect(account) as db:
+        db.execute(
+            'INSERT OR REPLACE INTO api_tokens(tg_id,kind,user_id,token_hash,token_prefix,scopes,token_enc,created_at,last_used_at) VALUES (?,?,?,?,?,?,?,?,NULL)',
+            (5097154800, 'player', 'nav-1', digest, old_token[:10] + '…',
+             '["track_requests:read","track_requests:write"]', '', time.time()),
+        )
+    new_token = 'mops_' + ('n' * 43)
+    monkeypatch.setattr(AccountService, '_musicops_issue_token',
+                        lambda self, uid, uname, dname, scopes, rotate=False: new_token)
+    info = svc.personal_token_info(5097154800, kind='player')
+    assert info['configured'] is True and info['token'] == '' and info['full_token_available'] is False
+    calls = []
+
+    class _Client:
+        def call(self, uid, action, **data):
+            calls.append(action)
+            if action == 'status':
+                return {'ok': True, 'navi': {'bound': True}, 'plex': {'bound': True}, 'ready': True}
+            return {'ok': True, **svc.action(uid, action, data)}
+
+    sent = []
+    ui = ba.AccountUI(lambda chat, text, **kw: sent.append((chat, text, kw)),
+                      lambda *a, **kw: {}, 'test_bot', '',
+                      state=ba.State(str(tmp_path / 'state.sqlite')), client=_Client())
+    ui.render_token(5097154800)
+    assert calls.count('token_rotate') == 1
+    assert sent and f'<code>{new_token}</code>' in sent[0][1]
+    copied = _copy_buttons(sent[0][2].get('keyboard'))
+    assert len(copied) == 1 and copied[0]['copy_text'] == {'text': new_token}
+    assert svc.personal_token_info(5097154800, kind='player')['token'] == new_token
+    # 后续 /token 直接返回完整令牌，不再重复轮换
+    sent.clear()
+    ui.render_token(5097154800)
+    assert calls.count('token_rotate') == 1
+    assert sent and f'<code>{new_token}</code>' in sent[0][1]
+    assert _copy_buttons(sent[0][2].get('keyboard'))[0]['copy_text'] == {'text': new_token}
+
+
+def test_tg_api_serializes_native_copy_text_button(monkeypatch):
+    captured = {}
+
+    class _Resp:
+        status_code = 200
+        headers = {}
+
+        def json(self):
+            return {'ok': True, 'result': {}}
+
+    def _fake_post(url, json=None, timeout=None):
+        captured['url'] = url
+        captured['json'] = json
+        return _Resp()
+
+    monkeypatch.setattr(ba.requests, 'post', _fake_post)
+    markup = {'inline_keyboard': [[{'text': '📋 一键复制令牌', 'copy_text': {'text': 'mops_demo'}}]]}
+    ba.tg_api('sendMessage', token='123:test', chat_id=1, text='x', reply_markup=markup)
+    assert captured['json']['reply_markup']['inline_keyboard'][0][0]['copy_text'] == {'text': 'mops_demo'}

@@ -11,8 +11,9 @@
 > - **wsdbb72/musicops-tgbot（本项目）**：Telegram Bot 与账号服务，负责 `/token` 令牌签发、Navidrome / Plex 绑定、听歌事件采集、订阅同步与私聊通知。
 > - [wsdbb72/musicops-backend](https://github.com/wsdbb72/musicops-backend)：独立门户后端 + React 前端（`https://musicops.example.com/user`），提供音乐广场、个人订阅、排行榜、深度报告中心（日报 / 周报 / 月报 / 季报 / 年报）与全站公告。
 
-## 最新版本（v1.0.55）
+## 最新版本（v1.0.56）
 
+- **v1.0.56**：`/token` 私聊始终返回完整个人订阅令牌（`<code>完整令牌</code>`），内联键盘新增 Telegram 原生「📋 一键复制令牌」（`copy_text`）按钮；完整令牌加密落库，历史仅存摘要的令牌在首次 `/token` 时自动重新签发并保存完整值，兼容既有 `musicops-backend` 摘要校验与成功轮换逻辑；同时补充脱敏与回归测试。
 - **v1.0.55**：`/token` 移除「只读统计令牌」概念与入口，统一为唯一的「🎵 个人订阅令牌」（统一登录 `musicops.example.com/user` 音乐广场、报告中心与个人订阅，并调用 MusicOps 个人订阅接口；独立 `/report` 入口已收敛为 `/user#reports`）；既有已签发的个人订阅令牌不受影响，历史只读令牌仍向下兼容但不再签发。
 - **v1.0.50**：订阅歌单曲库索引改为 `catalog-map.json` + `navidrome.db` 单列索引增量合并（`catalog-map+delta`）与按主键按需补全，避免机械盘全表扫描 800MB+ 数据库导致 30 分钟超时；加固托管/订阅歌单防墓碑误改名保护与防截断 guard（仅拦截真实缩减），补全 `[tmp-*]` 自清理与 Plex 严格原序同步。
 - **v1.0.47 ~ v1.0.49**：新增订阅入库完成 Telegram 私聊通知（`integrations/sub_notify.py` + `navidrome-sub-notify.timer`）及账号面板通知开关；`/token` 升级为双轨个人令牌中心，新增「🎵 播放器订阅令牌」（`track_requests:read`、`track_requests:write`）；新增管理员 `/qobuz_auth` 与 `integrations/qobuz_guard.py` + `navidrome-qobuz-guard.timer` 掉线防抖巡检。
@@ -77,14 +78,14 @@
 
 ### 2. 个人订阅令牌中心（`/token`，统一入口）
 
-私聊发送 `/token`（别名 `/apikey`）或在账号面板进入，服务端仅持久化令牌的 SHA-256 摘要。**现已移除「只读令牌」概念，只保留唯一的「🎵 个人订阅令牌」**：
+私聊发送 `/token`（别名 `/apikey`）或在账号面板进入，**始终展示完整个人订阅令牌**（`<code>完整令牌</code>`），服务端以 SHA-256 摘要供鉴权并加密保存完整令牌用于随时回显。**现已移除「只读令牌」概念，只保留唯一的「🎵 个人订阅令牌」**：
 
 - **统一个人订阅令牌**（权限：`track_requests:read`、`track_requests:write`）：
   - 供第三方播放器（如澄听）直接向 MusicOps 提交单曲一键订阅、批量补齐歌单缺曲及查询处理进度；
   - 同时可用于登录 **MusicOps 音乐广场与报告中心（日报 / 周报 / 月报 / 季报 / 年报）**：`https://musicops.example.com/user`；
   - 仅限本人作用域，不授予管理接口权限。既有已签发的个人订阅令牌完全不受影响。
-- **既有历史令牌兼容**：此前签发的「只读统计令牌」仍可继续通过 `/v1/open/listening/me*` 与音乐广场只读浏览使用，但 `/token` 不再提供其签发/切换入口。
-- **统一体验与安全联动**：支持 **「📋 复制令牌」** 一键复制按钮、签发状态查看、轮换与吊销；执行 `/unbind` 解绑音乐账号时自动联动吊销名下令牌。
+- **既有历史令牌兼容**：此前签发的「只读统计令牌」仍可继续通过 `/v1/open/listening/me*` 与音乐广场只读浏览使用，但 `/token` 不再提供其签发/切换入口；历史仅保存摘要而无法还原明文的令牌，在首次 `/token` 时自动重新签发并加密保存完整值，后续每次均可完整展示。
+- **统一体验与安全联动**：内联键盘提供 Telegram 原生 **「📋 一键复制令牌」**（`copy_text`）按钮，保留重新生成 / 吊销按钮；执行 `/unbind` 解绑音乐账号时自动联动吊销名下令牌。
 
 ### 3. 订阅入库完成 Telegram 私聊通知
 

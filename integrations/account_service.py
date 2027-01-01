@@ -368,6 +368,7 @@ class AccountService:
                 tg_id INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'listening',
                 user_id TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL,
                 token_prefix TEXT, scopes TEXT NOT NULL DEFAULT '["listening:read"]',
+                token_enc TEXT NOT NULL DEFAULT '',
                 created_at REAL, last_used_at REAL,
                 PRIMARY KEY (tg_id, kind));
               CREATE TABLE IF NOT EXISTS user_prefs (
@@ -389,6 +390,7 @@ class AccountService:
                     tg_id INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'listening',
                     user_id TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL,
                     token_prefix TEXT, scopes TEXT NOT NULL DEFAULT '["listening:read"]',
+                    token_enc TEXT NOT NULL DEFAULT '',
                     created_at REAL, last_used_at REAL,
                     PRIMARY KEY (tg_id, kind));
                   INSERT OR IGNORE INTO api_tokens_v2(tg_id,kind,user_id,token_hash,token_prefix,scopes,created_at,last_used_at)
@@ -396,6 +398,10 @@ class AccountService:
                   DROP TABLE api_tokens;
                   ALTER TABLE api_tokens_v2 RENAME TO api_tokens;
                 ''')
+            token_cols = {r[1] for r in db.execute('PRAGMA table_info(api_tokens)')}
+            if 'token_enc' not in token_cols:
+                # 兼容旧库：新增加密完整令牌列；既有 token_hash 保持不变，既有令牌继续有效。
+                db.execute("ALTER TABLE api_tokens ADD COLUMN token_enc TEXT NOT NULL DEFAULT ''")
             db.execute('CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id ON api_tokens(user_id)')
             pin_cols = {r[1] for r in db.execute('PRAGMA table_info(pins)')}
             if 'checked_at' not in pin_cols:
@@ -941,13 +947,47 @@ class AccountService:
     def _personal_token_hash(token):
         return hashlib.sha256(token.encode('utf-8')).hexdigest()
 
+    @staticmethod
+    def _personal_token_aad(tg_id, kind):
+        return f'tg:{tg_id}:token:{kind}'
+
+    def _personal_token_enc_config(self):
+        if str(self.config.get('image_signing_key') or '').strip():
+            return self.config
+        fallback = str(self.config.get('secret') or '').strip()
+        if not fallback:
+            return None
+        return {**self.config, 'image_signing_key': fallback}
+
+    def _encrypt_personal_token(self, tg_id, kind, token):
+        cfg = self._personal_token_enc_config()
+        if not cfg:
+            return ''
+        try:
+            return encrypt_token(cfg, self._personal_token_aad(tg_id, kind), str(token))
+        except Exception as exc:
+            LOG.warning('Encrypt personal token for storage failed: %s', type(exc).__name__)
+            return ''
+
+    def _decrypt_personal_token(self, tg_id, kind, encrypted):
+        encrypted = str(encrypted or '').strip()
+        if not encrypted:
+            return ''
+        cfg = self._personal_token_enc_config()
+        if not cfg:
+            return ''
+        try:
+            return decrypt_token(cfg, self._personal_token_aad(tg_id, kind), encrypted)
+        except Exception:
+            return ''
+
     def personal_token_info(self, tg_id, kind='listening'):
         norm_kind = self._normalize_token_kind(kind)
         default_scopes = list(self.TOKEN_KIND_SCOPES[norm_kind])
         service_url = self._public_api_base_url(norm_kind)
         with self.db() as db:
             row = db.execute(
-                'SELECT token_prefix, scopes, created_at, last_used_at FROM api_tokens WHERE tg_id=? AND kind=?',
+                'SELECT token_hash, token_prefix, scopes, token_enc, created_at, last_used_at FROM api_tokens WHERE tg_id=? AND kind=?',
                 (tg_id, norm_kind),
             ).fetchone()
         if not row:
@@ -960,12 +1000,21 @@ class AccountService:
                 'created_at': None,
                 'last_used_at': None,
             }
+        full_token = ''
+        try:
+            candidate = self._decrypt_personal_token(tg_id, norm_kind, row['token_enc'])
+        except Exception:
+            candidate = ''
+        if candidate and self._personal_token_hash(candidate) == (row['token_hash'] or ''):
+            full_token = candidate
         return {
             'configured': True,
             'kind': norm_kind,
             'scopes': self._parse_token_scopes(row['scopes'], norm_kind),
             'service_url': service_url,
             'token_prefix': row['token_prefix'] or '',
+            'token': full_token,
+            'full_token_available': bool(full_token),
             'created_at': row['created_at'],
             'last_used_at': row['last_used_at'],
         }
@@ -1003,6 +1052,7 @@ class AccountService:
         digest = self._personal_token_hash(token)
         prefix = token[:10] + '…'
         scopes_json = json.dumps(scopes, ensure_ascii=False)
+        token_enc = self._encrypt_personal_token(tg_id, norm_kind, token)
         now = time.time()
 
         def _issue(db):
@@ -1012,8 +1062,8 @@ class AccountService:
             if cur and not rotate:
                 raise AccountError('token_exists', '已有同类型 API 令牌，请重新生成或吊销。')
             db.execute(
-                'INSERT OR REPLACE INTO api_tokens(tg_id,kind,user_id,token_hash,token_prefix,scopes,created_at,last_used_at) VALUES (?,?,?,?,?,?,?,NULL)',
-                (tg_id, norm_kind, user_id, digest, prefix, scopes_json, now),
+                'INSERT OR REPLACE INTO api_tokens(tg_id,kind,user_id,token_hash,token_prefix,scopes,token_enc,created_at,last_used_at) VALUES (?,?,?,?,?,?,?,?,NULL)',
+                (tg_id, norm_kind, user_id, digest, prefix, scopes_json, token_enc, now),
             )
             return bool(cur)
 

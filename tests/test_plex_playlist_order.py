@@ -202,7 +202,7 @@ def test_update_navidrome_charts_returns_final_ordered_nav_ids(monkeypatch):
 
     class FakeClient:
         def __init__(self):
-            self.songs = ['new1', 'old1']
+            self.songs = ['old1']
 
         def call(self, action, **params):
             if action == 'getPlaylists':
@@ -217,5 +217,11 @@ def test_update_navidrome_charts_returns_final_ordered_nav_ids(monkeypatch):
     monkeypatch.setattr(rac, 'nav_existing_ids', lambda cfg, pid: list(client.songs))
     result = rac.update_navidrome_charts(
         {}, {chart['key']: {'entries': 1, 'nav_ids': ['new1'], 'tracks': []}}, client)
+    assert result[0]['action'] == 'updated'
+    assert result[0]['nav_ids'] == ['new1']
+    assert client.songs == ['new1']
+    # 与当天榜单完全一致时幂等跳过。
+    result = rac.update_navidrome_charts(
+        {}, {chart['key']: {'entries': 1, 'nav_ids': ['new1'], 'tracks': []}}, client)
     assert result[0]['action'] == 'unchanged'
-    assert result[0]['nav_ids'] == ['new1', 'old1']
+    assert result[0]['nav_ids'] == ['new1']

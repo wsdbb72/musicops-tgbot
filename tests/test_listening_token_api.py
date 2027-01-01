@@ -1,4 +1,4 @@
-"""Issue #9/#31: personal read-only statistics token and /v1/open/listening/me* tests."""
+"""Personal subscription token + /v1/open/listening/me* tests."""
 import hashlib
 import json
 import sqlite3
@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import itertools
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -19,6 +20,16 @@ for part in ('', 'integrations'):
 
 import bot_accounts as ba
 from listening_api import ListeningHTTPServer, ListeningStore
+
+
+@pytest.fixture(autouse=True)
+def _fake_musicops_token(monkeypatch):
+    from account_service import AccountService
+    seq = itertools.count(1)
+    def _issue(self, user_id, username, display_name, scopes, rotate=False):
+        return 'mops_test_' + str(next(seq)).zfill(40)
+    monkeypatch.setattr(AccountService, '_musicops_issue_token', _issue)
+    monkeypatch.setattr(AccountService, '_musicops_revoke_token', lambda self, *a, **kw: True)
 
 
 def _make_db(tmp_path):
@@ -321,7 +332,7 @@ def test_token_legacy_hash_only_auto_reissues_full_token_once(tmp_path, monkeypa
     new_token = 'mops_' + ('n' * 43)
     monkeypatch.setattr(AccountService, '_musicops_issue_token',
                         lambda self, uid, uname, dname, scopes, rotate=False: new_token)
-    info = svc.personal_token_info(5097154800, kind='player')
+    info = svc.personal_token_info(5097154800)
     assert info['configured'] is True and info['token'] == '' and info['full_token_available'] is False
     calls = []
 
@@ -341,7 +352,7 @@ def test_token_legacy_hash_only_auto_reissues_full_token_once(tmp_path, monkeypa
     assert sent and f'<code>{new_token}</code>' in sent[0][1]
     copied = _copy_buttons(sent[0][2].get('keyboard'))
     assert len(copied) == 1 and copied[0]['copy_text'] == {'text': new_token}
-    assert svc.personal_token_info(5097154800, kind='player')['token'] == new_token
+    assert svc.personal_token_info(5097154800)['token'] == new_token
     # 后续 /token 直接返回完整令牌，不再重复轮换
     sent.clear()
     ui.render_token(5097154800)

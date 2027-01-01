@@ -320,7 +320,8 @@ class ListeningStore:
             if raw_scopes is not None and raw_scopes != '':
                 try:
                     parsed_scopes = json.loads(raw_scopes) if isinstance(raw_scopes, str) else raw_scopes
-                    if not isinstance(parsed_scopes, list) or 'listening:read' not in parsed_scopes:
+                    allowed_scopes = {'track_requests:read', 'track_requests:write'}
+                    if not isinstance(parsed_scopes, list) or not (set(parsed_scopes) & allowed_scopes):
                         return None
                 except Exception:
                     return None

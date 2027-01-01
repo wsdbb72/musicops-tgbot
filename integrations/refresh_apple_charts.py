@@ -38,6 +38,8 @@ OWNER = 'madun'
 APPLE_API = 'https://rss.marketingtools.apple.com/api/v2/%s/music/most-played/50/%s.json'
 USER_AGENT = 'MusicOps-Charts/1.0 (+pin-chart-playlists)'
 PLEX_BATCH = 100
+CHART_MIN_MATCH = 10
+FULL_CHART_ENTRIES = 20  # Apple 正式榜单 50 条；仅在完整榜单时启用绝对命中阈值保护
 
 CHARTS = [
     {'key': 'us_songs', 'name': '# Apple Music 美区热门歌曲', 'plex_name': 'Apple Music 美区热门歌曲',
@@ -632,7 +634,7 @@ def nav_existing_ids(cfg, playlist_id):
 
 
 def merge_unique(latest, previous):
-    """最新榜单曲目按排名靠前，同时保留本月内已上榜的旧曲目。"""
+    """兼容旧调用：按顺序合并去重（当前活跃榜已改为严格按当日榜单覆盖，不再使用）。"""
     seen, out = set(), []
     for value in list(latest or []) + list(previous or []):
         if value in seen:
@@ -642,8 +644,29 @@ def merge_unique(latest, previous):
     return out
 
 
+def chart_payload_safe(payload):
+    """防上游异常抓空/命中暴跌：返回 (safe, matched_entries)。
+    失败、空结果或完整榜单命中数低于安全阈值时跳过覆盖，绝不清空原榜。"""
+    if not isinstance(payload, dict) or payload.get('error'):
+        return False, 0
+    nav_ids = [str(x) for x in (payload.get('nav_ids') or []) if x]
+    if not nav_ids:
+        return False, 0
+    try:
+        entries = int(payload.get('entries') or 0)
+        matched = payload.get('matched_entries')
+        matched = int(len(nav_ids) if matched is None else matched)
+    except (TypeError, ValueError):
+        return False, 0
+    if entries >= FULL_CHART_ENTRIES and matched < CHART_MIN_MATCH:
+        return False, matched
+    return matched > 0, matched
+
+
 def update_navidrome_charts(cfg, payloads, client, preserve=None):
-    """payloads: key -> {'entries':..., 'nav_ids':[...], 'tracks':[...]}. 返回结果列表。"""
+    """payloads: key -> {'entries':..., 'nav_ids':[...], 'tracks':[...]}. 返回结果列表。
+    活跃榜严格按当日 payload 顺序覆盖（掉榜移除），异常/低命中时保留原榜。
+    preserve 参数仅为兼容旧调用保留。"""
     preserve = preserve or {}
     results = []
     rows = None
@@ -695,33 +718,39 @@ def update_navidrome_charts(cfg, payloads, client, preserve=None):
             results.append({'key': chart['key'], 'name': chart['name'], 'action': 'skip_error',
                             'error': payload['error'], 'count': 0})
             continue
-        nav_ids = list(payload.get('nav_ids') or [])
+        nav_ids = [str(value) for value in (payload.get('nav_ids') or []) if value]
         pids = existing.get(chart['key']) or []
         pid = pids[0] if pids else None
-        keep_existing = preserve.get(chart['key'], True)
-        if pid and not nav_ids and keep_existing:
-            ensure_comment(pid, (existing_rows.get(pid) or {}).get('comment') or '')
-            results.append({'key': chart['key'], 'name': chart['name'], 'action': 'kept_empty_guard',
-                            'playlist_id': pid, 'count': 0, 'nav_ids': []})
-            log('navidrome %-28s kept (0 matched, keep existing)' % chart['name'])
-            continue
         current = nav_existing_ids(cfg, pid) if pid else None
-        if pid and keep_existing and current is None:
+        safe, _matched = chart_payload_safe(payload)
+        if not safe:
+            if pid:
+                if current is None:
+                    results.append({"key": chart["key"], "name": chart["name"], "action": "error",
+                                    "playlist_id": pid, "count": 0, "retryable": True,
+                                    "error": "无法读取原歌单，已跳过替换，请稍后重试"})
+                    log("navidrome %s ERROR %s" % (chart["name"], results[-1]["error"]))
+                    continue
+                ensure_comment(pid, (existing_rows.get(pid) or {}).get('comment') or '')
+                action = 'kept_empty_guard' if not nav_ids else 'kept_low_match'
+                results.append({'key': chart['key'], 'name': chart['name'], 'action': action,
+                                'playlist_id': pid, 'count': len(current), 'nav_ids': list(current)})
+                log('navidrome %-28s kept (unsafe/empty payload, keep existing)' % chart['name'])
+            else:
+                results.append({'key': chart['key'], 'name': chart['name'], 'action': 'skip_unsafe',
+                                'count': 0, 'nav_ids': []})
+                log('navidrome %-28s skip (unsafe/empty payload, no playlist)' % chart['name'])
+            continue
+        if pid and current is None:
             results.append({"key": chart["key"], "name": chart["name"], "action": "error",
                             "playlist_id": pid, "count": 0, "retryable": True,
                             "error": "无法读取原歌单，已跳过替换，请稍后重试"})
             log("navidrome %s ERROR %s" % (chart["name"], results[-1]["error"]))
             continue
-        if pid and keep_existing and current:
-            nav_ids = merge_unique(nav_ids, current)
-        if pid and current is not None and current == nav_ids:
+        if pid and current == nav_ids:
             action = 'unchanged'
         else:
-            args = {'name': chart['name'], 'public': 'true'}
-            if nav_ids:
-                args['songId'] = nav_ids
-            elif pid and not keep_existing:
-                args['songId'] = []
+            args = {'name': chart['name'], 'public': 'true', 'songId': nav_ids}
             if pid:
                 args['playlistId'] = pid
             try:
@@ -792,7 +821,7 @@ def set_plex_playlist_summary(token, rid):
 
 
 def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, items, preserve=None, exact_order=False, skip_charts=None):
-    """为一个 Plex 账号创建/更新 4 个 Apple 榜单歌单，返回 (created, updated, unchanged, errors, failed_charts)。"""
+    """为一个 Plex 账号按当日真实榜单顺序创建/更新 4 个 Apple 榜单歌单。"""
     preserve = preserve or {}
     skip_charts = set(skip_charts or ())
     counts = {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': [], 'failed_charts': set()}
@@ -811,7 +840,6 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
             counts['unchanged'] += 1
             continue
         keys = list(chart_keys.get(chart['key']) or [])
-        preserve_flag = bool(preserve.get(chart['key'], True))
         try:
             old_ids = existing.get(chart['key'], [])
             current_items = []
@@ -820,13 +848,12 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
                 if found_items:
                     current_items = found_items
                     break
-            if preserve_flag and current_items and not exact_order:
-                keys = merge_unique(keys, current_items)
             if len(old_ids) == 1:
                 if current_items == keys:
                     counts['unchanged'] += 1
                     continue
-            if preserve_flag and old_ids and not keys:
+            if old_ids and not keys:
+                # 防异常抓空：已有旧榜时绝不清空/删除，保留原榜等待下轮重试。
                 counts['unchanged'] += 1
                 continue
             if not keys:
@@ -1428,11 +1455,10 @@ def main(argv=None):
         # Plex 镜像以 Navidrome 最终歌单顺序为准，避免各账号保留旧曲目导致双端数量/顺序漂移。
         final_keys = dict(chart_keys)
         for item in nav_results:
-            if item.get('playlist_id') and item.get('nav_ids') is not None:
+            if item.get('nav_ids') is not None:
                 mapped = [str(projection['nav_tracks'][nid]) for nid in item['nav_ids']
                           if nid in projection.get('nav_tracks', {})]
-                if mapped or item.get('nav_ids') == []:
-                    final_keys[item.get('key')] = mapped
+                final_keys[item.get('key')] = mapped
         nav_failed = {item.get('key') for item in nav_results if item.get('action') == 'error'}
         plex_results = mirror_plex_all(cfg, final_keys, projection, preserve=preserve,
                                        exact_order=True, skip_charts=nav_failed)

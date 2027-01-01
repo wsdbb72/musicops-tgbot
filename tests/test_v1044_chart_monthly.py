@@ -189,7 +189,7 @@ def test_archive_plex_idempotent_skips_existing(monkeypatch, tmp_path):
     assert result['existing'] and result['existing'][0][1] == archived
 
 
-def test_refresh_apple_incremental_merge_within_month_and_reset_on_switch(monkeypatch, tmp_path):
+def test_refresh_apple_strict_daily_update_drop_and_safety_guards(monkeypatch, tmp_path):
     import refresh_apple_charts as rac
 
     chart = rac.CHARTS[0]
@@ -216,17 +216,38 @@ def test_refresh_apple_incremental_merge_within_month_and_reset_on_switch(monkey
     monkeypatch.setattr(rac, 'load_nav_owner', lambda cfg: client)
     client = FakeClient()
     client.songs = ['old1', 'new1']
+    # 严格按当天真实榜单与排名顺序更新：本月旧曲目掉榜即移除。
     rac.update_navidrome_charts({'state_dir': str(tmp_path)}, payloads, client)
-    assert client.songs == ['new1', 'old1']
-    # A failed read is not an empty playlist. Never replace it in preserve mode.
+    assert client.songs == ['new1']
+    # 命中顺序变化时同样严格跟随当天排名。
+    payloads[chart['key']] = {'entries': 2, 'nav_ids': ['new2', 'new1'], 'tracks': []}
+    rac.update_navidrome_charts({'state_dir': str(tmp_path)}, payloads, client)
+    assert client.songs == ['new2', 'new1']
+    # A failed read is not an empty playlist. Never replace it.
     client.calls.clear()
     monkeypatch.setattr(rac, 'nav_existing_ids', lambda cfg, pid: None)
     result = rac.update_navidrome_charts({}, payloads, client, preserve={chart['key']: True})
     assert result[0]['action'] == 'error' and result[0]['retryable']
-    assert client.songs == ['new1', 'old1']
+    assert client.songs == ['new2', 'new1']
     assert not any(action in ('createPlaylist', 'updatePlaylist') for action, _ in client.calls)
-    # 跨月：不保留旧月曲目
+    # 安全阈值保护：完整榜单命中数异常偏低时保留原榜，绝不清空。
+    monkeypatch.setattr(rac, 'nav_existing_ids', lambda cfg, pid: list(client.songs))
+    low = {chart['key']: {'entries': 50, 'matched_entries': 3,
+                          'nav_ids': ['x1', 'x2', 'x3'], 'tracks': []}}
     client.calls.clear()
+    result = rac.update_navidrome_charts({}, low, client)
+    assert result[0]['action'] == 'kept_low_match'
+    assert result[0]['nav_ids'] == ['new2', 'new1']
+    assert client.songs == ['new2', 'new1']
+    assert not any(action == 'createPlaylist' for action, _ in client.calls)
+    # 上游抓空同样保留原榜。
+    empty = {chart['key']: {'entries': 50, 'matched_entries': 0, 'nav_ids': [], 'tracks': []}}
+    result = rac.update_navidrome_charts({}, empty, client)
+    assert result[0]['action'] == 'kept_empty_guard'
+    assert client.songs == ['new2', 'new1']
+    # 跨月同样严格替换为新月首日榜单。
+    client.calls.clear()
+    payloads[chart['key']] = {'entries': 2, 'nav_ids': ['new1'], 'tracks': []}
     rac.update_navidrome_charts({'state_dir': str(tmp_path)}, payloads, client, preserve={chart['key']: False})
     assert client.songs == ['new1']
     client.songs = []

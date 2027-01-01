@@ -1194,7 +1194,7 @@ class AccountUI:
     def error(self, chat_id, result):
         self.send(chat_id, self.esc(_friendly_error_text(result)), keyboard=[[{'text':'查看账号状态','callback_data':'acct:status'}]])
 
-    # ── 个人订阅令牌（/token，别名 /apikey；统一入口，取消只读令牌概念） ──
+    # ── 个人订阅令牌（/token，别名 /apikey；唯一令牌入口） ──
     _TOKEN_BUTTONS = [
         [{'text': '🔄 重新生成（旧令牌立即作废）', 'callback_data': 'acct:token:rotate'}],
         [{'text': '🗑️ 吊销令牌', 'callback_data': 'acct:token:revoke'}],
@@ -1202,7 +1202,7 @@ class AccountUI:
     ]
     _TOKEN_USAGE = '用途：播放器订阅（澄听等第三方播放器一键订阅）与后台登录（音乐广场 / 报告中心）：' + PORTAL_PUBLIC_URL + '/user'
 
-    def _token_buttons(self, token=None, kind='player'):
+    def _token_buttons(self, token=None):
         """个人订阅令牌消息提供 Telegram 原生一键复制按钮；群聊不展示明文与复制按钮。"""
         rows = []
         if token:
@@ -1234,12 +1234,12 @@ class AccountUI:
             + '权限：<code>track_requests:read</code> · <code>track_requests:write</code>\n'
             + f'{self._TOKEN_USAGE}\n'
             + '令牌绑定当前 Telegram 账号；后续发送 /token 可随时查看完整令牌，点击下方「📋 一键复制令牌」复制。',
-            keyboard=self._token_buttons(token, kind='player'),
+            keyboard=self._token_buttons(token),
         )
 
     def _render_player_token(self, uid):
         """展示统一的个人订阅令牌（始终返回完整令牌）与签发入口。"""
-        info = self.client.call(uid, 'token_info', kind='player')
+        info = self.client.call(uid, 'token_info')
         if isinstance(info, dict) and info.get('ok') is False:
             self.error(uid, info)
             return
@@ -1263,7 +1263,7 @@ class AccountUI:
         token = str(info.get('token') or '').strip()
         if not token:
             # 历史记录只保存了 hash 无法还原：首次 /token 时自动重新签发出完整令牌并加密保存。
-            result = self.client.call(uid, 'token_rotate', kind='player')
+            result = self.client.call(uid, 'token_rotate')
             if not result.get('ok') or not result.get('token'):
                 self.error(uid, result)
                 return
@@ -1282,23 +1282,22 @@ class AccountUI:
             f'{self._TOKEN_USAGE}\n'
             f'创建：{created_txt} · 最近：{used_txt}\n'
             '点击下方「📋 一键复制令牌」复制；令牌绑定当前 Telegram 账号，重新生成后旧令牌立即作废。',
-            keyboard=self._token_buttons(token, kind='player'),
+            keyboard=self._token_buttons(token),
         )
 
-    def render_token(self, uid, kind='player'):
-        # 统一为个人订阅令牌：无论旧参数传 listening 还是 player，都进入同一入口。
+    def render_token(self, uid):
         self._render_player_token(uid)
 
     def handle_token_callback(self, uid, action, keyboard=None):
-        if action in ('acct:token', 'acct:token:player'):
+        if action == 'acct:token':
             self.render_token(uid)
             return True
-        if action in ('acct:token:issue', 'acct:token:player:issue', 'acct:token:rotate', 'acct:token:player:rotate'):
+        if action in ('acct:token:issue', 'acct:token:rotate'):
             is_rotate = action.endswith(':rotate')
             if is_rotate:
                 self._delete_sensitive_message(uid, keyboard)
             op = 'token_rotate' if is_rotate else 'token_issue'
-            result = self.client.call(uid, op, kind='player')
+            result = self.client.call(uid, op)
             if not result.get('ok') or not result.get('token'):
                 if not is_rotate and result.get('code') == 'token_exists':
                     self._render_player_token(uid)
@@ -1307,9 +1306,9 @@ class AccountUI:
                 return True
             self._send_token_issued(uid, result, rotated=is_rotate)
             return True
-        if action in ('acct:token:revoke', 'acct:token:player:revoke'):
+        if action == 'acct:token:revoke':
             self._delete_sensitive_message(uid, keyboard)
-            result = self.client.call(uid, 'token_revoke', kind='player')
+            result = self.client.call(uid, 'token_revoke')
             if result.get('ok') is False:
                 self.error(uid, result)
                 return True
@@ -3711,7 +3710,6 @@ class AccountUI:
                           keyboard=[[{'text':'私聊获取令牌','url':'https://t.me/'+self.bot_username+'?start=token'}]])
                 return True
             self._delete_sensitive_message(uid, msg)
-            # 统一入口：只提供个人订阅令牌（旧参数 player/sub 等继续兼容并映射到同一令牌）
             self.render_token(uid)
             return True
         if cmd in ('/am_auth','/apple_auth'):
@@ -4151,7 +4149,7 @@ class AccountUI:
             else:
                 self.private_link(chat.get('id'))
             return True
-        if action in ('token', 'token:issue', 'token:rotate', 'token:revoke', 'token:player', 'token:player:issue', 'token:player:rotate', 'token:player:revoke'):
+        if action in ('token', 'token:issue', 'token:rotate', 'token:revoke'):
             return self.handle_token_callback(uid, 'acct:' + action, cq.get('message'))
         if action.startswith('mg:'):
             return self._handle_manga_callback(uid, action, cq, chat)

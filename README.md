@@ -14,14 +14,14 @@
 ## 最新版本（v1.0.56）
 
 - **v1.0.56**：`/token` 私聊始终返回完整个人订阅令牌（`<code>完整令牌</code>`），内联键盘新增 Telegram 原生「📋 一键复制令牌」（`copy_text`）按钮；完整令牌加密落库，历史仅存摘要的令牌在首次 `/token` 时自动重新签发并保存完整值，兼容既有 `musicops-backend` 摘要校验与成功轮换逻辑；同时补充脱敏与回归测试。
-- **v1.0.55**：`/token` 移除「只读统计令牌」概念与入口，统一为唯一的「🎵 个人订阅令牌」（统一登录 `musicops.example.com/user` 音乐广场、报告中心与个人订阅，并调用 MusicOps 个人订阅接口；独立 `/report` 入口已收敛为 `/user#reports`）；既有已签发的个人订阅令牌不受影响，历史只读令牌仍向下兼容但不再签发。
+- **v1.0.55**：`/token` 统一为唯一的「🎵 个人订阅令牌」（统一登录 `musicops.example.com/user` 音乐广场、报告中心与个人订阅，并调用 MusicOps 个人订阅接口；独立 `/report` 入口已收敛为 `/user#reports`）；既有已签发的个人订阅令牌不受影响，旧版只读令牌代码、回调与数据已彻底清除。
 - **v1.0.50**：订阅歌单曲库索引改为 `catalog-map.json` + `navidrome.db` 单列索引增量合并（`catalog-map+delta`）与按主键按需补全，避免机械盘全表扫描 800MB+ 数据库导致 30 分钟超时；加固托管/订阅歌单防墓碑误改名保护与防截断 guard（仅拦截真实缩减），补全 `[tmp-*]` 自清理与 Plex 严格原序同步。
 - **v1.0.47 ~ v1.0.49**：新增订阅入库完成 Telegram 私聊通知（`integrations/sub_notify.py` + `navidrome-sub-notify.timer`）及账号面板通知开关；`/token` 升级为双轨个人令牌中心，新增「🎵 播放器订阅令牌」（`track_requests:read`、`track_requests:write`）；新增管理员 `/qobuz_auth` 与 `integrations/qobuz_guard.py` + `navidrome-qobuz-guard.timer` 掉线防抖巡检。
 - **v1.0.44 ~ v1.0.46**：排行榜全链路升级——5 大榜单（网易云热歌榜 + Apple Music 美/日区热门歌曲与热门专辑）支持 Navidrome/Plex 自动建单、无序号稳定置顶、自定义高清封面、当月增量并入新歌、跨自然月（`Asia/Shanghai`）自动归档（`xxx（YYYY年M月）`）及 Plex「先建后删」安全镜像；加固鉴权与跨仓契约。
 - **v1.0.42 ~ v1.0.43**：新增 `/manga` 漫画入口菜单、库内订阅与新话推送（含单账号限制、频控与明文密码自动撤回）；托管歌单注释署名 `- Presented by MusicOps` 按托管范围幂等维护，不触碰用户自建歌单。
 - **v1.0.36 ~ v1.0.41**：新增 `/ncm_auth` 网易云扫码登录与 Cookie 粘贴兜底、网易云 Cookie 连续失败防抖巡检；`/sub chart` 扩展支持 Apple 热门歌曲所属专辑榜与网易云热歌榜；修复每日推荐与订阅同步锁竞争及旧 RSS 域名问题。
 - **v1.0.29 ~ v1.0.35**：新增管理员 `/userid` 全量绑定查询与手动绑定；新增增量听歌同步接口 `/v1/open/listening/me/sync`；全面优化普通用户交互文案、订阅暂停/恢复/分页/二次确认管理、防 `search3` 风暴与并发锁稳定性。
-- **v1.0.19 ~ v1.0.28**：推出个人只读统计令牌 `/token`（带一键复制按钮与 `/unbind` 联动吊销）、`/v1/open/listening/me*` 接口、`/am_auth` 统一 2FA 刷新 ALAC/wrapper 与 Cookie、Telegram API 瞬时故障退避重试与 MIT-NC 许可证。
+- **v1.0.19 ~ v1.0.28**：推出个人令牌 `/token`（带一键复制按钮与 `/unbind` 联动吊销）、`/v1/open/listening/me*` 接口、`/am_auth` 统一 2FA 刷新 ALAC/wrapper 与 Cookie、Telegram API 瞬时故障退避重试与 MIT-NC 许可证。
 
 > 版本号与发版规则见 [VERSIONING.md](VERSIONING.md)（小版本逢 100 进位，如 `1.0.99 -> 1.1.0`）。
 
@@ -78,13 +78,13 @@
 
 ### 2. 个人订阅令牌中心（`/token`，统一入口）
 
-私聊发送 `/token`（别名 `/apikey`）或在账号面板进入，**始终展示完整个人订阅令牌**（`<code>完整令牌</code>`），服务端以 SHA-256 摘要供鉴权并加密保存完整令牌用于随时回显。**现已移除「只读令牌」概念，只保留唯一的「🎵 个人订阅令牌」**：
+私聊发送 `/token`（别名 `/apikey`）或在账号面板进入，**始终展示完整个人订阅令牌**（`<code>完整令牌</code>`），服务端以 SHA-256 摘要供鉴权并加密保存完整令牌用于随时回显。**全局只保留唯一的「🎵 个人订阅令牌」**：
 
 - **统一个人订阅令牌**（权限：`track_requests:read`、`track_requests:write`）：
   - 供第三方播放器（如澄听）直接向 MusicOps 提交单曲一键订阅、批量补齐歌单缺曲及查询处理进度；
   - 同时可用于登录 **MusicOps 音乐广场与报告中心（日报 / 周报 / 月报 / 季报 / 年报）**：`https://musicops.example.com/user`；
   - 仅限本人作用域，不授予管理接口权限。既有已签发的个人订阅令牌完全不受影响。
-- **既有历史令牌兼容**：此前签发的「只读统计令牌」仍可继续通过 `/v1/open/listening/me*` 与音乐广场只读浏览使用，但 `/token` 不再提供其签发/切换入口；历史仅保存摘要而无法还原明文的令牌，在首次 `/token` 时自动重新签发并加密保存完整值，后续每次均可完整展示。
+- **历史摘要回显**：早期仅保存摘要而无法还原明文的个人订阅令牌，在首次 `/token` 时自动重新签发并加密保存完整值，后续每次均可完整展示；旧版只读令牌行不再迁移、不再鉴权。
 - **统一体验与安全联动**：内联键盘提供 Telegram 原生 **「📋 一键复制令牌」**（`copy_text`）按钮，保留重新生成 / 吊销按钮；执行 `/unbind` 解绑音乐账号时自动联动吊销名下令牌。
 
 ### 3. 订阅入库完成 Telegram 私聊通知
@@ -132,7 +132,7 @@
 | 组件 / 服务 | 类型 | 职责说明 |
 | --- | --- | --- |
 | `integrations/account_service.py` | 常驻 API | Navidrome 账号自助注册、登录、令牌签发/吊销与通知偏好存储网关 |
-| `integrations/listening_api.py` | 常驻 API | 个人统计 HTTP 服务（`LISTENING_API_PORT`，默认 `127.0.0.1`），提供 `/v1/open/listening/me`、`/me/days`、`/me/history`、`/me/sync`（历史令牌兼容） |
+| `integrations/listening_api.py` | 常驻 API | 个人统计 HTTP 服务（`LISTENING_API_PORT`，默认 `127.0.0.1`），提供 `/v1/open/listening/me`、`/me/days`、`/me/history`、`/me/sync`（个人订阅令牌鉴权） |
 | `integrations/manga_api.py` | 常驻 API | 宿主机受限漫画 API 服务（`127.0.0.1:9700`），提供建号、绑定、检索与库内订阅检查 |
 | `integrations/bindings.py` | 集成库 | Plex 官方授权绑定、音乐库邀请与状态同步 |
 | `integrations/playlist_import.py` | 集成库 | 多平台歌单解析、导入、缺曲回填与托管署名维护 |

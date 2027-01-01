@@ -4,7 +4,8 @@
 - 源：网易云热歌榜
 - 所有者：管理员 madun（账号稳定，不会因普通用户注销而丢失）
 - 只取前 LIMIT 首：榜单尾部多为新歌，库内命中率低，写入意义不大
-- 本月内增量合并（最新榜单排名在前，保留本月已上榜曲目）；自然月切换自动归档为
+- 每日严格按当天抓取到的真实榜单曲目与排名顺序覆盖（新上榜加入、掉榜移除）；
+  命中数低于安全阈值或上游失败时跳过覆盖，绝不清空原榜；自然月切换自动归档为
   `网易云热歌榜（YYYY年M月）`（Navidrome + Plex，不置顶，保留封面/署名）。
 - 支持 `--archive-month YYYY-MM` 手动归档验证/补档。
 """
@@ -45,7 +46,7 @@ def _rac_module():
 
 
 def merge_unique(latest, previous):
-    """最新榜曲目按排名靠前，同时保留本月内已上榜并入库的旧曲目。"""
+    """兼容旧调用：按顺序合并去重（当前活跃榜已改为严格按当日榜单覆盖，不再使用）。"""
     seen, out = set(), []
     for value in list(latest or []) + list(previous or []):
         if value in seen:
@@ -53,6 +54,14 @@ def merge_unique(latest, previous):
         seen.add(value)
         out.append(value)
     return out
+
+
+def select_active_ids(matched, threshold=MIN_MATCH):
+    """严格采用当日榜单顺序；命中数低于安全阈值返回 None，保留原榜不做覆盖。"""
+    rows = list(matched or [])
+    if len(rows) < max(1, int(threshold or 0)):
+        return None
+    return rows
 
 
 def load_projection(config):
@@ -274,8 +283,8 @@ def _nav_playlist_ids(config, client, pid):
             return []
 
 
-def mirror_hot_plex(config, projection, chart_keys, preserve=True, active_count=None):
-    """把活跃热歌榜镜像到 Plex 全部账号；本月内保留已上榜旧曲目。"""
+def mirror_hot_plex(config, projection, chart_keys, preserve=False, active_count=None):
+    """把活跃热歌榜按当日真实排名镜像到 Plex 全部账号（掉榜曲目同步移除）。"""
     pin = _pin_module()
     cleanup_stale_tmp_playlists(config)
     latest = [str(k) for k in (chart_keys or []) if k]
@@ -301,7 +310,7 @@ def mirror_hot_plex(config, projection, chart_keys, preserve=True, active_count=
                 if found:
                     current = found
                     break
-            keys = merge_unique(latest, current) if (preserve and current) else list(latest)
+            keys = list(latest)
             if len(old_sources) == 1 and current == keys:
                 counts['unchanged'] += 1
                 continue
@@ -491,7 +500,6 @@ def main(argv=None):
     entry = pin.chart_month_state(month_state, CHART_KEY)
     prev_month = entry.get('active_month') or now_month
     switched = prev_month < now_month
-    preserve = not switched
     if switched:
         covers = pin.ensure_covers()
         archive_result = _archive_active(config, prev_month, client, pin, covers)
@@ -512,22 +520,31 @@ def main(argv=None):
             print(json.dumps(archive_result, ensure_ascii=False)[:800])
             return 1
 
-    playlist = pi.fetch_netease(SOURCE)
-    tracks = playlist['tracks'][:LIMIT]
+    try:
+        playlist = pi.fetch_netease(SOURCE)
+        tracks = list((playlist or {}).get('tracks') or [])[:LIMIT]
+    except Exception as error:
+        print('skip: fetch failed, keep current chart: %s' % str(error)[:120])
+        return 1
     projection = load_projection(config)
     matched, missing = match_hot_tracks(tracks, projection, client=client,
                                          nav_db=config.get('nav_db'))
     matched, removed = pi.dedupe_by_plex(config, matched)
-    if len(matched) < MIN_MATCH:
-        print('skip: only %d/%d matched (threshold %d)' % (len(matched), len(tracks), MIN_MATCH))
+    active_ids = select_active_ids(matched, MIN_MATCH)
+    if active_ids is None:
+        print('skip: only %d/%d matched (threshold %d), keep current chart' % (
+            len(matched), len(tracks), MIN_MATCH))
+        return 1
+    # 严格按当日真实榜单顺序写入；不再合并本月历史曲目（掉榜即移除）。
+    active_ids, deduped_extra = pi.dedupe_by_plex(config, active_ids)
+    if len(active_ids) < MIN_MATCH:
+        print('skip: after dedupe only %d matched (threshold %d), keep current chart' % (
+            len(active_ids), MIN_MATCH))
         return 1
 
     existing_row = _find_active_row(client)
     existing = existing_row['id'] if existing_row else None
     existing_comment = (existing_row or {}).get('comment') or ''
-    previous_ids = _nav_playlist_ids(config, client, existing) if (existing and preserve) else []
-    active_ids = merge_unique(matched, previous_ids) if preserve else list(matched)
-    active_ids, deduped_extra = pi.dedupe_by_plex(config, active_ids)
 
     # 缺失曲目自动提交 MusicOps 入库（Qobuz→AM→流媒体回退）
     ingest_missing(config, missing)
@@ -566,7 +583,7 @@ def main(argv=None):
     # 镜像活跃热歌榜到 Plex 全部账号（月度切换时先归档旧月副本）
     nav_tracks = (projection or {}).get('nav_tracks') or {}
     chart_keys = [str(nav_tracks[song_id]) for song_id in active_ids if nav_tracks.get(song_id)]
-    plex_result = mirror_hot_plex(config, projection, chart_keys, preserve=preserve, active_count=len(active_ids))
+    plex_result = mirror_hot_plex(config, projection, chart_keys, preserve=False, active_count=len(active_ids))
 
     if switched:
         if not plex_result.get('errors'):

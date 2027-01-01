@@ -46,9 +46,9 @@ def _make_account_db(tmp_path):
             server_token_enc TEXT, plex_verified_at REAL, pair_state TEXT, pair_error TEXT
           );
           CREATE TABLE api_tokens (
-            tg_id INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'listening',
+            tg_id INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'player',
             user_id TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL,
-            token_prefix TEXT, scopes TEXT NOT NULL DEFAULT '["listening:read"]',
+            token_prefix TEXT, scopes TEXT NOT NULL DEFAULT '["track_requests:read","track_requests:write"]',
             created_at REAL, last_used_at REAL,
             PRIMARY KEY (tg_id, kind)
           );
@@ -283,10 +283,10 @@ def test_player_token_sync_failure_raises_and_does_not_issue_fake_token(tmp_path
         require_secret=False,
     )
     with pytest.raises(AccountError) as exc1:
-        svc_unconfigured.issue_personal_token(5097154800, kind='player')
+        svc_unconfigured.issue_personal_token(5097154800)
     assert exc1.value.code == 'temporary'
     assert '同步播放器订阅令牌到 MusicOps 失败' in exc1.value.message
-    assert svc_unconfigured.personal_token_info(5097154800, kind='player')['configured'] is False
+    assert svc_unconfigured.personal_token_info(5097154800)['configured'] is False
 
     # 2) 配置了 MusicOps 但远端返回 500 -> 同样报错且不落库
     class FailingMusicOps(BaseHTTPRequestHandler):
@@ -312,9 +312,9 @@ def test_player_token_sync_failure_raises_and_does_not_issue_fake_token(tmp_path
             require_secret=False,
         )
         with pytest.raises(AccountError) as exc2:
-            svc_err.issue_personal_token(5097154800, kind='player')
+            svc_err.issue_personal_token(5097154800)
         assert exc2.value.code == 'temporary'
-        assert svc_err.personal_token_info(5097154800, kind='player')['configured'] is False
+        assert svc_err.personal_token_info(5097154800)['configured'] is False
     finally:
         srv.shutdown()
         srv.server_close()
@@ -359,11 +359,11 @@ def test_player_token_revoke_failure_persists_and_retries_in_work_pending(tmp_pa
             },
             require_secret=False,
         )
-        issued = svc.issue_personal_token(5097154800, kind='player')
+        issued = svc.issue_personal_token(5097154800)
         assert issued['ok'] is True
 
         # 远端吊销返回 503 -> 持久化写入 pending_token_revocations
-        rev = svc.revoke_personal_token(5097154800, kind='player')
+        rev = svc.revoke_personal_token(5097154800)
         assert rev['revoked'] is True
         with svc.db() as db:
             pending = db.execute('SELECT user_id, slot, attempts FROM pending_token_revocations').fetchall()
@@ -469,7 +469,7 @@ def test_listening_api_scopes_parse_error_fail_closed(tmp_path):
 
     # 非 list 的合法 JSON（如 dict）同样拒绝
     with sqlite3.connect(account) as db:
-        db.execute('UPDATE api_tokens SET scopes=? WHERE token_hash=?', ('{"scope":"listening:read"}', digest))
+        db.execute('UPDATE api_tokens SET scopes=? WHERE token_hash=?', ('{"scope":"track_requests:read"}', digest))
     assert store.authenticate(bad_tok) is None
 
 

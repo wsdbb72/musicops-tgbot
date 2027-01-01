@@ -16,8 +16,19 @@ for part in ('', 'integrations'):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import itertools
+import pytest
 from account_service import AccountService
 from listening_api import ListeningHTTPServer, ListeningStore
+
+
+@pytest.fixture(autouse=True)
+def _fake_musicops_token(monkeypatch):
+    seq = itertools.count(1)
+    def _issue(self, user_id, username, display_name, scopes, rotate=False):
+        return 'mops_test_' + str(next(seq)).zfill(40)
+    monkeypatch.setattr(AccountService, '_musicops_issue_token', _issue)
+    monkeypatch.setattr(AccountService, '_musicops_revoke_token', lambda self, *a, **kw: True)
 
 
 def _make_dbs(tmp_path):

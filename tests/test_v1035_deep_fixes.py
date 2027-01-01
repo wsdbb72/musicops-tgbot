@@ -21,6 +21,17 @@ for _p in (str(_ROOT), str(_ROOT / 'integrations')):
         sys.path.insert(0, _p)
 
 
+@pytest.fixture(autouse=True)
+def _fake_musicops_token(monkeypatch):
+    from account_service import AccountService
+    import itertools
+    seq = itertools.count(1)
+    def _issue(self, user_id, username, display_name, scopes, rotate=False):
+        return 'mops_test_' + str(next(seq)).zfill(40)
+    monkeypatch.setattr(AccountService, '_musicops_issue_token', _issue)
+    monkeypatch.setattr(AccountService, '_musicops_revoke_token', lambda self, *a, **kw: True)
+
+
 def _make_account_service(tmp_path):
     import account_service
 

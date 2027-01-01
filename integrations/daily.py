@@ -23,7 +23,48 @@ import unicodedata
 LOG = logging.getLogger('music-daily')
 _MEDIA_CACHE_GUARD = threading.Lock()
 _MEDIA_CACHE = {}  # 仅保留最新一份 (nav_db路径, 主文件/WAL签名) -> (expire_monotonic, list[dict])
-_MEDIA_CACHE_TTL = 30.0
+_MEDIA_NORM_CACHE = {}  # 与 _MEDIA_CACHE 同步的归一化键缓存，避免每个用户重复 NFKC 归一化全库
+_MEDIA_CACHE_TTL = 900.0
+_CATALOG_ENTRY_CACHE = {}
+_CATALOG_ENTRY_GUARD = threading.Lock()
+_LASTFM_API_DISABLED_UNTIL = 0.0
+_LASTFM_DISABLED_SECONDS = 6 * 3600
+
+
+def _normalize_text(value):
+    return ' '.join(unicodedata.normalize('NFKC', value or '').casefold().split())
+
+
+def _lastfm_api_disabled():
+    return time.time() < _LASTFM_API_DISABLED_UNTIL
+
+
+def _catalog_entry_rows(projection):
+    """缓存 catalog-map 中可补充的曲目以及归一化字符串，避免每个用户重复处理 10 万条投影。"""
+    nav_tracks = (projection or {}).get('nav_tracks') or {}
+    items = (projection or {}).get('items') or {}
+    key = (id(nav_tracks), id(items), len(nav_tracks), len(items))
+    with _CATALOG_ENTRY_GUARD:
+        cached = _CATALOG_ENTRY_CACHE.get(key)
+        if cached is not None and cached[0] is nav_tracks and cached[1] is items:
+            return cached[2]
+    entries = []
+    generic = {'various artists', 'various', 'va', 'v.a.', '群星', '众艺人', '眾藝人', 'オムニバス'}
+    for nav_id, plex_id in nav_tracks.items():
+        info = items.get(plex_id) if plex_id is not None else None
+        if not isinstance(info, dict):
+            continue
+        title, artist = info.get('title'), info.get('artist')
+        if not (title and artist) or '\ufffd' in str(title) + str(artist):
+            continue
+        artist_norm = _normalize_text(artist)
+        entries.append((str(nav_id), str(title), str(artist),
+                        _normalize_text(title), artist_norm, artist_norm in generic))
+    with _CATALOG_ENTRY_GUARD:
+        if len(_CATALOG_ENTRY_CACHE) >= 4 and key not in _CATALOG_ENTRY_CACHE:
+            _CATALOG_ENTRY_CACHE.pop(next(iter(_CATALOG_ENTRY_CACHE)))
+        _CATALOG_ENTRY_CACHE[key] = (nav_tracks, items, entries)
+    return entries
 
 
 def _catalog_map_for(config):
@@ -64,31 +105,101 @@ def _media_db_signature(nav_db):
     return (str(main_path.resolve()), tuple(parts))
 
 
-def _all_media_songs(config):
-    """按主库+WAL 签名与短 TTL 缓存全量曲目基础信息，只保留最新 1 份；各用户再按权限过滤并复制字典。"""
+def _media_source_signature(config):
+    """缓存签名同时包含主库/WAL 与 catalog-map.json 的 stat，避免大表重复扫描同时感知曲库更新。"""
+    nav_db = (config or {}).get('nav_db')
+    base = _media_db_signature(nav_db) if nav_db else None
+    if base is None:
+        return None
+    state_dir = str((config or {}).get('state_dir') or '').strip()
+    if not state_dir:
+        return base
+    path = Path(state_dir) / 'catalog-map.json'
+    try:
+        stat = path.stat()
+    except OSError:
+        return base
+    return (base, str(path), stat.st_mtime_ns, stat.st_size)
+
+
+def _songs_from_projection(projection):
+    """优先用已缓存的小体积 catalog-map.json 构建全库曲目，避免扫描含歌词的大 media_file 表。"""
+    if not isinstance(projection, dict):
+        return None
+    nav_tracks = projection.get('nav_tracks') or {}
+    items = projection.get('items') or {}
+    if not isinstance(nav_tracks, dict) or not isinstance(items, dict) or not nav_tracks:
+        return None
+    songs = []
+    for nav_id, plex_key in nav_tracks.items():
+        info = items.get(plex_key) if plex_key is not None else None
+        if not isinstance(info, dict):
+            continue
+        title = info.get('title')
+        if not title:
+            continue
+        songs.append({
+            'id': str(nav_id),
+            'title': str(title),
+            'artist': str(info.get('artist') or ''),
+            'musicBrainzId': str(info.get('musicBrainzId') or ''),
+            'bitRate': info.get('bitRate') or info.get('bit_rate') or 0,
+        })
+    return songs or None
+
+
+_UNSET = object()
+
+
+def _all_media_songs(config, projection=_UNSET):
+    """按主库/WAL 签名与短 TTL 缓存全量曲目基础信息，只保留最新 1 份；各用户再按权限过滤并复制字典。"""
     nav_db = config['nav_db']
-    signature = _media_db_signature(nav_db)
+    signature = _media_source_signature(config)
     if signature is None:
         return []
     with _MEDIA_CACHE_GUARD:
         cached = _MEDIA_CACHE.get(signature)
         if cached and cached[0] > time.monotonic():
             return cached[1]
-    with closing(sqlite3.connect('file:' + nav_db + '?mode=ro', uri=True)) as db:
-        columns = {r[1] for r in db.execute('PRAGMA table_info(media_file)')}
-        mbid_col = 'mbz_recording_id' if 'mbz_recording_id' in columns else "''"
-        bitrate_col = 'bit_rate' if 'bit_rate' in columns else '0'
-        rows = db.execute(
-            'SELECT id,title,artist,' + mbid_col + ',' + bitrate_col + ' FROM media_file WHERE missing=0'
-        ).fetchall()
-    songs = [
-        {'id': row[0], 'title': row[1], 'artist': row[2], 'musicBrainzId': row[3], 'bitRate': row[4] or 0}
-        for row in rows
+    if projection is _UNSET:
+        projection = _catalog_map_for(config) if (config or {}).get('state_dir') else {}
+    songs = _songs_from_projection(projection)
+    if songs is None:
+        with closing(sqlite3.connect('file:' + nav_db + '?mode=ro', uri=True)) as db:
+            columns = {r[1] for r in db.execute('PRAGMA table_info(media_file)')}
+            mbid_col = 'mbz_recording_id' if 'mbz_recording_id' in columns else "''"
+            bitrate_col = 'bit_rate' if 'bit_rate' in columns else '0'
+            # NOT INDEXED 强制顺序表扫描，避免 missing 索引在机械盘/高负载下触发大量随机读。
+            rows = db.execute(
+                'SELECT id,title,artist,' + mbid_col + ',' + bitrate_col + ' FROM media_file NOT INDEXED WHERE missing=0'
+            ).fetchall()
+        songs = [
+            {'id': row[0], 'title': row[1], 'artist': row[2], 'musicBrainzId': row[3], 'bitRate': row[4] or 0}
+            for row in rows
+        ]
+    norm_rows = [
+        (song['id'], _normalize_text(song['title']), _normalize_text(song['artist']))
+        for song in songs
     ]
     with _MEDIA_CACHE_GUARD:
         _MEDIA_CACHE.clear()
         _MEDIA_CACHE[signature] = (time.monotonic() + _MEDIA_CACHE_TTL, songs)
+        _MEDIA_NORM_CACHE.clear()
+        _MEDIA_NORM_CACHE[signature] = norm_rows
     return songs
+
+
+def _media_norm_rows(config, signature):
+    with _MEDIA_CACHE_GUARD:
+        cached = _MEDIA_NORM_CACHE.get(signature)
+        if cached is not None:
+            return cached
+    songs = _all_media_songs(config)
+    rows = [(song['id'], _normalize_text(song['title']), _normalize_text(song['artist'])) for song in songs]
+    with _MEDIA_CACHE_GUARD:
+        _MEDIA_NORM_CACHE.clear()
+        _MEDIA_NORM_CACHE[signature] = rows
+    return rows
 
 
 def choose(candidates, history, limit=30):
@@ -175,6 +286,14 @@ def _allowed_media_ids(config, user_id):
         return None
     if not libs:
         return set()
+    try:
+        with closing(sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as db:
+            all_libs = {r[0] for r in db.execute('SELECT id FROM library')}
+        if all_libs and set(libs) >= all_libs:
+            # 用户可访问全部媒体库时等价于不受限，避免每次为 9 万曲目构建 id 集合。
+            return None
+    except Exception:
+        pass
     placeholders = ','.join('?' for _ in libs)
     with closing(sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True, timeout=5)) as db:
         return {str(r[0]) for r in db.execute(
@@ -186,6 +305,7 @@ class LastFM:
     def __init__(self, config, username, password, allowed_ids=None):
         self.config = config
         self.allowed_ids = {str(x) for x in allowed_ids} if allowed_ids is not None else None
+        self.unavailable = _lastfm_api_disabled()
         self.key = config.get('lastfm_api_key')
         plugin_key_present = False
         with closing(sqlite3.connect('file:' + config['nav_db'] + '?mode=ro', uri=True)) as db:
@@ -214,16 +334,34 @@ class LastFM:
         self.key = str(self.key).strip()
         self.by_id, self.by_name, self.by_mbid = {}, collections.defaultdict(list), collections.defaultdict(list)
         self.by_artist = collections.defaultdict(set)
-        for base_song in _all_media_songs(config):
-            if self.allowed_ids is not None and str(base_song['id']) not in self.allowed_ids:
-                continue
-            # 复制字典：同一进程内后续会写入 seed_title/seed_artist，不能污染共享缓存。
-            song = dict(base_song)
-            self.by_id[song['id']] = song
-            self.by_name[(self.normalize(song['title']), self.normalize(song['artist']))].append(song)
-            self.by_artist[self.normalize(song['artist'])].add(song['id'])
-            if song['musicBrainzId']:
-                self.by_mbid[song['musicBrainzId']].append(song)
+        projection = {} if self.unavailable else _catalog_map_for(config)
+        signature = _media_source_signature(config)
+        songs = _all_media_songs(config, projection=projection) if not self.unavailable else _all_media_songs(config)
+        norm_map = {sid: (title_n, artist_n) for sid, title_n, artist_n in _media_norm_rows(config, signature)}
+        if self.unavailable:
+            # API 不可用时只需本地兜底索引（by_id/by_artist），跳过高开销的 by_name/by_mbid 与投影增强。
+            for base_song in songs:
+                song_id = base_song['id']
+                if self.allowed_ids is not None and str(song_id) not in self.allowed_ids:
+                    continue
+                _title_n, artist_n = norm_map.get(song_id) or (
+                    self.normalize(base_song['title']), self.normalize(base_song['artist']))
+                self.by_id[song_id] = base_song
+                self.by_artist[artist_n].add(song_id)
+        else:
+            for base_song in songs:
+                song_id = base_song['id']
+                if self.allowed_ids is not None and str(song_id) not in self.allowed_ids:
+                    continue
+                # 复制字典：同一进程内后续会写入 seed_title/seed_artist，不能污染共享缓存。
+                song = dict(base_song)
+                title_n, artist_n = norm_map.get(song_id) or (
+                    self.normalize(song['title']), self.normalize(song['artist']))
+                self.by_id[song_id] = song
+                self.by_name[(title_n, artist_n)].append(song)
+                self.by_artist[artist_n].add(song_id)
+                if song['musicBrainzId']:
+                    self.by_mbid[song['musicBrainzId']].append(song)
         self.cache = Path(config['state_dir']) / 'lastfm-cache'
         self.cache.mkdir(mode=0o700, exist_ok=True)
         stamp = self.cache / '.cleanup'
@@ -251,30 +389,34 @@ class LastFM:
                 except FileNotFoundError:
                     pass
             stamp.touch()
-        projection = _catalog_map_for(config)
         if projection:
-            for nav_id, plex_id in projection.get('nav_tracks', {}).items():
-                if self.allowed_ids is not None and str(nav_id) not in self.allowed_ids:
+            for nav_id, title, artist, title_n, artist_n, generic in _catalog_entry_rows(projection):
+                if self.allowed_ids is not None and nav_id not in self.allowed_ids:
                     continue
                 nav_key = nav_id if nav_id in self.by_id else (str(nav_id) if str(nav_id) in self.by_id else None)
-                song, plex_song = (self.by_id.get(nav_key), projection.get('items', {}).get(plex_id, {})) if nav_key is not None else (None, {})
-                title, artist = plex_song.get('title'), plex_song.get('artist')
-                if song and title and artist and '\ufffd' not in title + artist:
-                    if self.generic_artist(artist):
-                        artist = song['artist']  # A compilation's album artist is not the track performer.
-                    self.by_name[(self.normalize(title), self.normalize(artist))].append(song)
-                    self.by_artist[self.normalize(artist)].add(nav_key)
-                    song['seed_title'], song['seed_artist'] = title, artist
+                song = self.by_id.get(nav_key)
+                if not song:
+                    continue
+                if generic:
+                    artist = song['artist']  # A compilation's album artist is not the track performer.
+                    artist_n = _normalize_text(artist)
+                self.by_name[(title_n, artist_n)].append(song)
+                self.by_artist[artist_n].add(nav_key)
+                song['seed_title'], song['seed_artist'] = title, artist
 
     @staticmethod
     def normalize(value):
-        return ' '.join(unicodedata.normalize('NFKC', value or '').casefold().split())
+        return _normalize_text(value)
 
     @classmethod
     def generic_artist(cls, name):
         return cls.normalize(name) in {'various artists', 'various', 'va', 'v.a.', '群星', '众艺人', '眾藝人', 'オムニバス'}
 
     def fetch(self, method, **parameters):
+        global _LASTFM_API_DISABLED_UNTIL
+        if _lastfm_api_disabled():
+            self.unavailable = True
+            return {}
         query = {'method': method, **parameters, 'format': 'json'}
         fingerprint = hashlib.sha256(json.dumps(query, sort_keys=True).encode()).hexdigest()
         file = self.cache / (fingerprint + '.json')
@@ -330,6 +472,12 @@ class LastFM:
                 err_num = int(err_code) if err_code is not None else None
             except (ValueError, TypeError):
                 err_num = None
+            if err_num == 33:
+                # Last.fm 当前 API key 需要 Pro 订阅；立即熔断，剩余用户走本地曲库推荐。
+                _LASTFM_API_DISABLED_UNTIL = time.time() + _LASTFM_DISABLED_SECONDS
+                self.unavailable = True
+                LOG.warning('Last.fm API unavailable (error 33, Pro required); fallback to local library recommendations')
+                return {}
             if err_num in (6, 7):
                 data = {'_missing': True}
             elif err_code:
@@ -354,6 +502,8 @@ class LastFM:
         return matches
 
     def similar(self, seed):
+        if self.unavailable or _lastfm_api_disabled():
+            return []
         song = self.by_id.get(seed)
         if not song:
             return []
@@ -362,6 +512,8 @@ class LastFM:
         return self.resolve(data.get('similartracks', {}).get('track', []))
 
     def artist_recommendations(self, seed):
+        if self.unavailable or _lastfm_api_disabled():
+            return []
         song = self.by_id.get(seed)
         if not song:
             return []
@@ -383,26 +535,54 @@ class LastFM:
                 break
         return matches
 
+    def local_recommendations(self, seeds, history, user_id, day, limit=30):
+        """Last.fm 不可用时的纯本地兜底：优先同艺人未听曲目，再按日期种子补足全库。"""
+        rng = random.Random(hashlib.sha256((user_id + ':' + day + ':local').encode()).digest())
+        candidates = []
+        seen_artists = set()
+        for seed in seeds or []:
+            song = self.by_id.get(seed)
+            if not song:
+                continue
+            artist_key = self.normalize(song.get('seed_artist') or song.get('artist'))
+            if not artist_key or artist_key in seen_artists:
+                continue
+            seen_artists.add(artist_key)
+            ids = list(self.by_artist.get(artist_key) or ())
+            rng.shuffle(ids)
+            for sid in ids:
+                if self.allowed_ids is not None and str(sid) not in self.allowed_ids:
+                    continue
+                entry = self.by_id.get(sid)
+                if entry:
+                    candidates.append(entry)
+        rng.shuffle(candidates)
+        pool = [s for s in self.by_id.values()
+                if self.allowed_ids is None or str(s['id']) in self.allowed_ids]
+        rng.shuffle(pool)
+        return choose(candidates + pool, history, limit)
+
     def cold_start(self, user_id, day):
         # Public charts and catalogue contents are not another account's listening history.
-        data = self.fetch('chart.getTopTracks', limit=500)
+        data = {} if (self.unavailable or _lastfm_api_disabled()) else self.fetch('chart.getTopTracks', limit=500)
         matches = self.resolve(data.get('tracks', {}).get('track', []))
         rng = random.Random(hashlib.sha256((user_id + day + ':cold-start').encode()).digest())
         rng.shuffle(matches)
         if matches:
             return matches
-        artists = sorted(self.by_artist, key=lambda name: (-len(self.by_artist[name]), name))[:40]
-        rng.shuffle(artists)
-        for name in artists[:8]:
-            if self.generic_artist(name):
-                continue
-            songs = sorted(sid for sid in self.by_artist[name]
-                           if self.allowed_ids is None or str(sid) in self.allowed_ids)
-            if not songs:
-                continue
-            matches.extend(self.artist_recommendations(songs[0]))
-            if len(choose(matches, {})) >= 30:
-                break
+        if not self.unavailable and not _lastfm_api_disabled():
+            artists = sorted(self.by_artist, key=lambda name: (-len(self.by_artist[name]), name))[:40]
+            rng.shuffle(artists)
+            for name in artists[:8]:
+                if self.generic_artist(name):
+                    continue
+                songs = sorted(sid for sid in self.by_artist[name]
+                               if self.allowed_ids is None or str(sid) in self.allowed_ids)
+                if not songs:
+                    continue
+                matches.extend(self.artist_recommendations(songs[0]))
+                if len(choose(matches, {})) >= 30:
+                    break
         if not matches:
             pool = [s for s in self.by_id.values() if self.allowed_ids is None or str(s['id']) in self.allowed_ids]
             rng.shuffle(pool)
@@ -447,6 +627,38 @@ def accounts(config):
     return result
 
 
+def _owned_playlists(config, username):
+    """直接从 Navidrome SQLite 读取该用户的歌单，避免 Subsonic getPlaylists 聚合全站歌单超时。"""
+    nav_db = (config or {}).get('nav_db')
+    if not nav_db:
+        return None
+    try:
+        with closing(sqlite3.connect('file:' + nav_db + '?mode=ro', uri=True, timeout=5)) as db:
+            rows = db.execute(
+                'SELECT p.id,p.name,p.comment FROM playlist p JOIN user u ON u.id=p.owner_id '
+                'WHERE u.user_name=?', (username,)).fetchall()
+    except Exception:
+        return None
+    return [{'id': row[0], 'name': row[1], 'comment': row[2] or '', 'owner': username} for row in rows]
+
+
+def _verify_private_playlist(config, username, playlist_id):
+    """只读 SQLite 校验歌单归属与私有状态；无法读取时返回 None 交由 API 兜底。"""
+    nav_db = (config or {}).get('nav_db')
+    if not nav_db:
+        return None
+    try:
+        with closing(sqlite3.connect('file:' + nav_db + '?mode=ro', uri=True, timeout=5)) as db:
+            row = db.execute(
+                'SELECT p.public, u.user_name FROM playlist p JOIN user u ON u.id=p.owner_id WHERE p.id=?',
+                (playlist_id,)).fetchone()
+    except Exception:
+        return None
+    if not row:
+        return False
+    return (not bool(row[0])) and str(row[1]) == username
+
+
 def seeds_for(config, user_id, day):
     unrestricted, libs = _user_library_scope(config, user_id)
     allowed_ids = None if unrestricted else _allowed_media_ids(config, user_id)
@@ -485,12 +697,22 @@ def seeds_for(config, user_id, day):
                 if found:
                     rows.append(found)
         personalized = bool(rows)
-        if not rows:
-            # Cold start uses the shared catalogue only, never another user's history.
-            rows = db.execute(
-                'SELECT m.id,m.artist,0,0,NULL FROM media_file m WHERE m.missing=0' + rights + ' ORDER BY m.id',
-                lib_params,
-            ).fetchall()
+    if not rows:
+        # Cold start uses the shared in-memory catalogue (already WAL-signature cached),
+        # avoiding a per-user full-table scan of the 90k+ track library.
+        rng = random.Random(hashlib.sha256((day + ':' + user_id).encode()).digest())
+        pool = [song for song in _all_media_songs(config)
+                if (allowed_ids is None or str(song['id']) in allowed_ids) and song.get('artist')]
+        rng.shuffle(pool)
+        seen, seeds = set(), []
+        for song in pool:
+            if song['artist'] in seen:
+                continue
+            seen.add(song['artist'])
+            seeds.append(song['id'])
+            if len(seeds) == 6:
+                break
+        return seeds, history, False
     rng = random.Random(hashlib.sha256((day + ':' + user_id).encode()).digest())
     rng.shuffle(rows)
     seen, seeds = set(), []
@@ -631,7 +853,9 @@ def _write_playlist_for_user(config, state_path, user_id, username, client, song
             raise RuntimeError('Integration job is busy; scheduled daily update will retry.')
         state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
         previous = state.get(user_id, previous)
-        owned = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
+        owned = _owned_playlists(config, username)
+        if owned is None:
+            owned = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
         existing = next((p for p in owned if p.get('id') == previous.get('nav_id')
                          and p.get('owner') == username), None)
         name = '每日推荐 · ' + username
@@ -641,7 +865,6 @@ def _write_playlist_for_user(config, state_path, user_id, username, client, song
                 p.get('name') in (name, '每日推荐 · Last.fm') and (p.get('comment') or '').startswith('[MusicOps Daily]')), None)
         args = {'songId': [song['id'] for song in songs]}
         if existing:
-            client.call('updatePlaylist', playlistId=existing['id'], public='false')
             args['playlistId'] = existing['id']
         else:
             args['name'] = name
@@ -663,8 +886,11 @@ def _write_playlist_for_user(config, state_path, user_id, username, client, song
             from pin_chart_playlists import apply_presented_signature
         comment = apply_presented_signature(comment)
         client.call('updatePlaylist', playlistId=playlist_id, public='false', comment=comment, name=name)
-        verified = client.call('getPlaylist', id=playlist_id)['playlist']
-        if verified.get('public') or verified.get('owner') != username:
+        verified_ok = _verify_private_playlist(config, username, playlist_id)
+        if verified_ok is None:
+            verified = client.call('getPlaylist', id=playlist_id)['playlist']
+            verified_ok = not verified.get('public') and verified.get('owner') == username
+        if not verified_ok:
             raise RuntimeError('Private playlist verification failed')
         record = {'date': day, 'nav_id': playlist_id, 'song_ids': [s['id'] for s in songs],
                   'name': name,
@@ -723,7 +949,8 @@ def run(config, force=False, user_filter=None, lock_wait_seconds=0.0):
 
             lastfm = LastFM(config, username, password, allowed_ids=allowed_ids)
             lastfm.allowed_ids = allowed_ids
-            if (Path(config['state_dir']) / 'lastfm.sqlite').exists():
+            if (not getattr(lastfm, 'unavailable', False)
+                    and (Path(config['state_dir']) / 'lastfm.sqlite').exists()):
                 try:
                     from lastfm_bridge import Bridge
                     bridge = Bridge(config)
@@ -737,17 +964,24 @@ def run(config, force=False, user_filter=None, lock_wait_seconds=0.0):
                 except Exception:
                     pass  # Keep local recommendations available during a Last.fm outage.
             candidates = []
-            for seed in seeds:
-                candidates.extend(lastfm.similar(seed))
+            if not getattr(lastfm, 'unavailable', False):
+                for seed in seeds:
+                    candidates.extend(lastfm.similar(seed))
+                    if getattr(lastfm, 'unavailable', False):
+                        break
             candidates = _allowed_only(candidates)
             songs = choose(candidates, history)
-            if len(songs) < 30:
+            if len(songs) < 30 and not getattr(lastfm, 'unavailable', False):
                 for seed in seeds:
                     candidates.extend(lastfm.artist_recommendations(seed))
                     candidates = _allowed_only(candidates)
                     songs = choose(candidates, history)
-                    if len(songs) >= 30:
+                    if len(songs) >= 30 or getattr(lastfm, 'unavailable', False):
                         break
+            if getattr(lastfm, 'unavailable', False):
+                local_fn = getattr(lastfm, 'local_recommendations', None)
+                if callable(local_fn):
+                    songs = _allowed_only(local_fn(seeds, history, user_id, day))
             if not songs:
                 candidates = _allowed_only(lastfm.cold_start(user_id, day))
                 songs = choose(candidates, history)

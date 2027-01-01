@@ -346,11 +346,8 @@ def test_player_token_dual_storage_scopes_musicops_sync_and_unbind(tmp_path):
             },
             require_secret=False,
         )
-        # 同时签发只读统计令牌与播放器订阅令牌，互不覆盖
-        listen_res = svc.action(5097154800, 'token_issue', {'kind': 'listening'})
-        player_res = svc.action(5097154800, 'token_issue', {'kind': 'player'})
-        assert listen_res['token'] != player_res['token']
-        assert listen_res['scopes'] == ['listening:read']
+        # 只保留唯一的个人订阅令牌：签发、同步 MusicOps、鉴权、吊销、解绑
+        player_res = svc.action(5097154800, 'token_issue', {})
         assert player_res['scopes'] == ['track_requests:read', 'track_requests:write']
         assert player_res['service_url'] == 'https://music.example.com'
         assert player_res['token'].startswith('mops_player_synced_')
@@ -360,29 +357,25 @@ def test_player_token_dual_storage_scopes_musicops_sync_and_unbind(tmp_path):
         assert musicops_calls[0][1] == '/v1/open/listening/tokens'
         assert musicops_calls[0][2]['scopes'] == ['track_requests:read', 'track_requests:write']
 
-        # ListeningStore 只接受只读统计令牌，拒绝播放器订阅令牌
+        # 个人订阅令牌可继续访问个人统计只读接口
         store = ListeningStore(account, activity)
-        assert store.authenticate(listen_res['token']) is not None
-        assert store.authenticate(player_res['token']) is None
+        assert store.authenticate(player_res['token']) is not None
 
         # AccountService 鉴权正确返回 scopes
         p_auth = svc.authenticate_personal_token(player_res['token'], required_scope='track_requests:write')
         assert p_auth is not None and p_auth['kind'] == 'player'
-        assert svc.authenticate_personal_token(listen_res['token'], required_scope='track_requests:write') is None
 
-        # 单独吊销播放器令牌，不影响只读统计令牌，且同步吊销 MusicOps
-        rev = svc.action(5097154800, 'token_revoke', {'kind': 'player'})
+        # 吊销唯一令牌并同步吊销 MusicOps
+        rev = svc.action(5097154800, 'token_revoke', {})
         assert rev['revoked'] is True
         assert svc.authenticate_personal_token(player_res['token']) is None
-        assert svc.authenticate_personal_token(listen_res['token']) is not None
         assert any(m == 'DELETE' and 'slot=track_requests' in p for m, p, _ in musicops_calls)
 
-        # 重新签发播放器令牌后，/unbind 自动吊销两类令牌
-        player_res2 = svc.action(5097154800, 'token_issue', {'kind': 'player'})
+        # 重新签发后，/unbind 自动吊销
+        player_res2 = svc.action(5097154800, 'token_issue', {})
         assert svc.authenticate_personal_token(player_res2['token']) is not None
         svc.unbind(5097154800, 'all')
         assert svc.authenticate_personal_token(player_res2['token']) is None
-        assert svc.authenticate_personal_token(listen_res['token']) is None
     finally:
         srv.shutdown()
         srv.server_close()
@@ -423,7 +416,7 @@ def test_bot_token_ui_player_flow_copy_button_and_revoke(tmp_path):
     # 打开播放器订阅令牌页 -> 展示权限说明与确认签发按钮（不含明文）
     ui.handle_callback({
         'id': 'cb-p1',
-        'data': 'acct:token:player',
+        'data': 'acct:token',
         'from': {'id': 5097154800},
         'message': {'chat': {'id': 5097154800, 'type': 'private'}},
     })
@@ -438,7 +431,7 @@ def test_bot_token_ui_player_flow_copy_button_and_revoke(tmp_path):
     sent.clear()
     ui.handle_callback({
         'id': 'cb-p2',
-        'data': 'acct:token:player:issue',
+        'data': 'acct:token:issue',
         'from': {'id': 5097154800},
         'message': {'chat': {'id': 5097154800, 'type': 'private'}},
     })
@@ -456,7 +449,7 @@ def test_bot_token_ui_player_flow_copy_button_and_revoke(tmp_path):
     sent.clear()
     ui.handle_callback({
         'id': 'cb-p3',
-        'data': 'acct:token:player',
+        'data': 'acct:token',
         'from': {'id': 5097154800},
         'message': {'chat': {'id': 5097154800, 'type': 'private'}},
     })
@@ -468,7 +461,7 @@ def test_bot_token_ui_player_flow_copy_button_and_revoke(tmp_path):
     sent.clear()
     ui.handle_callback({
         'id': 'cb-p4',
-        'data': 'acct:token:player:revoke',
+        'data': 'acct:token:revoke',
         'from': {'id': 5097154800},
         'message': {'message_id': 77, 'chat': {'id': 5097154800, 'type': 'private'}},
     })

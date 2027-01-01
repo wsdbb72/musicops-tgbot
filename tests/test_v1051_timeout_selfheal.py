@@ -470,3 +470,56 @@ def test_hot_playlist_find_active_row_graceful(monkeypatch):
     ok_client = type('C', (), {'call': lambda self, m, **p: {
         'playlists': {'playlist': [hit]}}})()
     assert rh._find_active_row(ok_client) is hit
+
+
+# ── v1.0.52: --heal-only 快速自愈入口 ──
+
+def test_heal_only_cli_restores_truncated_playlist_without_full_sync(tmp_path, monkeypatch, capsys):
+    """--heal-only 只跑写入意图自愈：把超时截断的歌单按 expected_ids 顺序补齐并清意图，
+    绝不触发远端拉取或整轮增量同步（供 5 分钟级 timer 压缩残缺暴露窗口）。"""
+    desired = ['t1', 't2', 't3', 't4']
+    client = FakeNavClient({'navpl1': ['t1', 't2']})  # 残缺：首块覆盖后分块追加中断
+    monkeypatch.setattr(pi, 'client_for', lambda service, uid: client)
+    service = _make_service(tmp_path)
+    wi.save_intent(service.config, 'netease-1', {
+        'nav_pl_id': 'navpl1', 'name': '测试歌单',
+        'expected_ids': list(desired), 'previous_ids': ['t5', 't6', 't1', 't2'],
+        'owner_uid': 'u1', 'source': 'subscription-sync',
+    })
+    cfg_path = tmp_path / 'account-config.json'
+    cfg_path.write_text(json.dumps({'state_dir': str(tmp_path / 'state')}), encoding='utf-8')
+
+    def _forbidden_full_sync(*args, **kwargs):
+        raise AssertionError('--heal-only 不允许触发整轮增量同步')
+
+    monkeypatch.setattr(pi, 'sync_subscribed_playlists', _forbidden_full_sync)
+
+    rc = pi._cli_main(['--heal-only', '--sync-subscribed', str(cfg_path), '--lock-wait-seconds', '1'])
+
+    out = json.loads(capsys.readouterr().out.strip())
+    assert rc == 0
+    assert out.get('checked') == 1 and out.get('healed') == 1 and not out.get('failed')
+    assert client.playlists['navpl1'] == desired  # 严格按 expected_ids 顺序恢复
+    assert wi.load_intent(service.config, 'netease-1') is None
+
+
+def test_heal_only_cli_keeps_intent_and_fails_when_playlist_missing(tmp_path, monkeypatch, capsys):
+    """Navidrome 歌单不存在时不做破坏性重建：保留意图、healed=0、failed=1、退出码 1。"""
+    client = FakeNavClient({})  # navpl1 不存在
+    monkeypatch.setattr(pi, 'client_for', lambda service, uid: client)
+    service = _make_service(tmp_path)
+    wi.save_intent(service.config, 'netease-2', {
+        'nav_pl_id': 'navpl1', 'name': '测试歌单',
+        'expected_ids': ['t1', 't2'], 'previous_ids': ['t1', 't2'],
+        'owner_uid': 'u1', 'source': 'subscription-sync',
+    })
+    cfg_path = tmp_path / 'account-config.json'
+    cfg_path.write_text(json.dumps({'state_dir': str(tmp_path / 'state')}), encoding='utf-8')
+
+    rc = pi._cli_main(['--heal-only', '--sync-subscribed', str(cfg_path), '--lock-wait-seconds', '1'])
+
+    out = json.loads(capsys.readouterr().out.strip())
+    assert rc == 1
+    assert out.get('healed') == 0 and out.get('failed') == 1
+    assert out['details'][0]['status'] == 'nav_missing'
+    assert wi.load_intent(service.config, 'netease-2') is not None  # 意图绝不静默清除

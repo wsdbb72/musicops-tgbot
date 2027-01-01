@@ -3924,6 +3924,10 @@ def _cli_main(argv=None):
     parser.add_argument('--tg-id', type=int, default=None, help='仅同步指定 Telegram UID')
     parser.add_argument('--playlist-id', default=None, help='仅同步指定订阅 playlist_id')
     parser.add_argument('--lock-wait-seconds', type=float, default=180.0, help='等待 integration.lock 的最大秒数')
+    parser.add_argument('--heal-only', action='store_true',
+                        help='只运行写入意图自愈（heal_pending_write_intents）后退出，不做增量同步。'
+                             '供 5 分钟级 systemd timer 快速补齐上一轮被超时截断的歌单，'
+                             '把残缺暴露窗口从最长 1 小时压缩到约 5 分钟。')
     args = parser.parse_args(argv)
     _install_sigterm_handler()
 
@@ -3933,6 +3937,11 @@ def _cli_main(argv=None):
     class _CfgService:
         def __init__(self, config):
             self.config = config
+
+    if args.heal_only:
+        result = heal_pending_write_intents(_CfgService(cfg), lock_wait_seconds=args.lock_wait_seconds)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if not int(result.get('failed') or 0) else 1
 
     result = sync_subscribed_playlists(
         _CfgService(cfg),

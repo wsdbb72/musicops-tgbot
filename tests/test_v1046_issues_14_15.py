@@ -165,9 +165,13 @@ def test_issue14_3_applemusic_charts_native_sub_and_run(tmp_path, monkeypatch):
     assert res_run['native'] is True
     assert res_run['subscribed'] is False
     assert res_run['queued'] == 12
+    assert calls[-2] == (
+        '/v1/subscriptions/applemusic-charts',
+        {'storefront': 'jp', 'period': 'daily', 'chart_kind': 'songs', 'limit': 50},
+    )
     assert calls[-1] == (
         '/v1/subscriptions/applemusic-charts/run',
-        {'storefront': 'jp', 'period': 'daily', 'chart_kind': 'songs', 'limit': 50},
+        {'playlist_id': 'applemusic-charts-jp-songs', 'limit': 50},
     )
 
 

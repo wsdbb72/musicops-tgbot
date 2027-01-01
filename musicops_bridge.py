@@ -1550,6 +1550,7 @@ def _save_and_enqueue_lines(
     extra_meta: dict = None,
     remote_id: str = '',
     subscribe_remote: bool = False,
+    priority: int = 0,
 ):
     save_name = _friendly_save_name(plat, remote_id, name)
     saved = _v1(
@@ -1568,7 +1569,7 @@ def _save_and_enqueue_lines(
 
     def _run_enqueue(target_pid):
         def _enq_with_batches(job_target):
-            return _enqueue_playlist_batched(job_target, len(lines), bool(complete_album))
+            return _enqueue_playlist_batched(job_target, len(lines), bool(complete_album), priority=priority)
 
         try:
             return _enq_with_batches(target_pid)
@@ -1762,12 +1763,21 @@ def _enqueue_playlist_batched(
     batch_size: int = 200,
     max_retries: int = 2,
     retry_delay: float = 1.0,
+    priority: int = 0,
 ):
     """按每批 batch_size 首分批调用 /v1/playlists/enqueue，支持失败批次退避重试并如实汇报失败批次。"""
+    def _enqueue_payload(payload_job_id, indices=None):
+        payload = {'job_id': payload_job_id, 'album_completion': bool(complete_album)}
+        if int(priority or 0) > 0:
+            payload['priority'] = int(priority)
+        if indices is not None:
+            payload['indices'] = indices
+        return payload
+
     if total_tracks <= 0 or total_tracks <= batch_size:
         return _v1(
             '/v1/playlists/enqueue',
-            {'job_id': job_id, 'album_completion': bool(complete_album)},
+            _enqueue_payload(job_id),
             timeout=180,
         )
     created_total = 0
@@ -1785,7 +1795,7 @@ def _enqueue_playlist_batched(
             try:
                 resp = _v1(
                     '/v1/playlists/enqueue',
-                    {'job_id': job_id, 'indices': indices, 'album_completion': bool(complete_album)},
+                    _enqueue_payload(job_id, indices),
                     timeout=180,
                 )
                 last_exc = None
@@ -1831,6 +1841,7 @@ def process_playlist(
     interval_hours: int = 6,
     complete_album: bool = False,
     tg_id: int = 0,
+    priority: int = 0,
 ):
     raw = _with_scheme(extract_url(url_or_id))
     if not raw:
@@ -1867,16 +1878,19 @@ def process_playlist(
     try:
         # MusicOps /v1/playlists/fetch 仅负责拉取清单并创建识别任务（返回 playlist_id 与 job_id），
         # 不直接消费 album_completion / interval_hours；后续必须通过 /v1/playlists/enqueue 显式下发 album_completion。
+        fetch_payload = {
+            'platform': plat,
+            'playlist_id': expanded,
+            'save': True,
+            'subscribe': bool(subscribe),
+            'enqueue': True,
+            'mode': 'all',
+        }
+        if int(priority or 0) > 0:
+            fetch_payload['priority'] = int(priority)
         body = _v1(
             '/v1/playlists/fetch',
-            {
-                'platform': plat,
-                'playlist_id': expanded,
-                'save': True,
-                'subscribe': bool(subscribe),
-                'enqueue': True,
-                'mode': 'all',
-            },
+            fetch_payload,
             timeout=240,
         )
     except MusicOpsError as e:
@@ -1951,7 +1965,7 @@ def process_playlist(
                 rep = {}
                 enqueue_err = ''
                 try:
-                    out = _enqueue_playlist_batched(target, total, is_full_album, batch_size=200)
+                    out = _enqueue_playlist_batched(target, total, is_full_album, batch_size=200, priority=priority)
                     rep = (out or {}).get('report') or {}
                 except MusicOpsError as exc:
                     if not job_id and ('PLAYLIST_NOT_FOUND' in str(exc) or '没有找到这份歌单的曲目文件' in str(exc)):
@@ -2005,9 +2019,12 @@ def process_playlist(
             threading.Thread(target=_bg_enqueue, daemon=True).start()
         else:
             try:
+                enqueue_payload = {'job_id': enqueue_target, 'album_completion': bool(complete_album)}
+                if int(priority or 0) > 0:
+                    enqueue_payload['priority'] = int(priority)
                 enq = _v1(
                     '/v1/playlists/enqueue',
-                    {'job_id': enqueue_target, 'album_completion': bool(complete_album)},
+                    enqueue_payload,
                     timeout=120,
                 )
             except MusicOpsError as e:
@@ -2636,12 +2653,25 @@ def _try_native_apple_chart_run(region: str, top: int, chart_kind: str = 'albums
     """非订阅一次性补下：优先调用 MusicOps 原生排行榜运行接口，避免把专辑名当单曲名错位入队。"""
     kind = _normalize_chart_kind(chart_kind)
     try:
-        res = _v1(
-            '/v1/subscriptions/applemusic-charts/run',
+        saved = _v1(
+            '/v1/subscriptions/applemusic-charts',
             {
                 'storefront': region,
                 'period': 'daily',
                 'chart_kind': kind,
+                'limit': top,
+            },
+            timeout=30,
+        )
+        saved_sub = saved.get('subscription') if isinstance(saved, dict) and isinstance(saved.get('subscription'), dict) else {}
+        pid = str((saved or {}).get('playlist_id') or (saved or {}).get('id') or saved_sub.get('playlist_id') or saved_sub.get('id') or '').strip()
+        if not pid:
+            logger.warning('MusicOps 原生 Apple 排行榜订阅未返回 playlist_id，回退本地路径')
+            return None
+        res = _v1(
+            '/v1/subscriptions/applemusic-charts/run',
+            {
+                'playlist_id': pid,
                 'limit': top,
             },
             timeout=60,
@@ -2713,6 +2743,7 @@ def process_apple_chart(
     saved = _save_and_enqueue_lines(
         name, lines, 'applemusic-chart',
         subscribe=False, interval_hours=24, complete_album=True, tg_id=tg_id,
+        priority=2,
     )
     pid = str((saved.get('playlist_id') if isinstance(saved, dict) else saved) or '')
     sub_id = ''
@@ -2850,7 +2881,7 @@ def check_subscription(playlist_id: str):
             _save_and_enqueue_lines(
                 _apple_chart_name(region, ckind, len(albums)),
                 new_lines, 'applemusic-chart',
-                subscribe=False, interval_hours=24,
+                subscribe=False, interval_hours=24, priority=2,
             )
             added_n = len(new_lines)
 

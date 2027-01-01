@@ -10,6 +10,7 @@
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -149,8 +150,28 @@ def match_hot_tracks(tracks, projection, client=None, nav_db=None):
     return matched, missing
 
 
+def _missing_lines(tracks):
+    """把缺失的网易云曲目转成 MusicOps 可解析的 "艺人 - 标题" 行。"""
+    rac = _rac_module()
+    lines = []
+    for track in tracks or []:
+        artist = str(track.get('artist') or '').strip()
+        title = str(track.get('title') or track.get('name') or '').strip()
+        if not artist or not title:
+            continue
+        artist = re.sub(r'\s+-\s+', ' – ', artist)
+        title = re.sub(r'\s+-\s+', ' – ', title)
+        lines.append('%s - %s' % (artist, title))
+    return list(dict.fromkeys(lines))
+
+
 def ingest_missing(config, missing):
-    """把榜单里库里没有的歌提交 MusicOps 入库（走 Qobuz→AM→流媒体回退）。"""
+    """只把榜单里库里没有的少量曲目按高优 p2 提交 MusicOps 入库。
+
+    历史实现调用 process_playlist(SOURCE) 重拉并全量入队 200 首热歌榜，
+    在 MusicOps 队列积压时必然触发 /v1/playlists/enqueue 超时并记入 failed-enqueue-batches；
+    这里改为仅提交缺失曲目的小清单（同 Apple 榜补单路径），避免全量入队超时。
+    """
     import musicops_bridge
     ids = ['netease:' + str(t.get('id')) for t in missing if t.get('id')]
     state_path = Path(config['state_dir']) / 'hot-playlist-ingest.json'
@@ -163,22 +184,17 @@ def ingest_missing(config, missing):
         print('ingest: 无可提交曲目（榜单条目缺少 song id）')
         return
     today = time.strftime('%Y-%m-%d')
-    if state.get('date') == today and set(state.get('ids') or []) == set(todo):
+    if state.get('date') == today and set(state.get('ids') or []) == set(todo) and not state.get('pending'):
         print('ingest: 今日已提交同样 %d 首，跳过' % len(todo))
         return
     try:
-        before_threads = {t.ident for t in threading.enumerate()}
-        result = musicops_bridge.process_playlist(
-            SOURCE, subscribe=False, platform='netease',
-            interval_hours=24, complete_album=True, priority=2)
-        # 大歌单在音乐桥内会启动后台分批 enqueue 线程；短进程必须等待它完成，避免任务未真正入队。
-        deadline = time.time() + 300
-        for thread in list(threading.enumerate()):
-            if thread.ident in before_threads or thread is threading.current_thread():
-                continue
-            remaining = deadline - time.time()
-            if remaining > 0:
-                thread.join(remaining)
+        lines = _missing_lines(missing)
+        if not lines:
+            raise RuntimeError('缺失曲目缺少艺人/标题，无法构造补单清单')
+        result = musicops_bridge._save_and_enqueue_lines(
+            '网易云热歌榜缺失补单 %s (%d首)' % (today, len(lines)),
+            lines, 'netease', subscribe=False, interval_hours=24,
+            complete_album=True, priority=2, remote_id='3778678')
     except Exception as error:
         state['pending'] = todo
         state['last_error'] = str(error)[:120]
@@ -192,11 +208,11 @@ def ingest_missing(config, missing):
         'date': today, 'ids': todo, 'at': time.time(),
         'submitted': len(todo), 'pending': [],
         'playlist_id': str(result.get('playlist_id') or ''),
-        'job': str(result.get('job_id') or result.get('playlist_id') or ''),
+        'job': str(result.get('playlist_id') or ''),
         'queued': result.get('queued'),
     }, ensure_ascii=False), encoding='utf-8')
-    print('ingest: 已提交 %d 首（MusicOps 全专辑入库）-> %s' % (
-        len(todo), str(result.get('playlist_id') or result)[:60]))
+    print('ingest: 已提交 %d 首（p2 优先，全专辑入库）-> %s queued=%s' % (
+        len(todo), str(result.get('playlist_id') or '')[:60], result.get('queued')))
 
 
 def retry_pending(config):
@@ -208,10 +224,17 @@ def retry_pending(config):
         state = json.loads(state_path.read_text(encoding='utf-8'))
     except Exception:
         return
-    pending = state.get('pending') or []
+    pending = [str(x).split(':', 1)[1] for x in (state.get('pending') or []) if ':' in str(x)]
     if not pending:
         return
-    ingest_missing(config, [{'id': x.split(':', 1)[1]} for x in pending if ':' in x])
+    # 待提交记录只含 netease id，按当前榜单补全艺人/标题后走同一高优小清单路径。
+    by_id = {str(t.get('id')): t for t in pi.fetch_netease(SOURCE).get('tracks') or []}
+    found = [by_id[sid] for sid in pending if sid in by_id]
+    if len(found) != len(pending):
+        print('retry_pending: %d/%d 首已不在当前热歌榜，跳过旧待提交' % (
+            len(pending) - len(found), len(pending)))
+    if found:
+        ingest_missing(config, found)
 
 
 def _find_active_row(client, attempts=3):
@@ -341,8 +364,11 @@ def run_pin():
     if not PIN_SCRIPT.exists():
         return 0
     try:
-        completed = subprocess.run([sys.executable, str(PIN_SCRIPT)], timeout=90)
+        completed = subprocess.run([sys.executable, str(PIN_SCRIPT)], timeout=900)
         return completed.returncode
+    except subprocess.TimeoutExpired:
+        print('pin warning: timeout after 900s')
+        return 124
     except Exception as error:
         print('pin warning: %s' % str(error)[:120])
         return 1
@@ -509,7 +535,20 @@ def main(argv=None):
     args = {'name': PLAYLIST_NAME, 'songId': active_ids, 'public': 'true'}
     if existing:
         args['playlistId'] = existing
-    result = client.call('createPlaylist', **args)
+    result = None
+    last_err = None
+    for attempt in range(3):
+        try:
+            result = client.call('createPlaylist', **args)
+            break
+        except Exception as error:
+            last_err = error
+            print('createPlaylist retry %d/3: %s' % (attempt + 1, str(error)[:100]), flush=True)
+            if attempt + 1 < 3:
+                time.sleep(2.0 * (2 ** attempt))
+    if result is None:
+        print('failed: navidrome createPlaylist after 3 attempts: %s' % str(last_err)[:120])
+        return 1
     pid = (result.get('playlist') or {}).get('id')
     if not pid:
         print('failed: navidrome did not confirm')

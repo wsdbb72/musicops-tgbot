@@ -220,18 +220,17 @@ def _artists_match(want_tokens, have_tokens):
         have_all.update(_artist_variants(token))
     if want_all & have_all:
         return True
+    # 只允许足够长的整词包含（如 "fujii kaze" / "fujiikazeyonezu"），
+    # 禁止短子串误命中（如 "lang" 命中 "ella langley" → case/lang/veirs）。
     for want in want_all:
-        if len(want) < 3:
+        if len(want) < 5:
             continue
         for have in have_all:
-            if len(have) < 3:
+            if len(have) < 5:
                 continue
-            if want in have or have in want:
+            shorter, longer = (want, have) if len(want) <= len(have) else (have, want)
+            if shorter in longer and len(shorter) * 10 >= len(longer) * 6:
                 return True
-            # 去除空格/连接符后的最长共同前缀过长时也视作同一艺人（MIKADO等拼写差异）。
-            if len(want) >= 5 and len(have) >= 5 and (want.startswith(have[:5]) or have.startswith(want[:5])):
-                if want[:5] == have[:5] and (want in have or have in want):
-                    return True
     return False
 
 
@@ -329,6 +328,21 @@ def build_catalog_index(projection):
             'nav_tracks': nav_tracks, 'items': items}
 
 
+def _text_contains_allow(needle, key, min_len=4, ratio=0.6):
+    """允许前缀扩展（Echo -> Echoes Deluxe）或足够长的近似包含，拒绝短子串错配。
+
+    例如 HANA 不该命中 Los Thuthanaka；Star 不该命中 RAPSTAR 2026 RAPSTAR CAMP。
+    """
+    if not needle or not key or needle == key:
+        return False
+    short, long_ = (needle, key) if len(needle) <= len(key) else (key, needle)
+    if len(short) < min_len:
+        return False
+    if key.startswith(needle) or needle.startswith(key):
+        return True
+    return len(short) >= 6 and len(short) >= len(long_) * ratio
+
+
 def _title_candidate_tracks(entry_name, index):
     seen, result = set(), []
     fuzzy = index.get('by_title_fuzzy') or index.get('by_title') or {}
@@ -347,7 +361,7 @@ def _title_candidate_tracks(entry_name, index):
     for key, tracks in scan.items():
         if len(key) < 4:
             continue
-        if not any(q in key or key in q for q in needle_keys):
+        if not any(_text_contains_allow(q, key) for q in needle_keys):
             continue
         for track in tracks:
             ident = _track_identity(track)
@@ -463,15 +477,19 @@ def match_album_entries(entries, index):
                 add_group(3 if key == album_key else 2, index['by_album'][key])
             if key in by_album_fuzzy:
                 add_group(3 if key == album_key else 2, by_album_fuzzy[key])
-        if len(album_key) >= 4 or len(album_loose) >= 4:
+        if artist_key != 'variousartists' and (len(album_key) >= 4 or len(album_loose) >= 4):
+            # 合辑（Various Artists）不做子串放宽，只接受精确专辑名匹配，
+            # 避免 "Star" 污染 "RAPSTAR 2026 RAPSTAR CAMP" 等任意合辑。
             needles = [k for k in (album_key, album_loose) if len(k) >= 4]
             for key in album_keys:
                 if key == album_key or len(key) < 4:
                     continue
-                if any(n in key or key in n for n in needles):
+                if any(_text_contains_allow(n, key) for n in needles):
                     add_group(1, by_album_fuzzy[key])
         scored = []
         for exact_flag, tracks in groups:
+            if artist_key == 'variousartists' and exact_flag < 2:
+                continue
             if artist_key == 'variousartists':
                 # 合辑：不限制单曲艺人，保留整张专辑全部曲目作为同一候选。
                 clusters = {'': tracks}
@@ -628,10 +646,25 @@ def update_navidrome_charts(cfg, payloads, client, preserve=None):
     """payloads: key -> {'entries':..., 'nav_ids':[...], 'tracks':[...]}. 返回结果列表。"""
     preserve = preserve or {}
     results = []
-    try:
-        rows = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
-    except Exception as error:
-        log('navidrome list ERROR %s: %s' % (type(error).__name__, str(error)[:120]))
+    rows = None
+    last_err = None
+    for attempt in range(3):
+        try:
+            rows = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
+            break
+        except Exception as error:
+            last_err = error
+            log('navidrome list retry %d/3 ERROR %s: %s' % (
+                attempt + 1, type(error).__name__, str(error)[:120]))
+            if attempt + 1 < 3:
+                time.sleep(2.0 * (2 ** attempt))
+    if rows is None:
+        # 明确回报错误而非静默返回空：否则调用方会把失败误判成“无需更新”。
+        for chart in CHARTS:
+            if chart['key'] in payloads:
+                results.append({'key': chart['key'], 'name': chart['name'], 'action': 'error',
+                                'retryable': True, 'count': 0,
+                                'error': 'navidrome getPlaylists failed: %s' % str(last_err)[:120]})
         return results
     existing = {}
     existing_rows = {}
@@ -964,10 +997,10 @@ def acquire_lock():
 
 def run_pin():
     try:
-        completed = subprocess.run([sys.executable, str(PIN_SCRIPT)], timeout=240)
+        completed = subprocess.run([sys.executable, str(PIN_SCRIPT)], timeout=900)
         return completed.returncode
     except subprocess.TimeoutExpired:
-        log('pin_chart_playlists.py timeout after 240s')
+        log('pin_chart_playlists.py timeout after 900s')
         return 124
     except Exception as error:
         log('pin_chart_playlists.py ERROR %s: %s' % (type(error).__name__, str(error)[:120]))

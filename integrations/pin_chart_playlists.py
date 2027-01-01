@@ -596,15 +596,38 @@ def nav_admin_credentials(cfg):
     raise RuntimeError('no decryptable Navidrome admin account')
 
 
+NAV_LOGIN_RETRY_SECONDS = 300.0
+NAV_LIST_RETRY_SECONDS = 120.0
+NAV_REQUEST_TIMEOUT = 30.0
+NAV_RETRY_BASE_DELAY = 3.0
+NAV_RETRY_MAX_DELAY = 15.0
+
+
+def _nav_retry_delay(attempt):
+    return min(NAV_RETRY_MAX_DELAY, NAV_RETRY_BASE_DELAY * (attempt + 1))
+
+
+def _nav_retryable_error(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in (408, 425, 429) or error.code >= 500
+    return isinstance(error, (TimeoutError, OSError, urllib.error.URLError))
+
+
 def nav_login(cfg):
     username, password = nav_admin_credentials(cfg)
     body = json.dumps({'username': username, 'password': password}).encode()
+    deadline = time.monotonic() + NAV_LOGIN_RETRY_SECONDS
     last_error = None
-    for attempt in range(4):
+    attempt = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if attempt > 0 and remaining <= 0:
+            break
+        timeout = NAV_REQUEST_TIMEOUT if remaining <= 0 else max(1.0, min(NAV_REQUEST_TIMEOUT, remaining))
         try:
             request = urllib.request.Request(NAV_URL + '/auth/login', data=body,
                                              headers={'Content-Type': 'application/json'}, method='POST')
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 payload = json.load(response)
             token = payload.get('token')
             if token:
@@ -612,8 +635,15 @@ def nav_login(cfg):
             last_error = RuntimeError('Navidrome login returned no token')
         except Exception as error:
             last_error = error
-        if attempt < 3:
-            time.sleep(2 * (attempt + 1))
+            if not _nav_retryable_error(error):
+                raise
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        delay = min(_nav_retry_delay(attempt), remaining)
+        if delay > 0:
+            time.sleep(delay)
+        attempt += 1
     raise last_error
 
 
@@ -632,13 +662,24 @@ def nav_request(token, method, path, data=None, headers=None, timeout=20):
 
 
 def nav_list_playlists(token):
+    deadline = time.monotonic() + NAV_LIST_RETRY_SECONDS
     status, body = 0, b''
-    for attempt in range(3):
-        status, body = nav_request(token, 'GET', '/api/playlist?_sort=name&_order=ASC&_start=0&_end=1000', timeout=30)
+    attempt = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        timeout = NAV_REQUEST_TIMEOUT if remaining <= 0 else max(1.0, min(NAV_REQUEST_TIMEOUT, remaining))
+        status, body = nav_request(token, 'GET', '/api/playlist?_sort=name&_order=ASC&_start=0&_end=1000', timeout=timeout)
         if status == 200:
             break
-        if attempt < 2:
-            time.sleep(1.5 * (attempt + 1))
+        if status not in (0, 408, 425, 429) and status < 500:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        delay = min(_nav_retry_delay(attempt), remaining)
+        if delay > 0:
+            time.sleep(delay)
+        attempt += 1
     if status != 200:
         raise RuntimeError('Navidrome playlist list failed HTTP %s' % status)
     payload = json.loads(body.decode('utf-8', 'replace'))
@@ -1253,22 +1294,37 @@ def pin_plex(cfg, covers, state):
                 log('plex comment %s (%s)' % (payload['rid'], payload['title']))
     archived_items = {rid: item for rid, item in all_playlists.items()
                       if item.get('archived_target') and not item.get('target')}
-    for rid, item in sorted(archived_items.items(), key=lambda kv: int(kv[0])):
+
+    def _unpin_archive(rid, item):
         target = item['archived_target']
         expected = archive_playlist_name(target['plex_name'], item.get('archived_month') or current_month())
         title_sort = item.get('titleSort') or ''
         if item.get('title') == expected and title_sort and not title_sort.startswith('000_'):
-            continue
+            return 'skipped', None
         try:
             status, row = plex_update_title_tsort(plex_db, rid, item['token'], expected, expected)
             if row.get('title') != expected or row.get('title_sort') != expected:
-                result['errors'].append('plex archive %s unpin failed status=%s row=%s' % (rid, status, row))
-            else:
-                result['archived_unpinned'].append((rid, item.get('title') or '', expected))
-                log('plex unpinned archive %s -> %s' % (rid, expected))
+                return 'error', 'plex archive %s unpin failed status=%s row=%s' % (rid, status, row)
+            return 'unpinned', (rid, item.get('title') or '', expected)
         except Exception as error:
-            result['errors'].append('plex archive %s unpin failed: %s: %s' % (
-                rid, type(error).__name__, str(error)[:100]))
+            return 'error', 'plex archive %s unpin failed: %s: %s' % (
+                rid, type(error).__name__, str(error)[:100])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        futures = {
+            pool.submit(_unpin_archive, rid, item): rid
+            for rid, item in sorted(archived_items.items(), key=lambda kv: int(kv[0]))
+        }
+        for future in concurrent.futures.as_completed(futures):
+            outcome, payload = future.result()
+            if outcome == 'error':
+                result['errors'].append(payload)
+                log('plex ERROR %s' % payload)
+            elif outcome == 'unpinned':
+                result['archived_unpinned'].append(payload)
+    log('plex archived unpinned=%d skipped=%d errors=%d' % (
+        len(result['archived_unpinned']), len(archived_items) - len(result['archived_unpinned']),
+        sum(1 for e in result['errors'] if 'plex archive' in e)))
     found = {rid: item for rid, item in all_playlists.items() if item.get('target')}
     log('plex matched target playlists: %d' % len(found))
     plex_state = state.setdefault('plex', {})

@@ -236,6 +236,57 @@ def is_archived_chart_name(name):
     return archived_target_for_name(name)[0] is not None
 
 
+ARCHIVE_PLEX_SORT_PREFIX = 'zzz_archive_'
+ARCHIVE_NAV_SINK_TIMESTAMP = '2000-01-01 00:00:00.000000000+00:00'
+
+
+def archive_plex_sort(month, base_name=''):
+    """Stable ASCII tail sort key; display title stays the clean archive name."""
+    month = re.sub(r'[^0-9A-Za-z-]+', '_', str(month or '').strip()) or 'unknown'
+    slug = re.sub(r'[^0-9A-Za-z]+', '_', str(base_name or '')).strip('_')[:48]
+    if not slug:
+        slug = hashlib.md5(str(base_name or '').encode('utf-8')).hexdigest()[:8]
+    return ARCHIVE_PLEX_SORT_PREFIX + month + '_' + slug
+
+
+def nav_sink_archive(cfg, playlist_id, expected_name=None):
+    """Move a Navidrome archive playlist to the end by stripping # and setting
+    an ancient updated_at while keeping the clean visible name."""
+    db_path = str((cfg or {}).get('nav_db') or '')
+    if not db_path or not Path(db_path).exists():
+        return False
+    last_error = None
+    for attempt in range(5):
+        con = None
+        try:
+            con = sqlite3.connect(db_path, timeout=15)
+            con.execute('PRAGMA busy_timeout=15000')
+            if expected_name:
+                con.execute('UPDATE playlist SET name=?, updated_at=? WHERE id=?', (expected_name, ARCHIVE_NAV_SINK_TIMESTAMP, playlist_id))
+            else:
+                con.execute('UPDATE playlist SET updated_at=? WHERE id=?', (ARCHIVE_NAV_SINK_TIMESTAMP, playlist_id))
+            changed = con.total_changes
+            con.commit()
+            return changed > 0
+        except sqlite3.OperationalError as error:
+            last_error = error
+            try:
+                if con is not None:
+                    con.rollback()
+            except Exception:
+                pass
+            time.sleep(0.2 * (attempt + 1))
+        finally:
+            try:
+                if con is not None:
+                    con.close()
+            except Exception:
+                pass
+    if last_error is not None:
+        log('navidrome archive sink warning %s: %s' % (playlist_id, str(last_error)[:100]))
+    return False
+
+
 def target_base_name(target):
     return target['plex_name'] if isinstance(target, dict) else str(target or '')
 
@@ -759,6 +810,7 @@ def archive_navidrome_chart(cfg, base_name, month, song_ids, comment='', cover_p
         log('archive navidrome list warning: %s' % str(error)[:120])
     for row in rows:
         if norm_name(row.get('name') or '') == norm_name(expected):
+            nav_sink_archive(cfg, row.get('id'), expected)
             return {'action': 'existing', 'playlist_id': row.get('id'), 'name': expected}
     try:
         client = _nav_playlist_client(cfg)
@@ -767,6 +819,7 @@ def archive_navidrome_chart(cfg, base_name, month, song_ids, comment='', cover_p
                 listed = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
                 for row in listed:
                     if norm_name(row.get('name') or '') == norm_name(expected):
+                        nav_sink_archive(cfg, row.get('id'), expected)
                         return {'action': 'existing', 'playlist_id': row.get('id'), 'name': expected}
             except Exception:
                 pass
@@ -791,6 +844,7 @@ def archive_navidrome_chart(cfg, base_name, month, song_ids, comment='', cover_p
                     log('archive navidrome cover %s HTTP %s %s' % (pid, status, text[:80]))
             except Exception as error:
                 log('archive navidrome cover warning %s: %s' % (pid, str(error)[:100]))
+        nav_sink_archive(cfg, pid, expected)
         return {'action': 'created', 'playlist_id': pid, 'name': expected}
     except Exception as error:
         return {'action': 'error', 'error': '%s: %s' % (type(error).__name__, str(error)[:120]),
@@ -798,7 +852,7 @@ def archive_navidrome_chart(cfg, base_name, month, song_ids, comment='', cover_p
 
 
 def pin_navidrome(cfg, covers, state):
-    result = {'renamed': [], 'archived_unpinned': [], 'covers': [], 'comments': [], 'comments_cleaned': [],
+    result = {'renamed': [], 'archived_unpinned': [], 'archived_sunk': [], 'covers': [], 'comments': [], 'comments_cleaned': [],
               'comments_skipped': 0, 'skipped': [], 'errors': []}
     try:
         token = nav_login(cfg)
@@ -859,7 +913,8 @@ def pin_navidrome(cfg, covers, state):
             continue
         archived_target, archived_month = archived_target_for_name(name)
         if archived_target:
-            # 历史月度归档榜：绝不重新置顶，只纠正误带的置顶前缀/名称，保留封面与署名。
+            # 历史月度归档榜：绝不重新置顶；去掉 # 前缀/纠正名称，并把 updated_at
+            # 沉到底部，使其在歌单列表中稳定排在所有主榜与普通歌单之后。
             expected = archive_playlist_name(archived_target['plex_name'], archived_month)
             if name != expected:
                 try:
@@ -870,6 +925,12 @@ def pin_navidrome(cfg, covers, state):
                     result['errors'].append('archive rename %s failed: %s: %s' % (
                         pid, type(error).__name__, str(error)[:120]))
                     log('navidrome ERROR %s' % result['errors'][-1])
+                    continue
+            if nav_sink_archive(cfg, pid, expected):
+                result.setdefault('archived_sunk', []).append((pid, expected))
+            elif cfg.get('nav_db') and Path(str(cfg.get('nav_db'))).exists():
+                result['errors'].append('archive sink %s failed' % pid)
+                log('navidrome ERROR %s' % result['errors'][-1])
             continue
         target = target_for_name(name)
         if not target:
@@ -1214,7 +1275,7 @@ def archive_plex_chart(cfg, base_name, month, cover_path=None):
                 summary['errors'].append('%s: Plex identity unavailable' % label)
                 continue
             rid = plex_create_playlist(token, machine, expected, keys)
-            _plex_set_title_and_sort(token, rid, expected, expected)
+            _plex_set_title_and_sort(token, rid, expected, archive_plex_sort(month, base_name))
             params = urllib.parse.urlencode({'summary': apply_presented_signature(''),
                                              'summary.locked': '1'})
             plex_request(token, 'PUT', '/playlists/%s?%s' % (rid, params), timeout=20)
@@ -1297,17 +1358,19 @@ def pin_plex(cfg, covers, state):
 
     def _unpin_archive(rid, item):
         target = item['archived_target']
-        expected = archive_playlist_name(target['plex_name'], item.get('archived_month') or current_month())
+        month = item.get('archived_month') or current_month()
+        expected = archive_playlist_name(target['plex_name'], month)
+        tail_sort = archive_plex_sort(month, target['plex_name'])
         title_sort = item.get('titleSort') or ''
-        if item.get('title') == expected and title_sort and not title_sort.startswith('000_'):
+        if item.get('title') == expected and title_sort == tail_sort:
             return 'skipped', None
         try:
-            status, row = plex_update_title_tsort(plex_db, rid, item['token'], expected, expected)
-            if row.get('title') != expected or row.get('title_sort') != expected:
-                return 'error', 'plex archive %s unpin failed status=%s row=%s' % (rid, status, row)
-            return 'unpinned', (rid, item.get('title') or '', expected)
+            status, row = plex_update_title_tsort(plex_db, rid, item['token'], expected, tail_sort)
+            if row.get('title') != expected or row.get('title_sort') != tail_sort:
+                return 'error', 'plex archive %s sink failed status=%s row=%s' % (rid, status, row)
+            return 'unpinned', (rid, item.get('title') or '', expected, tail_sort)
         except Exception as error:
-            return 'error', 'plex archive %s unpin failed: %s: %s' % (
+            return 'error', 'plex archive %s sink failed: %s: %s' % (
                 rid, type(error).__name__, str(error)[:100])
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:

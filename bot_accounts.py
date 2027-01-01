@@ -1233,26 +1233,15 @@ class AccountUI:
             + f'令牌：<code>{self.esc(token)}</code>\n'
             + '权限：<code>track_requests:read</code> · <code>track_requests:write</code>\n'
             + f'{self._TOKEN_USAGE}\n'
-            + '后续发送 /token 可随时查看完整令牌；点击下方「📋 一键复制令牌」复制，解绑音乐账号自动失效。',
+            + '令牌绑定当前 Telegram 账号；后续发送 /token 可随时查看完整令牌，点击下方「📋 一键复制令牌」复制。',
             keyboard=self._token_buttons(token, kind='player'),
         )
 
     def _render_player_token(self, uid):
         """展示统一的个人订阅令牌（始终返回完整令牌）与签发入口。"""
-        bound, status = self._token_require_bound(uid)
-        if isinstance(status, dict) and status.get('ok') is False:
-            self.error(uid, status)
-            return
-        if not bound:
-            self.send(uid, '请先绑定音乐账号，再获取个人订阅令牌。',
-                      keyboard=[[{'text': '查看绑定状态', 'callback_data': 'acct:status'}]])
-            return
         info = self.client.call(uid, 'token_info', kind='player')
         if isinstance(info, dict) and info.get('ok') is False:
-            if info.get('code') == 'binding_required':
-                self.send(uid, '请先绑定音乐账号，再获取个人订阅令牌。')
-            else:
-                self.error(uid, info)
+            self.error(uid, info)
             return
         service_url = str(info.get('service_url') or '').strip()
         url_line = f'服务地址：<code>{self.esc(service_url)}</code>\n' if service_url else ''
@@ -1263,7 +1252,7 @@ class AccountUI:
                 f'{url_line}'
                 '权限范围：<code>track_requests:read</code>、<code>track_requests:write</code>（提交本人单曲入库请求、查询本人请求状态）。\n'
                 f'{self._TOKEN_USAGE}\n'
-                '不开放管理接口，解绑音乐账号时自动吊销。\n\n'
+                '不开放管理接口；令牌绑定当前 Telegram 账号，解绑音乐账号后仍可登录门户并重新绑定。\n\n'
                 '点击下方按钮确认签发：',
                 keyboard=[
                     [{'text': '✅ 确认签发个人订阅令牌', 'callback_data': 'acct:token:issue'}],
@@ -1292,7 +1281,7 @@ class AccountUI:
             '权限：<code>track_requests:read</code> · <code>track_requests:write</code>\n'
             f'{self._TOKEN_USAGE}\n'
             f'创建：{created_txt} · 最近：{used_txt}\n'
-            '点击下方「📋 一键复制令牌」复制；重新生成后旧令牌立即作废，解绑音乐账号自动失效。',
+            '点击下方「📋 一键复制令牌」复制；令牌绑定当前 Telegram 账号，重新生成后旧令牌立即作废。',
             keyboard=self._token_buttons(token, kind='player'),
         )
 
@@ -1308,14 +1297,6 @@ class AccountUI:
             is_rotate = action.endswith(':rotate')
             if is_rotate:
                 self._delete_sensitive_message(uid, keyboard)
-            bound, status = self._token_require_bound(uid)
-            if isinstance(status, dict) and status.get('ok') is False:
-                self.error(uid, status)
-                return True
-            if not bound:
-                self.send(uid, '请先绑定音乐账号，再获取个人订阅令牌。',
-                          keyboard=[[{'text': '查看绑定状态', 'callback_data': 'acct:status'}]])
-                return True
             op = 'token_rotate' if is_rotate else 'token_issue'
             result = self.client.call(uid, op, kind='player')
             if not result.get('ok') or not result.get('token'):

@@ -1025,10 +1025,15 @@ class AccountService:
         row = self.row(tg_id)
         user_id = str(row.get('nav_id') or '').strip()
         plex_id = str(row.get('plex_id') or '').strip()
+        # Tokens are owned by the Telegram user id; unbound users may still
+        # issue a personal token and log in to complete binding later.
         if not user_id and not plex_id:
-            raise AccountError('binding_required', '请先绑定音乐账号，再获取个人 API 令牌。')
-        user_id = user_id or ('plex_' + plex_id)
-        username = str(row.get('nav_username') or row.get('plex_username') or '').strip()
+            user_id = 'tg_' + str(int(tg_id))
+        else:
+            user_id = user_id or ('plex_' + plex_id)
+        username = str(row.get('nav_username') or row.get('plex_username') or row.get('plex_email') or '').strip()
+        if not username:
+            username = 'user_' + str(int(tg_id))
 
         with self.db() as db:
             existing = db.execute(
@@ -1112,20 +1117,22 @@ class AccountService:
             ).fetchone()
             if not row:
                 return None
+            tg_id = row['tg_id']
             acct = db.execute(
                 'SELECT nav_id, plex_id, nav_username, plex_username FROM accounts WHERE tg_id=?',
-                (row['tg_id'],),
+                (tg_id,),
             ).fetchone()
-            if not acct:
-                return None
             token_uid = str(row['user_id'] or '').strip()
-            nav_id = str(acct['nav_id'] or '').strip()
-            plex_id = str(acct['plex_id'] or '').strip()
-            allowed_uids = set()
+            nav_id = str(acct['nav_id'] or '').strip() if acct else ''
+            plex_id = str(acct['plex_id'] or '').strip() if acct else ''
+            tg_uid = 'tg_' + str(int(tg_id))
+            allowed_uids = {tg_uid}
             if nav_id:
                 allowed_uids.add(nav_id)
             if plex_id:
                 allowed_uids.add('plex_' + plex_id)
+            # Token ownership is rooted at tg_id; bound ids stay accepted for
+            # backwards compatibility, and unbound tg_<id> tokens work as-is.
             if not token_uid or token_uid not in allowed_uids:
                 return None
             kind = str(row['kind'] or 'listening')
@@ -1133,13 +1140,18 @@ class AccountService:
             if required_scope and required_scope not in scopes:
                 return None
             db.execute('UPDATE api_tokens SET last_used_at=? WHERE token_hash=?', (now, digest))
+            username = ''
+            if acct:
+                username = acct['nav_username'] or acct['plex_username'] or ''
+            if not username:
+                username = 'user_' + str(int(tg_id))
             return {
-                'tg_id': row['tg_id'],
+                'tg_id': tg_id,
                 'user_id': row['user_id'],
                 'kind': kind,
                 'scopes': scopes,
-                'username': acct['nav_username'] or acct['plex_username'] or '',
-                'display_name': acct['nav_username'] or acct['plex_username'] or '',
+                'username': username,
+                'display_name': username,
             }
 
         return self._write(_auth)

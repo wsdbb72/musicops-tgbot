@@ -369,3 +369,52 @@ def test_tg_api_serializes_native_copy_text_button(monkeypatch):
     markup = {'inline_keyboard': [[{'text': '📋 一键复制令牌', 'copy_text': {'text': 'mops_demo'}}]]}
     ba.tg_api('sendMessage', token='123:test', chat_id=1, text='x', reply_markup=markup)
     assert captured['json']['reply_markup']['inline_keyboard'][0][0]['copy_text'] == {'text': 'mops_demo'}
+
+
+def test_unbound_tg_user_can_issue_and_view_token_with_copy_button(tmp_path, monkeypatch):
+    """未绑定 Navidrome/Plex 的合法 TG 用户也能通过 /token 生成/查看绑定 tg_user_id 的完整令牌。"""
+    account, _, _ = _make_db(tmp_path)
+    with sqlite3.connect(account) as db:
+        db.execute('DELETE FROM accounts')
+    from account_service import AccountService
+    svc = AccountService({'account_db': str(account), 'state_dir': str(tmp_path),
+                          'nav_db': ':memory:', 'secret': 'x' * 24, 'image_signing_key': 'k' * 24},
+                         require_secret=False)
+    # Ensure legacy test schema has token_enc for secret storage.
+    with sqlite3.connect(account) as db:
+        cols = {r[1] for r in db.execute('PRAGMA table_info(api_tokens)')}
+        if 'token_enc' not in cols:
+            db.execute("ALTER TABLE api_tokens ADD COLUMN token_enc TEXT NOT NULL DEFAULT ''")
+    uid = 777000111
+    expected = 'mops_' + ('u' * 43)
+    seen_users = []
+    monkeypatch.setattr(AccountService, '_musicops_issue_token',
+                        lambda self, user_id, username, display_name, scopes, rotate=False:
+                        seen_users.append((user_id, username, display_name)) or expected)
+    sent = []
+
+    class _Client:
+        def call(self, tg_id, action, **data):
+            return {'ok': True, **svc.action(tg_id, action, data)}
+
+    ui = ba.AccountUI(lambda chat, text, **kw: sent.append((chat, text, kw)),
+                      lambda *a, **kw: {}, 'test_bot', '',
+                      state=ba.State(str(tmp_path / 'state.sqlite')), client=_Client())
+    ui.render_token(uid)
+    assert sent and '个人订阅令牌' in sent[0][1]
+    callbacks = [b.get('callback_data') for row in sent[0][2].get('keyboard', []) for b in row]
+    assert 'acct:token:issue' in callbacks
+    sent.clear()
+    assert ui.handle_token_callback(uid, 'acct:token:issue') is True
+    assert sent and f'<code>{expected}</code>' in sent[0][1]
+    assert seen_users and seen_users[0][0] == f'tg_{uid}'
+    copied = _copy_buttons(sent[0][2].get('keyboard'))
+    assert len(copied) == 1 and copied[0]['text'] == '📋 一键复制令牌'
+    assert copied[0]['copy_text'] == {'text': expected}
+    # 再次查看仍返回完整令牌与复制按钮
+    sent.clear()
+    ui.render_token(uid)
+    assert sent and f'<code>{expected}</code>' in sent[0][1]
+    assert _copy_buttons(sent[0][2].get('keyboard'))[0]['copy_text'] == {'text': expected}
+    auth = svc.authenticate_personal_token(expected)
+    assert auth and auth['tg_id'] == uid and auth['user_id'] == f'tg_{uid}'

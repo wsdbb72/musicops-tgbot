@@ -82,6 +82,9 @@ def test_pin_navidrome_keeps_archive_unpinned_and_signature(monkeypatch, tmp_pat
     monkeypatch.setattr(pin, 'nav_uploaded_image', lambda cfg, pid: '')
     monkeypatch.setattr(pin, 'nav_rename',
                         lambda cfg, pid, owner, name: renamed.append((pid, name)))
+    sunk = []
+    monkeypatch.setattr(pin, 'nav_sink_archive',
+                        lambda cfg, pid, expected=None: sunk.append((pid, expected)) or True)
     monkeypatch.setattr(pin, 'file_sha256', lambda path: 'hash')
     covers_map = {}
     for target in pin.TARGETS:
@@ -98,6 +101,9 @@ def test_pin_navidrome_keeps_archive_unpinned_and_signature(monkeypatch, tmp_pat
     assert updated['active1'] == '旧说明\n' + SIG
     assert updated['u1'] == '原说明'
     assert 'arch1' not in updated
+    assert ('arch1', pin.archive_playlist_name('网易云热歌榜', '2026-12')) in sunk
+    assert ('arch2', pin.archive_playlist_name('网易云热歌榜', '2026-12')) in sunk
+    assert len(sunk) == 2
 
 
 def test_pin_plex_unpins_archive_and_keeps_active_pinned(monkeypatch):
@@ -126,7 +132,9 @@ def test_pin_plex_unpins_archive_and_keeps_active_pinned(monkeypatch):
     monkeypatch.setattr(pin, 'file_sha256', lambda path: 'hash')
     covers = {t['key']: Path('/tmp') / t['cover'] for t in pin.TARGETS}
     result = pin.pin_plex({'state_dir': '/tmp'}, covers, {})
-    assert calls == [('102', archived_title, archived_title)]
+    expected_tail = pin.archive_plex_sort('2026-12', 'Apple Music 美区热门歌曲')
+    assert expected_tail.startswith('zzz_archive_')
+    assert calls == [('102', archived_title, expected_tail)]
     assert result['archived_unpinned']
     assert all(rid == '101' for rid, *_ in result['updated'])
 
@@ -315,3 +323,24 @@ def test_sanitize_apple_chart_lines_avoids_ambiguous_delimiters():
         'A – B - Normal',
     ]
     assert all(line.count(' - ') == 1 for line in lines)
+
+
+def test_archive_sort_helpers_keep_clean_title_and_tail_sort_keys(tmp_path):
+    import pin_chart_playlists as pin
+    import sqlite3
+
+    key = pin.archive_plex_sort('2026-12', '网易云热歌榜')
+    assert key.startswith('zzz_archive_2026-12_')
+    assert not key.startswith('#')
+    nav_db = tmp_path / 'navidrome.db'
+    con = sqlite3.connect(nav_db)
+    con.execute('CREATE TABLE playlist (id TEXT PRIMARY KEY, name TEXT, updated_at TEXT)')
+    con.execute("INSERT INTO playlist VALUES ('p1','# 网易云热歌榜（2026年12月）','2026-12-31 19:55:33.285812268+00:00')")
+    con.commit(); con.close()
+    clean = pin.archive_playlist_name('网易云热歌榜', '2026-12')
+    assert pin.nav_sink_archive({'nav_db': str(nav_db)}, 'p1', clean) is True
+    con = sqlite3.connect(nav_db)
+    row = con.execute("SELECT name,updated_at FROM playlist WHERE id='p1'").fetchone()
+    con.close()
+    assert row[0] == clean and not row[0].startswith('#')
+    assert row[1] == pin.ARCHIVE_NAV_SINK_TIMESTAMP

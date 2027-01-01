@@ -47,6 +47,15 @@ def apply_presented_signature(comment):
     return (body + '\n' + PRESENTED_SIGNATURE) if body else PRESENTED_SIGNATURE
 
 
+LOCAL_SNAPSHOT_MARKERS = (' · 来自 Plex', ' · 来自 Navidrome')
+
+
+def is_local_snapshot_playlist_name(name):
+    """Local snapshots/tombstones never cross-sync in either direction."""
+    title = str(name or '')
+    return title.startswith('已删除 · ') or any(marker in title for marker in LOCAL_SNAPSHOT_MARKERS)
+
+
 def unarchived_name(name):
     title = str(name or '')
     return title[len('已删除 · '):] if title.startswith('已删除 · ') else title
@@ -54,7 +63,7 @@ def unarchived_name(name):
 
 def playlist_base_name(name):
     title = unarchived_name(name).strip()
-    for suffix in (' · 来自 Plex', ' · Plex 并行修改'):
+    for suffix in (' · 来自 Plex', ' · 来自 Navidrome', ' · Plex 并行修改'):
         if title.endswith(suffix):
             title = title[:-len(suffix)].strip()
     return re.sub(r' \[(?:tmp|sync-tmp)-[^\]]*\]$', '', title).strip()
@@ -62,12 +71,12 @@ def playlist_base_name(name):
 
 def is_managed_playlist_name(name):
     title = (name or '').strip()
-    if not title or title in MANAGED_PLAYLISTS:
+    if not title or is_local_snapshot_playlist_name(title) or title in MANAGED_PLAYLISTS:
         return True
     base = title
     if base.startswith('已删除 · '):
         base = base[len('已删除 · '):]
-    for suffix in (' · 来自 Plex', ' · Plex 并行修改'):
+    for suffix in (' · 来自 Plex', ' · 来自 Navidrome', ' · Plex 并行修改'):
         if base.endswith(suffix):
             base = base[:-len(suffix)]
     base = re.sub(r' \[(?:tmp|sync-tmp)-[^\]]*\]$', '', base).strip()
@@ -631,9 +640,12 @@ class Sync:
             except UnsupportedPlaylist:unsupported[key]={'name':snapshot['name'],'reason':'Plex 不支持同一歌曲重复出现，已保留 Navidrome 原歌单且暂停此单同步。可在原端复制并去重后再同步。'}
         self.state['unsupported']=unsupported;self.report['unsupported_playlists']=len(unsupported);self.save()
         pairs = self.state['pairs']
+        self._protected_restored_targets = set()
         for pair in list(pairs):
             self.check_budget()
-            if pair.get('deleted') or is_managed_playlist_name((pair.get('snapshot') or {}).get('name')):
+            pair_name = (pair.get('snapshot') or {}).get('name')
+            if (pair.get('deleted') or is_managed_playlist_name(pair_name)
+                    or is_local_snapshot_playlist_name(pair_name)):
                 continue
             if pair.get('nav') in unsupported:continue
             prior_plex=pair.get('snapshot_plex') or pair.get('snapshot') or {}
@@ -642,6 +654,17 @@ class Sync:
                 self.report['permission_or_mapping_deferred']+=1;continue
             n, p = pair.get('nav'), pair.get('plex')
             ns, ps = nav.get(n), plex.get(p)
+            if ((ns and any(m in (ns.get('name') or '') for m in LOCAL_SNAPSHOT_MARKERS))
+                    or (ps and any(m in (ps.get('name') or '') for m in LOCAL_SNAPSHOT_MARKERS))):
+                self.report['local_snapshot_skipped'] += 1
+                continue
+            pair_snapshot = pair.get('snapshot') or {}
+            protected_pair = (
+                self.is_protected_playlist(ns, n, 'nav', registry)
+                or self.is_protected_playlist(ps, p, 'plex', registry)
+                or self.is_protected_playlist(pair_snapshot, n, 'nav', registry)
+                or self.is_protected_playlist(pair_snapshot, p, 'plex', registry)
+            )
             # Missing from a filtered response is not proof of deletion. Confirm the ID explicitly.
             if (n and ns is None) or (p and ps is None):
                 raw_nav = {x['id']: x for x in self.nav.call('getPlaylists').get('playlists', {}).get('playlist', [])}
@@ -650,14 +673,7 @@ class Sync:
                 if not missing_n and ns is None or not missing_p and ps is None:
                     self.report['filtered_playlists_deferred'] += 1;continue
                 if missing_n or missing_p:
-                    pair_snapshot = pair.get('snapshot') or {}
-                    protected = (
-                        self.is_protected_playlist(ns, n, 'nav', registry)
-                        or self.is_protected_playlist(ps, p, 'plex', registry)
-                        or self.is_protected_playlist(pair_snapshot, n, 'nav', registry)
-                        or self.is_protected_playlist(pair_snapshot, p, 'plex', registry)
-                    )
-                    if protected:
+                    if protected_pair:
                         # Bot-managed/subscribed playlists are never tombstoned for a missing or
                         # re-created ID. Restore the surviving side and detach the stale mapping
                         # so the normal unused-playlist pass can relink it safely.
@@ -677,6 +693,7 @@ class Sync:
                                 restored['comment'] = apply_presented_signature(restored.get('comment'))
                                 self._plex_set_meta(p, restored)
                                 ps.update(name=restored['name'], comment=restored['comment'])
+                                self._protected_restored_targets.add(str(p))
                         except Exception:
                             self.report['playlist_errors'] += 1
                             continue
@@ -694,9 +711,25 @@ class Sync:
                         archived = {**ps, 'name': '已删除 · ' + ps['name']};self.write_plex(p, archived)
                     pair['deleted'] = time.time();self.save();self.report['archived'] += 1
                     continue
+            if ((ns and is_local_snapshot_playlist_name(ns.get('name')))
+                    or (ps and is_local_snapshot_playlist_name(ps.get('name')))):
+                self.report['local_snapshot_skipped'] += 1
+                continue
             old = pair.get('snapshot')
             pending = pair.get('pending')
             ns_mapped = self.mapped_snapshot(ns)
+            if protected_pair and pending and pending.get('plan') == 'to_plex':
+                # Navidrome is authoritative for managed playlists. A pending Plex
+                # write recorded against an older Navidrome snapshot is stale and
+                # must not pin Plex to outdated songs; drop it and mirror the current
+                # authoritative list instead.
+                if (self.comparable(pending.get('snapshot_nav')) != self.comparable(ns)
+                        or self.comparable(pending.get('snapshot_plex')) != self.comparable(ns_mapped)):
+                    self.state.setdefault('operations', {}).pop(pending.get('opid'), None)
+                    pair.pop('pending', None)
+                    pair.pop('resolution', None)
+                    pending = None
+                    self.report['stale_pending_dropped'] += 1
             base_plex = self.comparable(prior_plex_mapped)
             nc = (self.comparable(ns) != pair.get('snapshot_nav', old)) or (self.comparable(ns_mapped) != base_plex)
             pc = self.comparable(ps) != base_plex
@@ -712,17 +745,28 @@ class Sync:
                 conflict=pair.get('conflict') or {}
                 if self.comparable(ns)!=self.comparable(conflict.get('nav')) or self.comparable(ps)!=self.comparable(conflict.get('plex')):
                     pair.pop('resolution',None);pair['conflict']={'nav':ns,'plex':ps,'time':time.time()};self.save();self.report['conflicts']+=1;continue
-                if resolution == 'both':
+                if resolution == 'both' and not protected_pair:
                     copy = {**ps, 'name': ps['name']+' · Plex 并行修改'}
                     new_n = self.operation('conflict-nav-'+n+'-'+p, 'nav', None, copy, nav)
                     new_p = self.operation('conflict-plex-'+n+'-'+p, 'plex', None, ns_mapped, plex)
                     pairs.append({'nav': new_n, 'plex': p, 'snapshot_nav': self.comparable(copy), 'snapshot_plex': self.comparable(ps)})
                     pair['plex'] = new_p;pair['snapshot_nav'] = self.comparable(ns);pair['snapshot_plex'] = self.comparable(ns_mapped)
                     pair.pop('conflict', None);pair.pop('resolution',None);self.save();continue
+                if resolution == 'both':
+                    # Managed/subscribed/chart playlists are Navidrome-authoritative: never fork a Plex copy.
+                    resolution = 'nav'
                 plan = 'to_plex' if resolution == 'nav' else 'to_nav'
             if plan == 'equal':
                 pair['snapshot_nav'] = self.comparable(ns);pair['snapshot_plex'] = self.comparable(ps);pair.pop('conflict', None);continue
-            if plan == 'conflict' and 'Presented by MusicOps' in (ns.get('comment') or ''):
+            if protected_pair and pending and pending.get('plan') == 'to_nav':
+                # Never write Plex-sourced edits back into Navidrome for managed playlists.
+                pair.pop('pending', None); pair.pop('resolution', None)
+                pending = None
+                plan = 'to_plex'
+            elif protected_pair and plan == 'to_nav':
+                pair.pop('resolution', None)
+                plan = 'to_plex'
+            if plan == 'conflict' and (protected_pair or 'Presented by MusicOps' in (ns.get('comment') or '')):
                 # Bot-managed subscription playlists treat Navidrome as the ordered source of truth;
                 # keep a recovery backup before replacing a stale/partial Plex mirror.
                 self.backup('conflict-auto-nav', {'nav': ns, 'plex': ps, 'pair': pair})
@@ -775,7 +819,13 @@ class Sync:
         for source, live, other, used in [('nav', nav, plex, used_n), ('plex', plex, nav, used_p)]:
             for key, snapshot in list(live.items()):
                 self.check_budget()
-                if key in used or not snapshot['songs'] or snapshot['name'].startswith('已删除 · '):
+                title = snapshot.get('name') or ''
+                if key in used or not snapshot['songs'] or is_local_snapshot_playlist_name(title):
+                    continue
+                source_protected = self.is_protected_playlist(snapshot, key, source, registry)
+                if source == 'plex' and source_protected:
+                    # Managed/subscribed/chart playlists mirror Navidrome -> Plex only.
+                    self.report['protected_plex_source_skipped'] += 1
                     continue
                 if source=='nav' and key in unsupported:continue
                 if source == 'nav' and self.has_pending_write_intent(key, snapshot):
@@ -795,29 +845,70 @@ class Sync:
                 target = 'plex' if source == 'nav' else 'nav'
                 target_used = used_p if target == 'plex' else used_n
                 matches = [k for k, v in other.items() if k not in target_used and self.comparable(v) == self.comparable(sync_snapshot)]
-                if len(matches) == 1:
+                all_same_name = [k for k, v in other.items() if v.get('name') == sync_snapshot.get('name')]
+                same_name = [k for k in all_same_name if k not in target_used]
+                protected_sync = source_protected or any(
+                    self.is_protected_playlist(other[k], k, target, registry) for k in all_same_name)
+                if len(matches) == 1 and not (protected_sync and len(same_name) > 1):
                     dest = matches[0]
+                elif protected_sync and same_name:
+                    # Reuse the exact-content copy when present; otherwise pick one canonical existing
+                    # same-name target. Never create a second same-name chart copy.
+                    candidates = [k for k in matches if k in same_name]
+                    if not candidates:
+                        candidates = same_name
+                    dest = sorted(candidates, key=lambda x: str(x))[0]
+                elif protected_sync and all_same_name:
+                    self.report['duplicate_target_deferred'] += 1
+                    continue
+                elif len(same_name) == 1 and any(
+                        self.is_protected_playlist(other[k], k, target, registry) for k in same_name):
+                    dest = same_name[0]
                 else:
-                    same_name = [
-                        k for k, v in other.items()
-                        if k not in target_used and v.get('name') == sync_snapshot.get('name')
-                        and (self.is_protected_playlist(v, k, target, registry)
-                             or self.is_protected_playlist(sync_snapshot, key, source, registry))
-                    ]
-                    if len(same_name) == 1:
-                        dest = same_name[0]
-                    else:
-                        copy = dict(sync_snapshot)
-                        if any(v['name'] == copy['name'] for v in other.values()):
-                            copy['name'] += ' · 来自 ' + ('Navidrome' if source == 'nav' else 'Plex')
+                    copy = dict(sync_snapshot)
+                    if any(v['name'] == copy['name'] for v in other.values()):
+                        copy['name'] += ' · 来自 ' + ('Navidrome' if source == 'nav' else 'Plex')
+                    try:
+                        dest = self.operation('new-'+source+'-'+key, target, None, copy, other)
+                    except SyncBudgetExceeded:
+                        raise
+                    except Exception:
+                        self.report['playlist_errors'] += 1
+                        continue
+                    # Keep the source title: differing import suffix is a baseline, not an immediate edit.
+                reused_dest = dest
+                if (protected_sync and source == 'nav' and target == 'plex'
+                        and self.comparable(other.get(dest)) != self.comparable(sync_snapshot)
+                        and str(dest) not in self._protected_restored_targets):
+                    # Reused an existing same-name Plex target: update it in place/atomically instead of
+                    # creating another same-name playlist.
+                    opid = 'reuse-' + source + '-' + key
+                    try:
+                        updated = self.operation(opid, target, dest, sync_snapshot, other)
+                    except SyncBudgetExceeded:
+                        raise
+                    except Exception:
+                        self.report['playlist_errors'] += 1
+                        continue
+                    self.state['operations'].pop(opid, None)
+                    if str(updated) != str(dest):
+                        other.pop(dest, None)
+                        dest = updated
+                        other[dest] = sync_snapshot
+                if protected_sync:
+                    extras = [k for k in same_name if k != reused_dest and k != dest]
+                    for extra in extras:
+                        self.backup('duplicate-target', {'target': target, 'id': extra,
+                                                         'playlist': other.get(extra), 'kept': dest})
                         try:
-                            dest = self.operation('new-'+source+'-'+key, target, None, copy, other)
-                        except SyncBudgetExceeded:
-                            raise
+                            if target == 'plex':
+                                self.write_call(self.plex, '/playlists/' + str(extra), 'DELETE')
+                            else:
+                                self.write_call(self.nav.call, 'deletePlaylist', id=extra)
+                            other.pop(extra, None)
+                            self.report['duplicate_targets_removed'] += 1
                         except Exception:
-                            self.report['playlist_errors'] += 1
-                            continue
-                        # Keep the source title: differing import suffix is a baseline, not an immediate edit.
+                            self.report['duplicate_targets_deferred'] += 1
                 pair = {source: key, target: dest, 'snapshot': self.comparable(sync_snapshot)}
                 if self.comparable(live[key]) != self.comparable(other[dest]) or len(sync_snapshot['songs']) != len(snapshot['songs']):
                     pair['snapshot_nav'] = self.comparable(nav[pair['nav']]);pair['snapshot_plex'] = self.comparable(plex[pair['plex']])

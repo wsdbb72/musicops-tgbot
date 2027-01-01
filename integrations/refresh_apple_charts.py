@@ -791,9 +791,10 @@ def set_plex_playlist_summary(token, rid):
         log('plex summary %s HTTP %s %s' % (rid, status, body[:80].decode('utf-8', 'replace')))
 
 
-def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, items, preserve=None, exact_order=False):
+def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, items, preserve=None, exact_order=False, skip_charts=None):
     """为一个 Plex 账号创建/更新 4 个 Apple 榜单歌单，返回 (created, updated, unchanged, errors, failed_charts)。"""
     preserve = preserve or {}
+    skip_charts = set(skip_charts or ())
     counts = {'created': 0, 'updated': 0, 'unchanged': 0, 'errors': [], 'failed_charts': set()}
     root = plex_xml(token, '/playlists?playlistType=audio')
     existing = {}
@@ -805,6 +806,10 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
             if rid and chart:
                 existing.setdefault(chart['key'], []).append(str(rid))
     for chart in CHARTS:
+        if chart['key'] in skip_charts:
+            # Navidrome 侧本轮读取/写入失败：保持 Plex 旧歌单不动，避免双端数量漂移。
+            counts['unchanged'] += 1
+            continue
         keys = list(chart_keys.get(chart['key']) or [])
         preserve_flag = bool(preserve.get(chart['key'], True))
         try:
@@ -917,8 +922,9 @@ def mirror_plex_for_user(cfg, token, label, machine, chart_keys, nav_tracks, ite
     return counts
 
 
-def mirror_plex_all(cfg, chart_keys, projection, preserve=None, exact_order=False):
+def mirror_plex_all(cfg, chart_keys, projection, preserve=None, exact_order=False, skip_charts=None):
     preserve = preserve or {}
+    skip_charts = set(skip_charts or ())
     bindings_data = {}
     try:
         from bindings import load as load_bindings, decrypt_token
@@ -959,7 +965,7 @@ def mirror_plex_all(cfg, chart_keys, projection, preserve=None, exact_order=Fals
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         futures = {
             pool.submit(mirror_plex_for_user, cfg, token, label, machine, chart_keys, nav_tracks, items,
-                        preserve, exact_order): label
+                        preserve, exact_order, skip_charts): label
             for token, label in bindings_data.values()
         }
         for future in concurrent.futures.as_completed(futures):
@@ -997,10 +1003,10 @@ def acquire_lock():
 
 def run_pin():
     try:
-        completed = subprocess.run([sys.executable, str(PIN_SCRIPT)], timeout=900)
+        completed = subprocess.run([sys.executable, str(PIN_SCRIPT)], timeout=1800)
         return completed.returncode
     except subprocess.TimeoutExpired:
-        log('pin_chart_playlists.py timeout after 900s')
+        log('pin_chart_playlists.py timeout after 1800s')
         return 124
     except Exception as error:
         log('pin_chart_playlists.py ERROR %s: %s' % (type(error).__name__, str(error)[:120]))
@@ -1427,7 +1433,9 @@ def main(argv=None):
                           if nid in projection.get('nav_tracks', {})]
                 if mapped or item.get('nav_ids') == []:
                     final_keys[item.get('key')] = mapped
-        plex_results = mirror_plex_all(cfg, final_keys, projection, preserve=preserve, exact_order=True)
+        nav_failed = {item.get('key') for item in nav_results if item.get('action') == 'error'}
+        plex_results = mirror_plex_all(cfg, final_keys, projection, preserve=preserve,
+                                       exact_order=True, skip_charts=nav_failed)
         # 2.5) 对仍有未入库条目的榜单触发 MusicOps 补下入库。
         if os.environ.get('MUSICOPS_SKIP_INGEST') != '1':
             try:

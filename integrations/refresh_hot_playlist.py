@@ -364,10 +364,10 @@ def run_pin():
     if not PIN_SCRIPT.exists():
         return 0
     try:
-        completed = subprocess.run([sys.executable, str(PIN_SCRIPT)], timeout=900)
+        completed = subprocess.run([sys.executable, str(PIN_SCRIPT)], timeout=1800)
         return completed.returncode
     except subprocess.TimeoutExpired:
-        print('pin warning: timeout after 900s')
+        print('pin warning: timeout after 1800s')
         return 124
     except Exception as error:
         print('pin warning: %s' % str(error)[:120])

@@ -596,8 +596,8 @@ def nav_admin_credentials(cfg):
     raise RuntimeError('no decryptable Navidrome admin account')
 
 
-NAV_LOGIN_RETRY_SECONDS = 300.0
-NAV_LIST_RETRY_SECONDS = 120.0
+NAV_LOGIN_RETRY_SECONDS = 600.0
+NAV_LIST_RETRY_SECONDS = 600.0
 NAV_REQUEST_TIMEOUT = 30.0
 NAV_RETRY_BASE_DELAY = 3.0
 NAV_RETRY_MAX_DELAY = 15.0

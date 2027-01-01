@@ -82,3 +82,15 @@ def test_hot_ingest_submits_only_missing_tracks_with_priority(monkeypatch, tmp_p
     assert calls[0][5].get('priority') == 2
     state = json.loads((tmp_path / 'hot-playlist-ingest.json').read_text())
     assert state['submitted'] == 1 and state['pending'] == []
+
+
+def test_plex_mirror_skips_charts_with_navidrome_error(monkeypatch):
+    import refresh_apple_charts as rac
+
+    calls = []
+    monkeypatch.setattr(rac, 'plex_xml', lambda *a, **kw: None)
+    monkeypatch.setattr(rac, 'plex_request', lambda *a, **kw: calls.append((a, kw)) or (200, b''))
+    counts = rac.mirror_plex_for_user(
+        {}, 'tok', 'user', 'machine', {}, {}, {}, skip_charts={c['key'] for c in rac.CHARTS})
+    assert not calls
+    assert counts['unchanged'] == 4

@@ -1,14 +1,19 @@
 # musicops-tgbot
 
-[MusicOps](https://github.com/wsdbb72/MusicOps) 的官方配套 Telegram Bot 与全栈音乐服务集成组件（涵盖 **MusicOps + Navidrome + Plex + Last.fm + 每日推荐 + 排行榜维护 + 漫画助手**）。
+[MusicOps](https://github.com/wsdbb72/MusicOps) 的官方配套 Telegram Bot 与全栈音乐服务集成组件（涵盖 **MusicOps + Navidrome + Plex + Last.fm + 每日推荐 + 排行榜维护 + 漫画助手**），与 [musicops-backend](https://github.com/wsdbb72/musicops-backend) 共同构成 MusicOps 三件套。
 
 通过 Telegram 聊天窗口即可完成全平台音乐入库与订阅管理、歌单合并与导入、Navidrome/Plex 双端账号绑定、个人 API 令牌管理、订阅入库私聊通知、排行榜自动建单与按月归档、Last.fm 播放记录同步、每日推荐歌单生成以及防刷屏的登录态与运维巡检告警。
 
 > **核心引擎项目**：本项目需配合 [wsdbb72/MusicOps](https://github.com/wsdbb72/MusicOps) 后端运行，所有入库任务均由 MusicOps 统一执行无损下载、最佳音质去重（`DSD > 24bit Hi-Res > 16bit CD > 有损`）与全量元数据/封面/带时间轴 LRC 歌词刮削。
+>
+> **三件套关系**：
+> - [wsdbb72/MusicOps](https://github.com/wsdbb72/MusicOps)：核心入库引擎（下载 / 去重 / 元数据刮削 / 订阅队列 / 个人令牌接口）。
+> - **wsdbb72/musicops-tgbot（本项目）**：Telegram Bot 与账号服务，负责 `/token` 令牌签发、Navidrome / Plex 绑定、听歌事件采集、订阅同步与私聊通知。
+> - [wsdbb72/musicops-backend](https://github.com/wsdbb72/musicops-backend)：独立门户后端 + React 前端（`https://mop.julao.de/user`），提供音乐广场、个人订阅、排行榜、深度报告中心（日报 / 周报 / 月报 / 季报 / 年报）与全站公告。
 
 ## 最新版本（v1.0.55）
 
-- **v1.0.55**：`/token` 移除「只读统计令牌」概念与入口，统一为唯一的「🎵 个人订阅令牌」（可同时登录 `mop.julao.de/user` 与 `mop.julao.de/report` 及调用 MusicOps 个人订阅接口）；既有已签发的个人订阅令牌不受影响，历史只读令牌仍向下兼容但不再签发。
+- **v1.0.55**：`/token` 移除「只读统计令牌」概念与入口，统一为唯一的「🎵 个人订阅令牌」（统一登录 `mop.julao.de/user` 音乐广场、报告中心与个人订阅，并调用 MusicOps 个人订阅接口；独立 `/report` 入口已收敛为 `/user#reports`）；既有已签发的个人订阅令牌不受影响，历史只读令牌仍向下兼容但不再签发。
 - **v1.0.50**：订阅歌单曲库索引改为 `catalog-map.json` + `navidrome.db` 单列索引增量合并（`catalog-map+delta`）与按主键按需补全，避免机械盘全表扫描 800MB+ 数据库导致 30 分钟超时；加固托管/订阅歌单防墓碑误改名保护与防截断 guard（仅拦截真实缩减），补全 `[tmp-*]` 自清理与 Plex 严格原序同步。
 - **v1.0.47 ~ v1.0.49**：新增订阅入库完成 Telegram 私聊通知（`integrations/sub_notify.py` + `navidrome-sub-notify.timer`）及账号面板通知开关；`/token` 升级为双轨个人令牌中心，新增「🎵 播放器订阅令牌」（`track_requests:read`、`track_requests:write`）；新增管理员 `/qobuz_auth` 与 `integrations/qobuz_guard.py` + `navidrome-qobuz-guard.timer` 掉线防抖巡检。
 - **v1.0.44 ~ v1.0.46**：排行榜全链路升级——5 大榜单（网易云热歌榜 + Apple Music 美/日区热门歌曲与热门专辑）支持 Navidrome/Plex 自动建单、无序号稳定置顶、自定义高清封面、当月增量并入新歌、跨自然月（`Asia/Shanghai`）自动归档（`xxx（YYYY年M月）`）及 Plex「先建后删」安全镜像；加固鉴权与跨仓契约。
@@ -76,7 +81,7 @@
 
 - **统一个人订阅令牌**（权限：`track_requests:read`、`track_requests:write`）：
   - 供第三方播放器（如澄听）直接向 MusicOps 提交单曲一键订阅、批量补齐歌单缺曲及查询处理进度；
-  - 同时可用于登录 **MusicOps 音乐广场与年度报告**：`https://mop.julao.de/user`、`https://mop.julao.de/report`；
+  - 同时可用于登录 **MusicOps 音乐广场与报告中心（日报 / 周报 / 月报 / 季报 / 年报）**：`https://mop.julao.de/user`；
   - 仅限本人作用域，不授予管理接口权限。既有已签发的个人订阅令牌完全不受影响。
 - **既有历史令牌兼容**：此前签发的「只读统计令牌」仍可继续通过 `/v1/open/listening/me*` 与音乐广场只读浏览使用，但 `/token` 不再提供其签发/切换入口。
 - **统一体验与安全联动**：支持 **「📋 复制令牌」** 一键复制按钮、签发状态查看、轮换与吊销；执行 `/unbind` 解绑音乐账号时自动联动吊销名下令牌。
@@ -163,6 +168,8 @@ STATE_DIR=/opt/navidrome-plex/state
 ## 相关项目
 
 - **MusicOps（主程序 / 桌面端 / Docker 服务端）**：https://github.com/wsdbb72/MusicOps
+- **musicops-backend（门户后端 + 前端）**：https://github.com/wsdbb72/musicops-backend
+- **musicops-tgbot（Telegram Bot，本项目）**：https://github.com/wsdbb72/musicops-tgbot
 
 ## License / 许可证
 

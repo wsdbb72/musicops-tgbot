@@ -1199,7 +1199,7 @@ class AccountUI:
         [{'text': '🗑️ 吊销令牌', 'callback_data': 'acct:token:revoke'}],
         [{'text': '返回账号状态', 'callback_data': 'acct:status'}],
     ]
-    _TOKEN_PORTAL_HINT = '同时可用于音乐广场与年度报告：https://mop.julao.de/user 、https://mop.julao.de/report'
+    _TOKEN_PORTAL_HINT = '同时可用于音乐广场与报告中心（日报 / 周报 / 月报 / 季报 / 年报）：https://mop.julao.de/user'
 
     def _token_buttons(self, token=None, kind='player'):
         """签发/重新生成的消息额外提供一键复制按钮；状态查看与群聊不出现明文按钮。"""

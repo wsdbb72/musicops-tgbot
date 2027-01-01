@@ -261,6 +261,12 @@ def nav_sink_archive(cfg, playlist_id, expected_name=None):
         try:
             con = sqlite3.connect(db_path, timeout=15)
             con.execute('PRAGMA busy_timeout=15000')
+            cur = con.execute('SELECT name,updated_at FROM playlist WHERE id=?', (playlist_id,)).fetchone()
+            if not cur:
+                return False
+            cur_name, cur_updated = cur[0] or '', cur[1] or ''
+            if cur_updated == ARCHIVE_NAV_SINK_TIMESTAMP and (not expected_name or cur_name == expected_name):
+                return True
             if expected_name:
                 con.execute('UPDATE playlist SET name=?, updated_at=? WHERE id=?', (expected_name, ARCHIVE_NAV_SINK_TIMESTAMP, playlist_id))
             else:
@@ -909,9 +915,9 @@ def pin_navidrome(cfg, covers, state):
     for row in rows:
         pid = row.get('id')
         name = row.get('name') or ''
-        if managed_ids is not None and pid not in managed_ids:
-            continue
         archived_target, archived_month = archived_target_for_name(name)
+        if managed_ids is not None and pid not in managed_ids and not archived_target:
+            continue
         if archived_target:
             # 历史月度归档榜：绝不重新置顶；去掉 # 前缀/纠正名称，并把 updated_at
             # 沉到底部，使其在歌单列表中稳定排在所有主榜与普通歌单之后。

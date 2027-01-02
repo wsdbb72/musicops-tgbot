@@ -334,12 +334,38 @@ def chart_month_state(state, chart_key, now=None):
     return entry
 
 
-def save_monthly_state(cfg, state):
-    state['timezone'] = 'Asia/Shanghai'
-    state['updated_at'] = int(time.time())
-    if not state.get('active_month'):
-        state['active_month'] = current_month()
-    save_json_atomic(monthly_state_path(cfg), state)
+def save_monthly_state(cfg, state, *, changed_keys=None):
+    """Merge only the caller's charts under a separate, stable lock inode."""
+    import fcntl
+    path = monthly_state_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    charts = state.get('charts', {})
+    keys = charts.keys() if changed_keys is None else changed_keys
+    with path.with_suffix('.lock').open('a+b') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Never replace unreadable state with an empty snapshot.
+        try:
+            latest = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            latest = {}
+        latest.setdefault('charts', {}).update({key: charts[key] for key in keys})
+        latest['timezone'] = 'Asia/Shanghai'
+        latest['updated_at'] = int(time.time())
+        latest['active_month'] = max(latest.get('active_month') or '',
+                                     state.get('active_month') or current_month())
+        save_json_atomic(path, latest)
+
+
+_TMP_SUFFIX = re.compile(r' \[(sync-tmp|tmp)-(\d{1,20})\]\s*$')
+
+
+def stale_tmp_playlist(title, cutoff_ns):
+    match = _TMP_SUFFIX.search(title or '')
+    if not match:
+        return False
+    kind, digits = match.groups()
+    return int(digits) < (cutoff_ns if kind == 'sync-tmp' else cutoff_ns // 10**9)
+
 
 def load_json(path, default):
     try:

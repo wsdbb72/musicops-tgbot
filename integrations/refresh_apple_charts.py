@@ -1165,7 +1165,8 @@ def record_archive_state(cfg, month, results, advance_to=None, advance_keys=None
             entry['active_month'] = advance_to
             entry['month'] = advance_to
     state['active_month'] = pin.current_month()
-    pin.save_monthly_state(cfg, state)
+    changed = [_chart_state_key(c) for c in CHARTS if c['key'] in results or c['key'] in advance_keys]
+    pin.save_monthly_state(cfg, state, changed_keys=changed)
     return state
 
 
@@ -1268,8 +1269,7 @@ def cleanup_stale_tmp_playlists(cfg, stale_seconds=1800):
     只清理时间戳早于 stale_seconds 的残留；并发运行中的新临时歌单不会被误删。
     覆盖 owner 与全部绑定账户，同时兜底 library_sync 的 [sync-tmp-...] 残留。
     """
-    stale_re = re.compile(r' \[tmp-(\d+)\]\s*$| \[sync-tmp-(\d+)\]\s*$')
-    cutoff_s = time.time() - stale_seconds
+    from pin_chart_playlists import stale_tmp_playlist
     cutoff_ns = time.time_ns() - stale_seconds * 10 ** 9
     tokens = []
     try:
@@ -1297,15 +1297,7 @@ def cleanup_stale_tmp_playlists(cfg, stale_seconds=1800):
             if _status != 200:
                 continue
             for _pl in ET.fromstring(_body).iter('Playlist'):
-                _m = stale_re.search(_pl.attrib.get('title') or '')
-                if not _m:
-                    continue
-                _digits = _m.group(1) or _m.group(2)
-                try:
-                    _stale = (float(_digits) > cutoff_ns) if len(_digits) > 12 else (float(_digits) < cutoff_s)
-                except Exception:
-                    continue
-                if not _stale:
+                if not stale_tmp_playlist(_pl.attrib.get('title'), cutoff_ns):
                     continue
                 try:
                     plex_request(_token, 'DELETE', '/playlists/' + str(_pl.attrib.get('ratingKey')), timeout=20)
@@ -1424,11 +1416,8 @@ def main(argv=None):
                     # 单榜归档异常不得炸掉整轮刷新；记为 error 下轮幂等补档
                     log('month switch %s archive ERROR %s: %s' % (
                         chart['name'], type(error).__name__, str(error)[:120]))
-                    archive_results[chart['key']] = {
-                        'navidrome': {'action': 'error', 'error': str(error)[:120]},
-                        'plex': {'errors': [str(error)[:120]]},
-                    }
-                    continue
+                    nav_res = {'action': 'error', 'retryable': True, 'error': str(error)[:120]}
+                    plex_res = {'errors': [str(error)[:120]]}
                 result = {'navidrome': nav_res, 'plex': plex_res}
                 archive_results[chart['key']] = result
                 if archive_result_ok(result):
@@ -1450,7 +1439,11 @@ def main(argv=None):
             nav_client = load_nav_owner(cfg)
             nav_results = update_navidrome_charts(cfg, payloads, nav_client, preserve=preserve)
         except Exception as error:
-            nav_results = []
+            nav_results = [
+                {'key': c['key'], 'name': c['name'], 'action': 'error', 'retryable': True,
+                 'count': 0, 'error': 'navidrome refresh failed: ' + type(error).__name__}
+                for c in CHARTS
+            ]
             log('navidrome ERROR %s: %s' % (type(error).__name__, str(error)[:120]))
         # Plex 镜像以 Navidrome 最终歌单顺序为准，避免各账号保留旧曲目导致双端数量/顺序漂移。
         final_keys = dict(chart_keys)
@@ -1459,7 +1452,10 @@ def main(argv=None):
                 mapped = [str(projection['nav_tracks'][nid]) for nid in item['nav_ids']
                           if nid in projection.get('nav_tracks', {})]
                 final_keys[item.get('key')] = mapped
-        nav_failed = {item.get('key') for item in nav_results if item.get('action') == 'error'}
+        nav_failed = {item.get('key') for item in nav_results if item.get('action') in ('error', 'skip_error')}
+        nav_failed.update(k for k, payload in payloads.items() if payload.get('error'))
+        for key in nav_failed:
+            final_keys.pop(key, None)
         plex_results = mirror_plex_all(cfg, final_keys, projection, preserve=preserve,
                                        exact_order=True, skip_charts=nav_failed)
         # 2.5) 对仍有未入库条目的榜单触发 MusicOps 补下入库。
@@ -1506,7 +1502,8 @@ def main(argv=None):
                     entry['active_month'] = now_month
                     entry['month'] = now_month
                 state['active_month'] = now_month
-                pin.save_monthly_state(cfg, state)
+                changed = [_chart_state_key(c) for c in CHARTS if c['key'] in advanced]
+                pin.save_monthly_state(cfg, state, changed_keys=changed)
             for chart in CHARTS:
                 if chart['key'] not in advanced and chart['key'] in switch_old_months:
                     # 保持旧月状态，下次重试归档与切换
@@ -1517,7 +1514,7 @@ def main(argv=None):
             for chart in CHARTS:
                 pin.chart_month_state(state, _chart_state_key(chart), now=time.time())
             state['active_month'] = now_month
-            pin.save_monthly_state(cfg, state)
+            pin.save_monthly_state(cfg, state, changed_keys=[_chart_state_key(c) for c in CHARTS])
 
         state = {
             'updated_at': int(time.time()),

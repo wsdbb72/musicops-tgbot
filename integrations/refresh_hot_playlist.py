@@ -246,20 +246,27 @@ def retry_pending(config):
         ingest_missing(config, found)
 
 
+class PlaylistLookupError(RuntimeError):
+    pass
+
+
 def _find_active_row(client, attempts=3):
-    """定位活跃热歌榜；getPlaylists 瞬时超时按指数退避重试，耗尽返回 None（本轮保留旧月状态）。"""
+    """定位活跃热歌榜；getPlaylists 瞬时超时按指数退避重试，耗尽抛错，只有确认未命中才返回 None。"""
     rows = None
     for attempt in range(attempts):
         try:
-            rows = client.call('getPlaylists').get('playlists', {}).get('playlist', [])
+            rows = client.call('getPlaylists')['playlists'].get('playlist', [])
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise ValueError('invalid playlist list')
             break
         except Exception as error:
             if attempt + 1 >= attempts:
-                print('getPlaylists failed after %d attempts: %s' % (attempts, str(error)[:120]))
-                return None
+                raise PlaylistLookupError('getPlaylists failed after %d attempts' % attempts) from error
             time.sleep(2.0 * (2 ** attempt))
     for row in rows:
         if row.get('name') in ({PLAYLIST_NAME} | LEGACY_NAMES) and row.get('owner') == OWNER:
+            if not row.get('id'):
+                raise PlaylistLookupError('active playlist has no id')
             return row
     return None
 
@@ -277,10 +284,10 @@ def _nav_playlist_ids(config, client, pid):
         return [str(row[0]) for row in rows]
     except Exception:
         try:
-            data = client.call('getPlaylist', id=pid).get('playlist') or {}
+            data = client.call('getPlaylist', id=pid)['playlist']
             return [str(entry.get('id')) for entry in (data.get('entry') or []) if entry.get('id')]
-        except Exception:
-            return []
+        except Exception as error:
+            raise PlaylistLookupError('cannot read active playlist') from error
 
 
 def mirror_hot_plex(config, projection, chart_keys, preserve=False, active_count=None):
@@ -385,8 +392,12 @@ def run_pin():
 
 def _archive_active(config, month, client, pin, covers):
     """归档当前活跃热歌榜（Navidrome + Plex 全账号），幂等。"""
-    row = _find_active_row(client)
-    old_ids = _nav_playlist_ids(config, client, row['id']) if row else []
+    try:
+        row = _find_active_row(client)
+        old_ids = _nav_playlist_ids(config, client, row['id']) if row else []
+    except PlaylistLookupError as error:
+        return {'navidrome': {'action': 'error', 'retryable': True, 'error': str(error)},
+                'plex': {'errors': []}}
     cover_path = covers.get(CHART_KEY) if covers else None
     nav_result = pin.archive_navidrome_chart(
         config, PLEX_BASE_NAME, month, old_ids,
@@ -418,7 +429,7 @@ def run_archive_month_cli(config, month):
         },
     }
     state['active_month'] = pin.current_month()
-    pin.save_monthly_state(config, state)
+    pin.save_monthly_state(config, state, changed_keys=[CHART_KEY])
     ok = result['navidrome'].get('action') != 'error' and not result['plex'].get('errors')
     print(json.dumps({'archived_month': month, 'ok': ok}, ensure_ascii=False))
     return 0 if ok else 1
@@ -426,10 +437,8 @@ def run_archive_month_cli(config, month):
 
 def cleanup_stale_tmp_playlists(config, stale_seconds=1800):
     """删除历史中断运行遗留的 ' [tmp-<ts>]' / ' [sync-tmp-<ns>]' Plex 临时歌单（仅清理过期残留）。"""
-    import re as _re
     import xml.etree.ElementTree as _ET
-    stale_re = _re.compile(r' \[tmp-(\d+)\]\s*$| \[sync-tmp-(\d+)\]\s*$')
-    cutoff_s = time.time() - stale_seconds
+    from pin_chart_playlists import stale_tmp_playlist
     cutoff_ns = time.time_ns() - stale_seconds * 10 ** 9
     _pin = _pin_module()
     tokens = []
@@ -458,15 +467,7 @@ def cleanup_stale_tmp_playlists(config, stale_seconds=1800):
             if _status != 200:
                 continue
             for _pl in _ET.fromstring(_body).iter('Playlist'):
-                _m = stale_re.search(_pl.attrib.get('title') or '')
-                if not _m:
-                    continue
-                _digits = _m.group(1) or _m.group(2)
-                try:
-                    _stale = (float(_digits) > cutoff_ns) if len(_digits) > 12 else (float(_digits) < cutoff_s)
-                except Exception:
-                    continue
-                if not _stale:
+                if not stale_tmp_playlist(_pl.attrib.get('title'), cutoff_ns):
                     continue
                 try:
                     _pin.plex_request(_token, 'DELETE', '/playlists/' + str(_pl.attrib.get('ratingKey')), timeout=20)
@@ -514,7 +515,7 @@ def main(argv=None):
                 'errors': len(archive_result['plex'].get('errors') or []),
             },
         }
-        pin.save_monthly_state(config, month_state)
+        pin.save_monthly_state(config, month_state, changed_keys=[CHART_KEY])
         if not ok:
             print('archive failed for %s; keep current active playlist' % prev_month)
             print(json.dumps(archive_result, ensure_ascii=False)[:800])
@@ -542,7 +543,11 @@ def main(argv=None):
             len(active_ids), MIN_MATCH))
         return 1
 
-    existing_row = _find_active_row(client)
+    try:
+        existing_row = _find_active_row(client)
+    except PlaylistLookupError as error:
+        print('skip: %s; keep current chart' % error)
+        return 1
     existing = existing_row['id'] if existing_row else None
     existing_comment = (existing_row or {}).get('comment') or ''
 
@@ -591,14 +596,14 @@ def main(argv=None):
             entry['active_month'] = now_month
             entry['month'] = now_month
             month_state['active_month'] = now_month
-            pin.save_monthly_state(config, month_state)
+            pin.save_monthly_state(config, month_state, changed_keys=[CHART_KEY])
         else:
             print('month switch deferred for %s: plex mirror had %d errors' % (
                 now_month, len(plex_result.get('errors') or [])))
     else:
         entry = pin.chart_month_state(month_state, CHART_KEY, now=time.time())
         month_state['active_month'] = now_month
-        pin.save_monthly_state(config, month_state)
+        pin.save_monthly_state(config, month_state, changed_keys=[CHART_KEY])
 
     actual = client.call('getPlaylist', id=pid).get('playlist') or {}
     pin_code = run_pin()

@@ -465,7 +465,8 @@ def test_hot_playlist_find_active_row_graceful(monkeypatch):
         def call(self, method, **params):
             raise TimeoutError('timed out')
 
-    assert rh._find_active_row(DeadClient()) is None
+    with pytest.raises(rh.PlaylistLookupError):
+        rh._find_active_row(DeadClient())
     hit = {'name': rh.PLAYLIST_NAME, 'owner': rh.OWNER, 'id': 'pl-2'}
     ok_client = type('C', (), {'call': lambda self, m, **p: {
         'playlists': {'playlist': [hit]}}})()
